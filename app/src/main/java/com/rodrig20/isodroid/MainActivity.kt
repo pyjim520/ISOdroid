@@ -68,10 +68,12 @@ import androidx.core.view.WindowCompat
 import com.google.accompanist.systemuicontroller.rememberSystemUiController
 import com.rodrig20.isodroid.data.DiskItemRepository
 import com.rodrig20.isodroid.data.SettingsRepository
+import com.rodrig20.isodroid.data.createAndAddDiskItem
 import com.rodrig20.isodroid.manager.RootManager
 import com.rodrig20.isodroid.models.DiskItem
 import com.rodrig20.isodroid.ui.theme.ISOdroidTheme
 import com.rodrig20.isodroid.util.IsoLog
+import com.rodrig20.isodroid.util.ScriptMessages
 import com.rodrig20.isodroid.utils.getDisplayName
 import com.rodrig20.isodroid.utils.getRealPathFromTreeUri
 import com.rodrig20.isodroid.utils.getRealPathFromURI
@@ -157,6 +159,17 @@ private fun logEnvironment(context: Context) {
     )
     IsoLog.i("firmware=${Build.FINGERPRINT}")
 }
+
+/**
+ * Localized display name for a DiskItem mode.
+ *
+ * IMPORTANT: [DiskItem.mode] stores the raw data values "ISO" / "Disk" and is
+ * compared with them in logic; only the *display* goes through this helper.
+ */
+private fun modeLabel(context: Context, mode: String): String =
+    context.getString(
+        if (mode.equals("Disk", ignoreCase = true)) R.string.label_disk else R.string.label_iso
+    )
 
 /**
  * Main App composable that handles the application lifecycle and navigation
@@ -255,16 +268,16 @@ fun App() {
                             if (enabled) {
                                 val result = rootManager.turnOnApp()
                                 if (result.startsWith("Error")) {
-                                    snackbarHostState.showSnackbar(result)
+                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
                                 } else if (result.contains("waiting-host")) {
                                     snackbarHostState.showSnackbar(
-                                        "Gadget on, but the PC has not enumerated it yet (plug the cable or rescan)"
+                                        context.getString(R.string.status_waiting_host)
                                     )
                                 }
                             } else {
                                 val result = rootManager.turnOffApp()
                                 if (result.startsWith("Error")) {
-                                    snackbarHostState.showSnackbar(result)
+                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
                                 }
 
                                 // Eject all active disk items when disabling the app
@@ -314,13 +327,13 @@ fun NotRootedScreen() {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
                     Text(
-                        text = "Root access is required to use this application.",
+                        text = context.getString(R.string.root_required_msg),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface, // Explicitly set color
                         modifier = Modifier.padding(16.dp)
                     )
         Button(onClick = { (context as? Activity)?.finish() }) {
-            Text("Exit")
+            Text(context.getString(R.string.action_exit))
         }
     }
 }
@@ -361,7 +374,7 @@ fun HomeScreen(
                 title = { Text("ISOdroid") },
                 actions = {
                     IconButton(onClick = onNavigateToSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                        Icon(Icons.Default.Settings, contentDescription = context.getString(R.string.action_settings))
                     }
                 }
             )
@@ -369,18 +382,18 @@ fun HomeScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
             FloatingActionButton(onClick = { showDialog = true }) {
-                Icon(Icons.Default.Add, contentDescription = "Add Item")
+                Icon(Icons.Default.Add, contentDescription = context.getString(R.string.action_add_item))
             }
         }
     ) { paddingValues ->
         LazyColumn(modifier = Modifier.padding(paddingValues)) {
-            item { SectionHeader("USB gadget") }
+            item { SectionHeader(context.getString(R.string.title_usb_gadget)) }
             item {
                 PreferenceRow(
-                    title = "Enable USB gadget",
-                    summary = if (isToggling) "Applying USB change..."
-                    else if (isAppEnabled) "Phone presents its LUNs to the PC"
-                    else "Turn the phone into a USB drive",
+                    title = context.getString(R.string.title_enable_gadget),
+                    summary = if (isToggling) context.getString(R.string.status_applying_usb)
+                    else if (isAppEnabled) context.getString(R.string.desc_gadget_luns)
+                    else context.getString(R.string.desc_gadget_turn_into_drive),
                     enabled = rootManager.isRooted && !isToggling,
                     trailing = {
                         Switch(
@@ -391,12 +404,12 @@ fun HomeScreen(
                     }
                 )
             }
-            item { SectionHeader("Disk images") }
+            item { SectionHeader(context.getString(R.string.title_disk_images)) }
             if (itemList.isEmpty()) {
                 item {
                     PreferenceRow(
-                        title = "No images yet",
-                        summary = "Tap + to add an ISO or disk image",
+                        title = context.getString(R.string.empty_no_images),
+                        summary = context.getString(R.string.empty_tap_add),
                         enabled = false
                     )
                 }
@@ -422,7 +435,10 @@ fun HomeScreen(
                                 updatedItem = item.copy(isActive = true, lunId = lunId)
                             } else {
                                 snackbarHostState.showSnackbar(
-                                    result.ifBlank { "Error: Could not mount item" }
+                                    ScriptMessages.display(
+                                        context,
+                                        result.ifBlank { context.getString(R.string.err_mount_failed) }
+                                    )
                                 )
                                 return@launch
                             }
@@ -439,8 +455,11 @@ fun HomeScreen(
                                     // leaves the other LUNs serving.
                                     IsoLog.w("eject blocked on lun=$lunId for ${item.name}, offering force")
                                     val action = snackbarHostState.showSnackbar(
-                                        message = result.ifBlank { "Error: Could not eject item" },
-                                        actionLabel = "Force",
+                                        message = ScriptMessages.display(
+                                            context,
+                                            result.ifBlank { context.getString(R.string.err_eject_failed) }
+                                        ),
+                                        actionLabel = context.getString(R.string.action_force),
                                         duration = SnackbarDuration.Short
                                     )
                                     if (action == SnackbarResult.ActionPerformed) {
@@ -449,7 +468,10 @@ fun HomeScreen(
                                             item.copy(isActive = false, lunId = null)
                                         } else {
                                             snackbarHostState.showSnackbar(
-                                                forceResult.ifBlank { "Error: Force eject failed" }
+                                                ScriptMessages.display(
+                                                    context,
+                                                    forceResult.ifBlank { context.getString(R.string.err_force_eject_failed) }
+                                                )
                                             )
                                             return@launch
                                         }
@@ -465,16 +487,16 @@ fun HomeScreen(
                     }
                 }
                 PreferenceRow(
-                    title = item.name.ifBlank { item.mode },
+                    title = item.name.ifBlank { modeLabel(context, item.mode) },
                     summary = buildString {
-                        append(item.mode)
+                        append(modeLabel(context, item.mode))
                         item.path?.let { fullPath ->
                             val fileName = Uri.parse(fullPath).lastPathSegment?.split("/")?.last() ?: fullPath
                             append(" · $fileName")
                         }
-                        item.lunId?.let { append(" · LUN $it") }
-                        if (item.cdrom) append(" · CD-ROM")
-                        else if (item.effectiveReadOnly()) append(" · read-only")
+                        item.lunId?.let { append(" · " + context.getString(R.string.label_lun, it)) }
+                        if (item.cdrom) append(" · " + context.getString(R.string.label_cdrom))
+                        else if (item.effectiveReadOnly()) append(" · " + context.getString(R.string.label_readonly))
                     },
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -483,7 +505,7 @@ fun HomeScreen(
                                 onClick = { itemPendingConfig = item },
                                 enabled = !item.isActive
                             ) {
-                                Icon(Icons.Default.Edit, contentDescription = "Edit")
+                                Icon(Icons.Default.Edit, contentDescription = context.getString(R.string.action_edit))
                             }
                             // Remove opens a confirmation: list only, or list + file
                             // Needs no gadget (list edit, root rm); only blocked
@@ -491,7 +513,7 @@ fun HomeScreen(
                                 onClick = { itemPendingRemove = item },
                                 enabled = !item.isActive
                             ) {
-                                Icon(Icons.Default.Delete, contentDescription = "Remove")
+                                Icon(Icons.Default.Delete, contentDescription = context.getString(R.string.action_remove))
                             }
                             Switch(
                                 checked = item.isActive,
@@ -522,7 +544,7 @@ fun HomeScreen(
                 title = { Text(pending.name.ifBlank { pending.mode }) },
                 text = {
                     Column {
-                        Text("Remove this item from the list?")
+                        Text(context.getString(R.string.dlg_remove_title))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(top = 8.dp)
@@ -532,7 +554,7 @@ fun HomeScreen(
                                 onCheckedChange = { deleteFileToo = it }
                             )
                             Text(
-                                text = "Delete from storage",
+                                text = context.getString(R.string.dlg_delete_from_storage),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.error
                             )
@@ -546,16 +568,16 @@ fun HomeScreen(
                             if (deleteFileToo && !targetFile.isNullOrBlank()) {
                                 val deleted = rootManager.deleteFile(targetFile)
                                 if (!deleted.startsWith("Success")) {
-                                    snackbarHostState.showSnackbar(deleted)
+                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, deleted))
                                     return@launch
                                 }
                             }
                             diskItemRepository.removeDiskItem(pending)
                         }
-                    }) { Text("Remove") }
+                    }) { Text(context.getString(R.string.action_remove)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { itemPendingRemove = null }) { Text("Cancel") }
+                    TextButton(onClick = { itemPendingRemove = null }) { Text(context.getString(R.string.action_cancel)) }
                 }
             )
         }
@@ -576,9 +598,9 @@ fun HomeScreen(
                         OutlinedTextField(
                             value = editedName,
                             onValueChange = { editedName = it },
-                            label = { Text("Display name") },
+                            label = { Text(context.getString(R.string.label_display_name)) },
                             supportingText = {
-                                Text("Visible name only, the file keeps its name")
+                                Text(context.getString(R.string.desc_display_name))
                             },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
@@ -593,7 +615,7 @@ fun HomeScreen(
                                 live.path.orEmpty()
                             },
                             onValueChange = {},
-                            label = { Text("File") },
+                            label = { Text(context.getString(R.string.label_file)) },
                             modifier = Modifier.fillMaxWidth(),
                             readOnly = true,
                             singleLine = true
@@ -605,14 +627,20 @@ fun HomeScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Read-only",
+                                    text = context.getString(R.string.label_read_only),
                                     style = MaterialTheme.typography.bodyLarge
                                 )
                                 Text(
-                                    text = if (live.cdrom) "Forced by CD-ROM"
-                                    else if (live.readOnly == null) "Auto (${if (roEffective) "read-only" else "writable"})"
-                                    else if (roEffective) "Writes blocked"
-                                    else "Writable",
+                                    text = if (live.cdrom) context.getString(R.string.desc_ro_forced_cdrom)
+                                    else if (live.readOnly == null) context.getString(
+                                        R.string.desc_ro_auto,
+                                        context.getString(
+                                            if (roEffective) R.string.desc_auto_readonly
+                                            else R.string.desc_auto_writable
+                                        )
+                                    )
+                                    else if (roEffective) context.getString(R.string.desc_writes_blocked)
+                                    else context.getString(R.string.desc_writable),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -634,11 +662,11 @@ fun HomeScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "CD-ROM emulation",
+                                    text = context.getString(R.string.label_cdrom_emulation),
                                     style = MaterialTheme.typography.bodyLarge
                                 )
                                 Text(
-                                    text = "For old BIOS/UEFI boot",
+                                    text = context.getString(R.string.desc_cdrom_for_boot),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -673,7 +701,7 @@ fun HomeScreen(
                                 diskItemRepository.updateDiskItem(finalItem)
                             }
                         }
-                    }) { Text("Done") }
+                    }) { Text(context.getString(R.string.action_done)) }
                 }
             )
         }
@@ -682,32 +710,33 @@ fun HomeScreen(
         formatFallbackItem?.let { pending ->
             AlertDialog(
                 onDismissRequest = { formatFallbackItem = null },
-                title = { Text("Image too small for FAT32") },
+                title = { Text(context.getString(R.string.dlg_fat32_title)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("FAT32 needs a bigger image (min ~36MB) for this ${pending.diskSizeGB} GB disk. Create it with another format instead?")
+                        Text(context.getString(R.string.dlg_fat32_msg, pending.diskSizeGB.toString()))
                         SettingsRepository.DISK_FORMATS.filter { it != "vfat32" }.forEach { format ->
                             OutlinedButton(
                                 onClick = {
                                     formatFallbackItem = null
                                     coroutineScope.launch {
-                                        val retry = createAndAddDiskItem(
-                                            rootManager, diskItemRepository, pending, format
+                                        val error = createAndAddDiskItem(
+                                            pending, rootManager::createDiskImage,
+                                            diskItemRepository::addDiskItem, format
                                         )
-                                        if (retry != null) {
-                                            snackbarHostState.showSnackbar(retry)
+                                        if (error != null) {
+                                            snackbarHostState.showSnackbar(ScriptMessages.display(context, error))
                                         }
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(SettingsRepository.diskFormatLabel(format))
+                                Text(SettingsRepository.diskFormatLabel(context, format))
                             }
                         }
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { formatFallbackItem = null }) { Text("Cancel") }
+                    TextButton(onClick = { formatFallbackItem = null }) { Text(context.getString(R.string.action_cancel)) }
                 },
                 confirmButton = { }
             )
@@ -721,11 +750,15 @@ fun HomeScreen(
                 onItemAction = { newItem ->
                     // Add the new item to the repository
                     coroutineScope.launch {
-                        val retry = createAndAddDiskItem(
-                            rootManager, diskItemRepository, newItem
+                        val error = createAndAddDiskItem(
+                            newItem, rootManager::createDiskImage,
+                            diskItemRepository::addDiskItem
                         )
-                        if (retry != null) {
+                        // 仅 FAT32 容量不足时选择替代格式，其余创建错误直接提示。
+                        if (error == "Error: FAT32_TOO_SMALL") {
                             formatFallbackItem = newItem
+                        } else if (error != null) {
+                            snackbarHostState.showSnackbar(ScriptMessages.display(context, error))
                         }
                     }
                     showDialog = false
@@ -733,48 +766,6 @@ fun HomeScreen(
             )
         }
     }
-}
-
-/**
- * Creates the disk image for Disk-mode items (fixing the image path so
- * later display renames can't move it) and stores the item.
- * @return the FAT32_TOO_SMALL result when the caller should offer
- * fallback formats, null when the item was stored.
- */
-@OptIn(InternalSerializationApi::class)
-private suspend fun createAndAddDiskItem(
-    rootManager: RootManager,
-    diskItemRepository: DiskItemRepository,
-    newItem: DiskItem,
-    formatOverride: String? = null
-): String? {
-    if (!newItem.mode.equals("Disk", ignoreCase = true) ||
-        newItem.path == null ||
-        newItem.diskSizeGB <= 0 ||
-        newItem.name.isEmpty()
-    ) {
-        diskItemRepository.addDiskItem(newItem)
-        return null
-    }
-    // Create disk image if mode is Disk.
-    val fixedImage = "${newItem.path}/${newItem.name}.img"
-    val diskImagePathResult = rootManager.createDiskImage(
-        newItem.path, newItem.name, newItem.diskSizeGB, formatOverride
-    )
-    if (diskImagePathResult.startsWith("Success:")) {
-        val imagePath = diskImagePathResult.substring("Success:".length).trim()
-        val diskItemWithImagePath = newItem.copy(
-            path = imagePath.ifBlank { newItem.path },
-            imageName = fixedImage
-        )
-        diskItemRepository.addDiskItem(diskItemWithImagePath)
-        return null
-    }
-    if (diskImagePathResult.contains("FAT32_TOO_SMALL")) {
-        return diskImagePathResult
-    }
-    diskItemRepository.addDiskItem(newItem.copy(imageName = fixedImage))
-    return null
 }
 
 /**
@@ -827,9 +818,9 @@ fun AddItemDialog(
                         if (name.isBlank()) {
                             getDisplayName(context, picked)?.let { name = it }
                         }
-                        resolveNote = "Copied into app storage"
+                        resolveNote = context.getString(R.string.msg_copied_app_storage)
                     } else {
-                        resolveNote = "Could not read this file"
+                        resolveNote = context.getString(R.string.err_could_not_read)
                     }
                     isResolving = false
                 }
@@ -845,7 +836,7 @@ fun AddItemDialog(
             path = resolved
             resolveNote = null
         } else {
-            resolveNote = "Could not resolve folder, type it manually"
+            resolveNote = context.getString(R.string.msg_resolve_folder_failed)
         }
     }
 
@@ -873,7 +864,7 @@ fun AddItemDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add item") },
+        title = { Text(context.getString(R.string.title_add_item)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -884,13 +875,13 @@ fun AddItemDialog(
                     FilterChip(
                         selected = selectedMode == "ISO",
                         onClick = { selectedMode = "ISO" },
-                        label = { Text("ISO") },
+                        label = { Text(context.getString(R.string.label_iso)) },
                         modifier = Modifier.weight(1f)
                     )
                     FilterChip(
                         selected = selectedMode == "Disk",
                         onClick = { selectedMode = "Disk" },
-                        label = { Text("Disk") },
+                        label = { Text(context.getString(R.string.label_disk)) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -899,13 +890,13 @@ fun AddItemDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Display Name *") },
-                    placeholder = { Text("Enter display name") },
+                    label = { Text(context.getString(R.string.label_display_name_req)) },
+                    placeholder = { Text(context.getString(R.string.hint_enter_display_name)) },
                     isError = name.isBlank(),
                     supportingText = {
                         if (name.isBlank()) {
                             Text(
-                                text = "Display name is required",
+                                text = context.getString(R.string.err_display_name_required),
                                 color = MaterialTheme.colorScheme.error
                             )
                         }
@@ -920,28 +911,28 @@ fun AddItemDialog(
                         OutlinedTextField(
                             value = path ?: "",
                             onValueChange = { path = it },
-                            label = { Text("ISO File Path") },
-                            placeholder = { Text("Enter full path to ISO file") },
+                            label = { Text(context.getString(R.string.label_iso_path)) },
+                            placeholder = { Text(context.getString(R.string.hint_enter_iso_path)) },
                             isError = path.isNullOrBlank() || (!path.isNullOrBlank() && !isPathValid),
                             supportingText = {
                                 if (path.isNullOrBlank()) {
                                     Text(
-                                        text = "ISO file path is required",
+                                        text = context.getString(R.string.err_iso_path_required),
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 } else if (isPathValidationLoading) {
                                     Text(
-                                        text = "Checking path...",
+                                        text = context.getString(R.string.status_checking_path),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 } else if (!isPathValid) {
                                     Text(
-                                        text = "File does not exist",
+                                        text = context.getString(R.string.status_file_not_exist),
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 } else {
                                     Text(
-                                        text = "File exists",
+                                        text = context.getString(R.string.status_file_exists),
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
@@ -954,7 +945,7 @@ fun AddItemDialog(
                             enabled = !isResolving,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(if (isResolving) "Reading file..." else "Browse files")
+                            Text(if (isResolving) context.getString(R.string.status_reading_file) else context.getString(R.string.action_browse_files))
                         }
                     }
                 } else if (selectedMode == "Disk") {
@@ -963,28 +954,28 @@ fun AddItemDialog(
                         OutlinedTextField(
                             value = path ?: "",
                             onValueChange = { path = it },
-                            label = { Text("Folder Path") },
-                            placeholder = { Text("Enter full path to folder for creating disk image") },
+                            label = { Text(context.getString(R.string.label_folder_path)) },
+                            placeholder = { Text(context.getString(R.string.hint_enter_folder_path)) },
                             isError = path.isNullOrBlank() || (!path.isNullOrBlank() && !isPathValid),
                             supportingText = {
                                 if (path.isNullOrBlank()) {
                                     Text(
-                                        text = "Folder path is required",
+                                        text = context.getString(R.string.err_folder_path_required),
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 } else if (isPathValidationLoading) {
                                     Text(
-                                        text = "Checking path...",
+                                        text = context.getString(R.string.status_checking_path),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 } else if (!isPathValid) {
                                     Text(
-                                        text = "Folder does not exist",
+                                        text = context.getString(R.string.status_folder_not_exist),
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 } else {
                                     Text(
-                                        text = "Folder exists",
+                                        text = context.getString(R.string.status_folder_exists),
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
@@ -996,7 +987,7 @@ fun AddItemDialog(
                             onClick = { pickFolder.launch(null) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Browse folders")
+                            Text(context.getString(R.string.action_browse_folders))
                         }
                         // Disk size input for disk mode
                         OutlinedTextField(
@@ -1005,13 +996,13 @@ fun AddItemDialog(
                                 val value = it.toDoubleOrNull()
                                 diskSizeGB = value ?: 0.0
                             },
-                            label = { Text("Disk Size (GB)") },
-                            placeholder = { Text("Enter disk size in GB") },
+                            label = { Text(context.getString(R.string.label_disk_size)) },
+                            placeholder = { Text(context.getString(R.string.hint_enter_disk_size)) },
                             isError = diskSizeGB <= 0,
                             supportingText = {
                                 if (diskSizeGB <= 0) {
                                     Text(
-                                        text = "Disk size must be greater than 0",
+                                        text = context.getString(R.string.err_disk_size),
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 }
@@ -1020,7 +1011,7 @@ fun AddItemDialog(
                             modifier = Modifier.fillMaxWidth()
                         )
                         Text(
-                            text = "Format: ${SettingsRepository.diskFormatLabel(diskFormat)} (change in Settings)",
+                            text = context.getString(R.string.label_format_summary, SettingsRepository.diskFormatLabel(context, diskFormat)),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1051,12 +1042,12 @@ fun AddItemDialog(
                 },
                 enabled = isAddButtonEnabled
             ) {
-                Text("Add")
+                Text(context.getString(R.string.action_add))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text(context.getString(R.string.action_cancel))
             }
         }
     )

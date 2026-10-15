@@ -1,6 +1,7 @@
 package com.rodrig20.isodroid.data
 
 import android.content.Context
+import com.rodrig20.isodroid.R
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
@@ -62,22 +63,22 @@ class SettingsRepository(private val context: Context) {
         /**
          * Human label for a disk format value.
          */
-        fun diskFormatLabel(format: String): String = when (format) {
+        fun diskFormatLabel(context: Context, format: String): String = when (format) {
             "exfat" -> "exFAT"
             "vfat32" -> "FAT32"
             "ntfs" -> "NTFS"
             "ext4" -> "ext4"
             "f2fs" -> "F2FS"
-            "none" -> "None (raw)"
+            "none" -> context.getString(R.string.fmt_none)
             else -> format
         }
 
         /**
          * Human reason why a format probed unavailable (probe token suffix).
          */
-        fun fsProbeReason(reason: String): String = when (reason) {
-            "no-tool" -> "no mkfs tool on this kernel"
-            "no-loop" -> "no free loop device"
+        fun fsProbeReason(context: Context, reason: String): String = when (reason) {
+            "no-tool" -> context.getString(R.string.probe_no_tool)
+            "no-loop" -> context.getString(R.string.probe_no_loop)
             else -> reason
         }
     }

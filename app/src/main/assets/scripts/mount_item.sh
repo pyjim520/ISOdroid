@@ -79,6 +79,11 @@ printf '%s' "$DISPLAY_NAME" 2>/dev/null | cut -c1-16 > "$TARGET/inquiry_string" 
 if echo "$BACKING" > "$FILE_NODE" 2>/dev/null; then
     echo "Success:$SELECTED_LUN"
 else
+    # Roll the flags back: they were set before the backing file. Leaving
+    # cdrom=1 on a LUN with no medium makes the host enumerate a permanent
+    # *empty* optical drive, and successive mounts then shuffle drive letters.
+    echo 0 > "$TARGET/cdrom" 2>/dev/null || true
+    echo 0 > "$TARGET/ro" 2>/dev/null || true
     echo "Error: Host locked this LUN (eject/unmount on the PC first, then retry)"
     exit 1
 fi

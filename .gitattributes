@@ -1,0 +1,10 @@
+# 强制 shell 脚本使用 LF —— CRLF 会让 shebang 变成 "#!/system/bin/sh\r"，
+# 导致 Android 上所有脚本以 exit 126 / No such file or directory 失败。
+*.sh   text eol=lf
+*.kt   text eol=lf
+*.xml  text eol=lf
+*.pro  text eol=lf
+*.ps1  text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+gradlew text eol=lf

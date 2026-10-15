@@ -13,5 +13,12 @@
 .externalNativeBuild
 .cxx
 local.properties
+.kotlin
 
+# ---- 签名密钥：绝不可提交 ----
 *.jks
+*.keystore
+/keystore/
+
+# ---- 本地构建产物 ----
+/dist/

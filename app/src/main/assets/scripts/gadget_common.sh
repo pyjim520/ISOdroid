@@ -242,3 +242,28 @@ lun_dir_for() {
         echo "$FUNC_PATH/lun.$IDX"
     fi
 }
+
+# Dump the whole USB gadget state to stdout so a failed bind can be diagnosed
+# from the app log alone (the UI only shows the first line).
+#
+# Answers the questions that actually matter when a bind "does not stick":
+#   - did the UDC stay bound, or did something unbind it?
+#   - is our mass_storage link still in the config?
+#   - did another gadget / the vendor HAL re-compose the config?
+gadget_dump_state() {
+    echo "[diag] udc_file='$(cat "$UDC_FILE" 2>/dev/null | tr -d '[:space:]')' expected='$UDC_NAME'"
+    echo "[diag] udc_list='$(ls -1 /sys/class/udc 2>/dev/null | tr '\n' ' ')'"
+    for u in /sys/class/udc/*; do
+        [ -e "$u" ] && echo "[diag] udc $(basename "$u") state='$(cat "$u/state" 2>/dev/null | tr -d '[:space:]')'"
+    done
+    echo "[diag] config_path='$CONFIG_PATH' exists=$([ -d "$CONFIG_PATH" ] && echo yes || echo no)"
+    echo "[diag] func_path='$FUNC_PATH' exists=$([ -d "$FUNC_PATH" ] && echo yes || echo no)"
+    echo "[diag] link_present=$(our_link_present && echo yes || echo no)"
+    echo "[diag] config_links='$(ls -l "$CONFIG_PATH" 2>/dev/null | awk '/->/{print $9"->"$11}' | tr '\n' ' ')'"
+    echo "[diag] g_dir='$G_DIR' configs='$(ls -1 "$G_DIR/configs" 2>/dev/null | tr '\n' ' ')'"
+    echo "[diag] functions='$(ls -1 "$G_DIR/functions" 2>/dev/null | tr '\n' ' ')'"
+    echo "[diag] other_gadgets='$(ls -1 "$CONFIG_ROOT/usb_gadget" 2>/dev/null | tr '\n' ' ')'"
+    echo "[diag] prop config='$(getprop sys.usb.config)' state='$(getprop sys.usb.state)' controller='$(getprop sys.usb.controller)'"
+    echo "[diag] selinux=$(getenforce 2>/dev/null)"
+    echo "[diag] avc='$(dmesg 2>/dev/null | grep 'avc:' | tail -6 | tr '\n' '|')'"
+}

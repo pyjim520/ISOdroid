@@ -1,3 +1,189 @@
 <resources>
     <string name="app_name">ISOdroid</string>
+
+    <!-- ============ 通用动作 ============ -->
+    <string name="action_cancel">Cancel</string>
+    <string name="action_done">Done</string>
+    <string name="action_add">Add</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_set">Set</string>
+    <string name="action_apply">Apply</string>
+    <string name="action_exit">Exit</string>
+    <string name="action_force">Force</string>
+    <string name="action_back">Back</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_add_item">Add Item</string>
+    <string name="action_browse_files">Browse files</string>
+    <string name="action_browse_folders">Browse folders</string>
+    <string name="action_detect_kernel_max">Detect kernel max</string>
+
+    <!-- ============ 权限/状态 ============ -->
+    <string name="root_required_msg">Root access is required to use this application.</string>
+
+    <!-- ============ 主界面：USB gadget ============ -->
+    <string name="title_usb_gadget">USB gadget</string>
+    <string name="title_enable_gadget">Enable USB gadget</string>
+    <string name="status_applying_usb">Applying USB change\u2026</string>
+    <string name="desc_gadget_luns">Phone presents its LUNs to the PC</string>
+    <string name="desc_gadget_turn_into_drive">Turn the phone into a USB drive</string>
+    <string name="status_waiting_host">Gadget on, but the PC has not enumerated it yet (plug the cable or rescan)</string>
+
+    <!-- ============ 主界面：镜像列表 ============ -->
+    <string name="title_disk_images">Disk images</string>
+    <string name="empty_no_images">No images yet</string>
+    <string name="empty_tap_add">Tap + to add an ISO or disk image</string>
+    <string name="label_lun">LUN %1$s</string>
+    <string name="label_cdrom">CD-ROM</string>
+    <string name="label_readonly">read-only</string>
+
+    <!-- ============ 错误提示 ============ -->
+    <string name="err_mount_failed">Error: Could not mount item</string>
+    <string name="err_eject_failed">Error: Could not eject item</string>
+    <string name="err_force_eject_failed">Error: Force eject failed</string>
+    <string name="err_probe_lun_failed">Error: Could not probe LUN limit</string>
+
+    <!-- ============ 移除确认 ============ -->
+    <string name="dlg_remove_title">Remove this item from the list?</string>
+    <string name="dlg_delete_from_storage">Delete from storage</string>
+
+    <!-- ============ 单项配置 ============ -->
+    <string name="label_display_name">Display name</string>
+    <string name="desc_display_name">Visible name only, the file keeps its name</string>
+    <string name="label_file">File</string>
+    <string name="label_read_only">Read-only</string>
+    <string name="desc_ro_forced_cdrom">Forced by CD-ROM</string>
+    <string name="desc_ro_auto">Auto (%1$s)</string>
+    <string name="desc_writes_blocked">Writes blocked</string>
+    <string name="desc_writable">Writable</string>
+    <string name="desc_auto_readonly">read-only</string>
+    <string name="desc_auto_writable">writable</string>
+    <string name="label_cdrom_emulation">CD-ROM emulation</string>
+    <string name="desc_cdrom_for_boot">For old BIOS/UEFI boot</string>
+
+    <!-- ============ FAT32 对话框 ============ -->
+    <string name="dlg_fat32_title">Image too small for FAT32</string>
+    <string name="dlg_fat32_msg">FAT32 needs a bigger image (min ~36MB) for this %1$s GB disk. Create it with another format instead?</string>
+
+    <!-- ============ 添加项目 ============ -->
+    <string name="title_add_item">Add item</string>
+    <string name="label_iso">ISO</string>
+    <string name="label_disk">Disk</string>
+    <string name="label_display_name_req">Display Name *</string>
+    <string name="hint_enter_display_name">Enter display name</string>
+    <string name="err_display_name_required">Display name is required</string>
+    <string name="label_iso_path">ISO File Path</string>
+    <string name="hint_enter_iso_path">Enter full path to ISO file</string>
+    <string name="err_iso_path_required">ISO file path is required</string>
+    <string name="status_checking_path">Checking path\u2026</string>
+    <string name="status_file_not_exist">File does not exist</string>
+    <string name="status_file_exists">File exists</string>
+    <string name="status_reading_file">Reading file\u2026</string>
+    <string name="msg_copied_app_storage">Copied into app storage</string>
+    <string name="err_could_not_read">Could not read this file</string>
+    <string name="msg_resolve_folder_failed">Could not resolve folder, type it manually</string>
+    <string name="label_folder_path">Folder Path</string>
+    <string name="hint_enter_folder_path">Enter full path to folder for creating disk image</string>
+    <string name="err_folder_path_required">Folder path is required</string>
+    <string name="status_folder_not_exist">Folder does not exist</string>
+    <string name="status_folder_exists">Folder exists</string>
+    <string name="label_disk_size">Disk Size (GB)</string>
+    <string name="hint_enter_disk_size">Enter disk size in GB</string>
+    <string name="err_disk_size">Disk size must be greater than 0</string>
+    <string name="label_format_summary">Format: %1$s (change in Settings)</string>
+
+    <!-- ============ 设置页 ============ -->
+    <string name="title_settings">Settings</string>
+    <string name="summary_android_defaults">Android defaults</string>
+    <string name="title_lun_limit">LUN limit</string>
+    <string name="summary_disable_gadget_to_change">Disable the USB gadget to change (%1$s)</string>
+    <string name="summary_device_count_one">%1$s device</string>
+    <string name="summary_device_count_other">%1$s devices</string>
+    <string name="summary_some_hosts_max8">\u00b7 some hosts show max 8</string>
+    <string name="title_usb_identity">USB identity</string>
+    <string name="title_disk_format">Disk image format</string>
+    <string name="title_allow_charging">Allow charging</string>
+    <string name="status_applying_change">Applying change\u2026</string>
+    <string name="status_charging_unsupported">Not supported by this kernel</string>
+    <string name="status_charging_enabled">Charging is enabled</string>
+    <string name="status_charging_suspended">Charging is suspended</string>
+    <string name="label_device_count">Device Count</string>
+    <string name="desc_hosts_max8">Some hosts show max 8 per USB device</string>
+    <string name="desc_simultaneous">Simultaneous virtual USB devices</string>
+    <string name="status_probing">Probing\u2026</string>
+    <string name="label_manufacturer">Manufacturer</string>
+    <string name="label_product">Product</string>
+    <string name="label_serial">Serial number</string>
+    <string name="hint_android_default">Android default</string>
+    <string name="desc_identity_applies">Applies on next enable. A new serial shows up as a new device on the PC.</string>
+    <string name="desc_format_used_for_new">Used when creating new disk images.</string>
+    <string name="err_format_not_supported">%1$s is not supported by this kernel</string>
+    <string name="dlg_kernel_lun_title">Kernel LUN limit</string>
+    <string name="dlg_kernel_lun_msg_rescan">This kernel supports up to %1$d LUNs, but most hosts only show the first 8 without a manual rescan. Apply as the limit?</string>
+    <string name="dlg_kernel_lun_msg">This kernel supports up to %1$d LUNs. Apply as the limit?</string>
+
+    <!-- ============ 磁盘格式 ============ -->
+    <string name="fmt_none">None (raw)</string>
+    <string name="probe_no_tool">no mkfs tool on this kernel</string>
+    <string name="probe_no_loop">no free loop device</string>
+
+    <!-- ================================================================
+         以下为 root 脚本输出的消息（assets/scripts/*.sh）。
+         脚本打印的是英文，UI 直接展示；"Success"/"Error" 前缀被
+         RootManager 用于逻辑判断，故只能在展示层翻译，见 ScriptMessages.kt
+         ================================================================ -->
+    <!-- 通用 -->
+    <string name="msg_error_prefix">Error</string>
+    <string name="msg_err_not_rooted">Device is not rooted</string>
+
+    <!-- turn_on_gadget.sh -->
+    <string name="msg_err_setup_mass_storage">Could not set up mass_storage (toggle off and retry)</string>
+    <string name="msg_err_bind_controller">Could not bind USB controller (toggle off and retry)</string>
+    <string name="msg_err_bind_not_stick">Bind did not stick (unplug cable, enable, replug)</string>
+
+    <!-- gadget_common.sh -->
+    <string name="msg_err_no_configfs">ConfigFS usb_gadget not found</string>
+    <string name="msg_err_no_gadget">No USB gadget found</string>
+
+    <!-- mount_item.sh / eject_item.sh -->
+    <string name="msg_err_gadget_not_bound">Gadget is not bound, toggle USB gadget off and on again</string>
+    <string name="msg_err_gadget_off">Gadget is off, enable USB gadget first</string>
+    <string name="msg_err_backing_not_found">Backing file not found: %1$s</string>
+    <string name="msg_err_no_free_slots">No free LUN slots</string>
+    <string name="msg_err_host_locked">Host locked this LUN (eject/unmount on the PC first, then retry)</string>
+    <string name="msg_err_host_locked_no_force">Host locked this LUN and this kernel has no forced_eject (eject/unmount on the PC first)</string>
+    <string name="msg_err_invalid_lun">Invalid LUN id</string>
+    <string name="msg_err_lun_not_found">LUN not found</string>
+    <string name="msg_err_force_eject_failed">Force eject failed</string>
+
+    <!-- probe_max_luns.sh -->
+    <string name="msg_err_probe_disable_first">Cannot probe (disable the USB gadget and retry)</string>
+    <string name="msg_err_probe_failed">Could not probe LUN limit</string>
+
+    <!-- create_disk_image.sh -->
+    <string name="msg_err_create_failed">Could not create disk image</string>
+    <string name="msg_err_truncate_failed">Failed to create image with truncate</string>
+    <string name="msg_err_no_mkfs_exfat">exFAT formatting needs a missing tool (mkfs.exfat)</string>
+    <string name="msg_err_mkfs_exfat_failed">mkfs.exfat failed</string>
+    <string name="msg_err_no_mkfs_fat32">FAT32 formatting needs a missing tool (newfs_msdos/mkfs.vfat)</string>
+    <string name="msg_err_fat32_no_loop">FAT32 formatting needs a free loop device</string>
+    <string name="msg_err_fat32_failed">FAT32 formatting failed</string>
+    <string name="msg_err_no_mkfs_ext4">ext4 formatting needs a missing tool (mkfs.ext4)</string>
+    <string name="msg_err_mkfs_ext4_failed">mkfs.ext4 failed</string>
+    <string name="msg_err_no_mkfs_ntfs">NTFS formatting needs a missing tool (mkfs.ntfs)</string>
+    <string name="msg_err_mkfs_ntfs_failed">mkfs.ntfs failed</string>
+    <string name="msg_err_no_mkfs_f2fs">F2FS formatting needs a missing tool (mkfs.f2fs)</string>
+    <string name="msg_err_f2fs_no_loop">F2FS formatting needs a free loop device</string>
+    <string name="msg_err_mkfs_f2fs_failed">mkfs.f2fs failed</string>
+
+    <!-- set_charging_state.sh -->
+    <string name="msg_err_charging_failed">Charging control did not take effect (no usable input_suspend/charging_enabled node)</string>
+
+    <!-- RootManager.kt -->
+    <string name="msg_err_delete_failed">Could not delete file</string>
+    <string name="msg_err_empty_path">Empty path</string>
+    <string name="msg_err_folder_empty">Folder path is empty</string>
+    <string name="msg_err_enable_gadget_failed">Could not enable USB gadget</string>
+    <string name="msg_err_set_charging_failed">Could not set charging state</string>
+    <string name="msg_err_exec_failed">Could not execute script - %1$s</string>
 </resources>

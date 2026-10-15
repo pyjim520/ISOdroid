@@ -19,6 +19,10 @@ TARGET=$(lun_dir_for "$CLEAN_ID")
 
 if [ -f "$TARGET/forced_eject" ]; then
     if echo "" > "$TARGET/forced_eject" 2>/dev/null; then
+        # Clear the flags too, otherwise the host keeps an empty optical drive
+        # enumerated for this LUN (see eject_item.sh for the full rationale).
+        echo 0 > "$TARGET/cdrom" 2>/dev/null || true
+        echo 0 > "$TARGET/ro" 2>/dev/null || true
         echo "Success:$CLEAN_ID"
         exit 0
     fi
@@ -34,6 +38,8 @@ if [ ! -f "$LUN_FILE" ]; then
     exit 1
 fi
 if echo "" > "$LUN_FILE" 2>/dev/null; then
+    echo 0 > "$TARGET/cdrom" 2>/dev/null || true
+    echo 0 > "$TARGET/ro" 2>/dev/null || true
     echo "Success:$CLEAN_ID"
 else
     echo "Error: Host locked this LUN and this kernel has no forced_eject (eject/unmount on the PC first)"

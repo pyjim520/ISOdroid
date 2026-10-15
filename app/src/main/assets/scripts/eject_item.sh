@@ -26,6 +26,11 @@ if [ ! -f "$LUN_FILE" ]; then
 fi
 
 if echo "" > "$LUN_FILE" 2>/dev/null; then
+    # Reset the LUN flags as well. Leaving cdrom=1 (or ro=1) on a LUN with no
+    # medium makes the host enumerate a permanent *empty* optical drive, and
+    # repeated mounts/ejects then shuffle the drive letters it assigns.
+    echo 0 > "$TARGET/cdrom" 2>/dev/null || true
+    echo 0 > "$TARGET/ro" 2>/dev/null || true
     echo "Success:$CLEAN_ID"
 else
     echo "Error: Host locked this LUN (eject/unmount on the PC first, then retry)"

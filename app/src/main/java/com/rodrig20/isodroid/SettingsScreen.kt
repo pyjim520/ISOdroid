@@ -50,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.rodrig20.isodroid.data.SettingsRepository
+import com.rodrig20.isodroid.util.ScriptMessages
 import com.rodrig20.isodroid.data.UsbIdentity
 import kotlinx.coroutines.launch
 
@@ -127,7 +128,7 @@ fun SettingsScreen(
         usbIdentity.manufacturer,
         usbIdentity.product,
         usbIdentity.serial
-    ).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "Android defaults" }
+    ).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { context.getString(R.string.summary_android_defaults) }
 
     // System back button/gesture returns to the home screen.
     BackHandler {
@@ -138,10 +139,10 @@ fun SettingsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Settings", fontWeight = FontWeight.Medium) },
+                title = { Text(context.getString(R.string.title_settings), fontWeight = FontWeight.Medium) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.Default.ArrowBack, contentDescription = context.getString(R.string.action_back))
                     }
                 },
             )
@@ -157,12 +158,15 @@ fun SettingsScreen(
             SectionHeader("USB")
             PreferenceRow(
                 icon = Icons.Default.Storage,
-                title = "LUN limit",
-                summary = if (isAppEnabled) "Disable the USB gadget to change ($maxDevices)"
+                title = context.getString(R.string.title_lun_limit),
+                summary = if (isAppEnabled) context.getString(R.string.summary_disable_gadget_to_change, maxDevices)
                 else {
                     val beyondHosts = maxDevices > 8
-                    "$maxDevices device${if (maxDevices != 1) "s" else ""}" +
-                        if (beyondHosts) " · some hosts show max 8" else ""
+                    context.getString(
+                        if (maxDevices != 1) R.string.summary_device_count_other
+                        else R.string.summary_device_count_one,
+                        maxDevices
+                    ) + if (beyondHosts) " " + context.getString(R.string.summary_some_hosts_max8) else ""
                 },
                 enabled = !isAppEnabled,
                 onClick = {
@@ -173,8 +177,8 @@ fun SettingsScreen(
             Divider()
             PreferenceRow(
                 icon = Icons.Default.Usb,
-                title = "USB identity",
-                summary = if (isAppEnabled) "Disable the USB gadget to change ($usbIdentitySummary)"
+                title = context.getString(R.string.title_usb_identity),
+                summary = if (isAppEnabled) context.getString(R.string.summary_disable_gadget_to_change, usbIdentitySummary)
                 else usbIdentitySummary,
                 enabled = !isAppEnabled,
                 onClick = {
@@ -186,8 +190,8 @@ fun SettingsScreen(
             )
             Divider()
             PreferenceRow(
-                title = "Disk image format",
-                summary = SettingsRepository.diskFormatLabel(diskFormat),
+                title = context.getString(R.string.title_disk_format),
+                summary = SettingsRepository.diskFormatLabel(context, diskFormat),
                 onClick = {
                     dialogFormat = diskFormat
                     showFormatDialog = true
@@ -196,11 +200,11 @@ fun SettingsScreen(
             Divider()
             PreferenceRow(
                 icon = Icons.Default.BatteryChargingFull,
-                title = "Allow charging",
-                summary = if (isChargingBusy) "Applying change..."
-                else if (!isChargingSupported) "Not supported by this kernel"
-                else if (!isChargingSuspended) "Charging is enabled"
-                else "Charging is suspended",
+                title = context.getString(R.string.title_allow_charging),
+                summary = if (isChargingBusy) context.getString(R.string.status_applying_change)
+                else if (!isChargingSupported) context.getString(R.string.status_charging_unsupported)
+                else if (!isChargingSuspended) context.getString(R.string.status_charging_enabled)
+                else context.getString(R.string.status_charging_suspended),
                 enabled = rootManager.isRooted && isChargingSupported && !isChargingBusy,
                 trailing = {
                     Switch(
@@ -212,7 +216,7 @@ fun SettingsScreen(
                                 try {
                                     val result = rootManager.setChargingState(!allowCharging)
                                     if (result.contains("Error")) {
-                                        snackbarHostState.showSnackbar(result)
+                                        snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
                                     }
                                 } finally {
                                     isChargingBusy = false
@@ -234,18 +238,18 @@ fun SettingsScreen(
             val parsed = dialogText.toIntOrNull()
             AlertDialog(
                 onDismissRequest = { showLunDialog = false },
-                title = { Text("LUN limit") },
+                title = { Text(context.getString(R.string.title_lun_limit)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = dialogText,
                             onValueChange = { dialogText = it },
-                            label = { Text("Device Count") },
+                            label = { Text(context.getString(R.string.label_device_count)) },
                             supportingText = {
                                 val limit = dialogText.toIntOrNull()
                                 Text(
-                                    if (limit != null && limit > 8) "Some hosts show max 8 per USB device"
-                                    else "Simultaneous virtual USB devices"
+                                    if (limit != null && limit > 8) context.getString(R.string.desc_hosts_max8)
+                                    else context.getString(R.string.desc_simultaneous)
                                 )
                             },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -264,11 +268,14 @@ fun SettingsScreen(
                                             if (probed != null) {
                                                 probedMax = probed
                                             } else {
-                                                snackbarHostState.showSnackbar(result)
+                                                snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
                                             }
                                         } else {
                                             snackbarHostState.showSnackbar(
-                                                result.ifBlank { "Error: Could not probe LUN limit" }
+                                                ScriptMessages.display(
+                                                    context,
+                                                    result.ifBlank { context.getString(R.string.err_probe_lun_failed) }
+                                                )
                                             )
                                         }
                                     } finally {
@@ -279,7 +286,7 @@ fun SettingsScreen(
                             enabled = rootManager.isRooted && !isProbing,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(if (isProbing) "Probing..." else "Detect kernel max")
+                            Text(if (isProbing) context.getString(R.string.status_probing) else context.getString(R.string.action_detect_kernel_max))
                         }
                     }
                 },
@@ -293,10 +300,10 @@ fun SettingsScreen(
                             }
                         },
                         enabled = parsed != null
-                    ) { Text("Set") }
+                    ) { Text(context.getString(R.string.action_set)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showLunDialog = false }) { Text("Cancel") }
+                    TextButton(onClick = { showLunDialog = false }) { Text(context.getString(R.string.action_cancel)) }
                 }
             )
         }
@@ -305,35 +312,35 @@ fun SettingsScreen(
         if (showIdentityDialog) {
             AlertDialog(
                 onDismissRequest = { showIdentityDialog = false },
-                title = { Text("USB identity") },
+                title = { Text(context.getString(R.string.title_usb_identity)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = dialogManufacturer,
                             onValueChange = { dialogManufacturer = it },
-                            label = { Text("Manufacturer") },
-                            placeholder = { Text("Android default") },
+                            label = { Text(context.getString(R.string.label_manufacturer)) },
+                            placeholder = { Text(context.getString(R.string.hint_android_default)) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
                         OutlinedTextField(
                             value = dialogProduct,
                             onValueChange = { dialogProduct = it },
-                            label = { Text("Product") },
-                            placeholder = { Text("Android default") },
+                            label = { Text(context.getString(R.string.label_product)) },
+                            placeholder = { Text(context.getString(R.string.hint_android_default)) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
                         OutlinedTextField(
                             value = dialogSerial,
                             onValueChange = { dialogSerial = it },
-                            label = { Text("Serial number") },
-                            placeholder = { Text("Android default") },
+                            label = { Text(context.getString(R.string.label_serial)) },
+                            placeholder = { Text(context.getString(R.string.hint_android_default)) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
                         Text(
-                            text = "Applies on next enable. A new serial shows up as a new device on the PC.",
+                            text = context.getString(R.string.desc_identity_applies),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -349,10 +356,10 @@ fun SettingsScreen(
                                 dialogSerial
                             )
                         }
-                    }) { Text("Set") }
+                    }) { Text(context.getString(R.string.action_set)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showIdentityDialog = false }) { Text("Cancel") }
+                    TextButton(onClick = { showIdentityDialog = false }) { Text(context.getString(R.string.action_cancel)) }
                 }
             )
         }
@@ -361,7 +368,7 @@ fun SettingsScreen(
         if (showFormatDialog) {
             AlertDialog(
                 onDismissRequest = { showFormatDialog = false },
-                title = { Text("Disk image format") },
+                title = { Text(context.getString(R.string.title_disk_format)) },
                 text = {
                     Column {
                         SettingsRepository.DISK_FORMATS.forEach { format ->
@@ -385,14 +392,14 @@ fun SettingsScreen(
                                 )
                                 Column(modifier = Modifier.padding(start = 8.dp)) {
                                     Text(
-                                        text = SettingsRepository.diskFormatLabel(format),
+                                        text = SettingsRepository.diskFormatLabel(context, format),
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = if (supported) MaterialTheme.colorScheme.onSurface
                                         else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     if (!reason.isNullOrEmpty()) {
                                         Text(
-                                            text = SettingsRepository.fsProbeReason(reason),
+                                            text = SettingsRepository.fsProbeReason(context, reason),
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = MaterialTheme.colorScheme.error
                                         )
@@ -401,7 +408,7 @@ fun SettingsScreen(
                             }
                         }
                         Text(
-                            text = "Used when creating new disk images.",
+                            text = context.getString(R.string.desc_format_used_for_new),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 8.dp)
@@ -413,7 +420,10 @@ fun SettingsScreen(
                         if (fsSupport?.get(dialogFormat)?.isNotEmpty() == true) {
                             coroutineScope.launch {
                                 snackbarHostState.showSnackbar(
-                                    "${SettingsRepository.diskFormatLabel(dialogFormat)} is not supported by this kernel"
+                                    context.getString(
+                                        R.string.err_format_not_supported,
+                                        SettingsRepository.diskFormatLabel(context, dialogFormat)
+                                    )
                                 )
                             }
                             return@TextButton
@@ -422,10 +432,10 @@ fun SettingsScreen(
                         coroutineScope.launch {
                             settingsRepository.setDiskFormat(dialogFormat)
                         }
-                    }) { Text("Set") }
+                    }) { Text(context.getString(R.string.action_set)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showFormatDialog = false }) { Text("Cancel") }
+                    TextButton(onClick = { showFormatDialog = false }) { Text(context.getString(R.string.action_cancel)) }
                 }
             )
         }
@@ -434,11 +444,11 @@ fun SettingsScreen(
         probedMax?.let { max ->
             AlertDialog(
                 onDismissRequest = { probedMax = null },
-                title = { Text("Kernel LUN limit") },
+                title = { Text(context.getString(R.string.dlg_kernel_lun_title)) },
                 text = {
                     Text(
-                        if (max > 8) "This kernel supports up to $max LUNs, but most hosts only show the first 8 without a manual rescan. Apply as the limit?"
-                        else "This kernel supports up to $max LUNs. Apply as the limit?"
+                        if (max > 8) context.getString(R.string.dlg_kernel_lun_msg_rescan, max)
+                        else context.getString(R.string.dlg_kernel_lun_msg, max)
                     )
                 },
                 confirmButton = {
@@ -448,10 +458,10 @@ fun SettingsScreen(
                         coroutineScope.launch {
                             settingsRepository.setMaxDevices(max)
                         }
-                    }) { Text("Apply") }
+                    }) { Text(context.getString(R.string.action_apply)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { probedMax = null }) { Text("Cancel") }
+                    TextButton(onClick = { probedMax = null }) { Text(context.getString(R.string.action_cancel)) }
                 }
             )
         }

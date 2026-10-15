@@ -16,10 +16,11 @@ gadget_locate || exit 1
 
 # Quiesce Android USB HAL so it does not re-bind mid-setup (main EBUSY source).
 setprop sys.usb.config none 2>/dev/null || true
+
 OLD_STATE=$(udc_state)
 if ! gadget_is_unbound; then
     unbind_gadget
-    poll_until_success 5 udc_state_changed_from "$OLD_STATE" || true
+    poll_until_success 15 udc_state_changed_from "$OLD_STATE" || true
 fi
 
 # Remove only our mass_storage link (keep adb/ffs links intact).
@@ -72,6 +73,7 @@ fi
 
 # Pre-create empty LUNs before bind to avoid EBUSY on stock kernels
 if ! gadget_ensure_function; then
+    gadget_dump_state
     echo "Error: Could not set up mass_storage (toggle off and retry)"
     exit 1
 fi
@@ -83,7 +85,14 @@ while [ $i -lt "$MAX_DEVICES" ]; do
     i=$((i + 1))
 done
 
-ln -s "$FUNC_PATH" "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || true
+rm -f "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || true
+if ! ln -s "$FUNC_PATH" "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null; then
+    # Diagnostics must come BEFORE the status line: RootManager takes the last
+    # non-blank line as the result, so the status must be printed last.
+    gadget_dump_state
+    echo "Error: Could not link mass_storage into $CONFIG_PATH (toggle off and retry)"
+    exit 1
+fi
 
 # Drop stale LUNs beyond the new limit; only empty ones are removed and the bare lun dir is never touched.
 i=$MAX_DEVICES
@@ -99,6 +108,7 @@ while [ $i -le 31 ]; do
 done
 
 if ! bind_gadget; then
+    gadget_dump_state
     echo "Error: Could not bind USB controller (toggle off and retry)"
     exit 1
 fi
@@ -111,6 +121,7 @@ if [ "$RC" -eq 0 ]; then
 elif [ "$RC" -eq 2 ]; then
     echo "Success:waiting-host"
 else
+    gadget_dump_state
     echo "Error: Bind did not stick (unplug cable, enable, replug)"
     exit 1
 fi
