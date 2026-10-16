@@ -57,6 +57,7 @@ import com.rodrig20.isodroid.data.SettingsRepository
 import com.rodrig20.isodroid.util.ScriptMessages
 import com.rodrig20.isodroid.data.UsbIdentity
 import com.rodrig20.isodroid.models.LibraryGate
+import com.rodrig20.isodroid.models.DiskItemOrder
 import kotlinx.coroutines.launch
 
 /**
@@ -113,7 +114,7 @@ fun SettingsScreen(
     val libraryActionEnabled = libraryGate == LibraryGate.DirectoryBlock.ALLOWED
     // 已隐藏的镜像：仅从列表移除，文件未改动（§6.3）。
     val allItems by usbViewModel.diskItemRepository.diskItems.collectAsState(initial = emptyList())
-    val hiddenItems = allItems.filter { it.isHidden }
+    val hiddenItems = allItems.filter { it.isHidden }.sortedWith(DiskItemOrder)
     var showHiddenDialog by remember { mutableStateOf(false) }
 
     // Probe tool support whenever the format dialog opens (fast, read-only).

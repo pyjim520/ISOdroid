@@ -104,6 +104,7 @@ class UsbStorageControllerTest {
         var snapshotAfterTurnOn: Result<UsbGadgetSnapshot>? = null
     ) : UsbBackend {
         val log = mutableListOf<String>()
+        var startedItems = emptyList<DiskItem>()
         var snapshotReads = 0
         val snapshotResponses = mutableListOf<Result<UsbGadgetSnapshot>>()
         var mountStarted: CompletableDeferred<Unit>? = null
@@ -124,6 +125,7 @@ class UsbStorageControllerTest {
         }
 
         override suspend fun turnOnGadget(selected: List<DiskItem>): String {
+            startedItems = selected
             log += "turnOn:${selected.size}"
             return turnOnResult
         }
@@ -388,6 +390,31 @@ class UsbStorageControllerTest {
     }
 
     // ---------- P1#2：写后必核验 ----------
+
+    @Test
+    fun startUsesDisplayOrderForPreloadAndLunAssociations() = runBlocking {
+        for (explicitSelection in listOf(false, true)) {
+            val ten = iso("Disk 10", "/ten.iso", selected = true)
+            val two = iso("disk 2", "/two.iso", selected = true)
+            val stored = listOf(ten, two)
+            val h = harness(
+                store = FakeStore(stored),
+                backend = FakeBackend(snapshotAfterTurnOn = Result.success(sharingSnapshot(
+                    LunFact("0", "/two.iso", true, true),
+                    LunFact("1", "/ten.iso", true, true)
+                )))
+            )
+
+            val result = h.controller.startSharing(if (explicitSelection) stored else null)
+
+            assertEquals("Success", result)
+            assertEquals(listOf(two, ten), h.backend.startedItems)
+            val byLun = h.associations.set.associations.associateBy { it.lunId }
+            assertEquals(two.id, byLun["0"]?.itemId)
+            assertEquals(ten.id, byLun["1"]?.itemId)
+            assertEquals("排序不改写持久列表", stored, h.store.items)
+        }
+    }
 
     @Test
 

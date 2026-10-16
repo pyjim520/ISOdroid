@@ -75,16 +75,16 @@
     <string name="summary_android_defaults">Android defaults</string>
     <string name="title_lun_limit">LUN limit</string>
     <string name="summary_disable_gadget_to_change">Disable the USB gadget to change (%1$s)</string>
-    <string name="summary_device_count_one">%1$s device</string>
-    <string name="summary_device_count_other">%1$s devices</string>
+    <string name="summary_device_count_one">%1$s LUN</string>
+    <string name="summary_device_count_other">%1$s LUNs</string>
     <string name="summary_some_hosts_max8">\u00b7 some hosts show max 8</string>
     <string name="title_usb_identity">USB identity</string>
     <string name="title_disk_format">Disk image format</string>
     <string name="status_applying_change">Applying change\u2026</string>
     <string name="status_charging_unsupported">Not supported by this kernel</string>
-    <string name="label_device_count">Device Count</string>
+    <string name="label_device_count">LUN count</string>
     <string name="desc_hosts_max8">Some hosts show max 8 per USB device</string>
-    <string name="desc_simultaneous">Simultaneous virtual USB devices</string>
+    <string name="desc_simultaneous">Each image uses one logical unit (LUN)</string>
     <string name="status_probing">Probing\u2026</string>
     <string name="label_manufacturer">Manufacturer</string>
     <string name="label_product">Product</string>
@@ -92,15 +92,15 @@
     <string name="hint_android_default">Android default</string>
     <string name="desc_identity_applies">Applies on next enable. A new serial shows up as a new device on the PC.</string>
     <string name="desc_format_used_for_new">Used when creating new disk images.</string>
-    <string name="err_format_not_supported">%1$s is not supported by this kernel</string>
+    <string name="err_format_not_supported">Cannot create %1$s images right now</string>
     <string name="dlg_kernel_lun_title">Kernel LUN limit</string>
     <string name="dlg_kernel_lun_msg_rescan">This kernel supports up to %1$d LUNs, but most hosts only show the first 8 without a manual rescan. Apply as the limit?</string>
     <string name="dlg_kernel_lun_msg">This kernel supports up to %1$d LUNs. Apply as the limit?</string>
 
     <!-- ============ 磁盘格式 ============ -->
     <string name="fmt_none">None (raw)</string>
-    <string name="probe_no_tool">no mkfs tool on this kernel</string>
-    <string name="probe_no_loop">no free loop device</string>
+    <string name="probe_no_tool">Formatting tool missing</string>
+    <string name="probe_no_loop">No usable loop device</string>
 
     <!-- ================================================================
          以下为 root 脚本输出的消息（assets/scripts/*.sh）。
@@ -195,7 +195,7 @@
     <string name="library_repair">Re-authorize</string>
     <string name="library_change">Change folder</string>
     <string name="empty_all_hidden">All images are hidden</string>
-    <string name="empty_all_hidden_hint">Files are still there - restore them in Settings</string>
+    <string name="empty_all_hidden_hint">Restore visibility in Settings</string>
     <string name="status_file_task_busy">Working on files\u2026</string>
     <string name="label_file_missing">File missing</string>
     <string name="library_dir_summary">Used to create, import and scan images</string>

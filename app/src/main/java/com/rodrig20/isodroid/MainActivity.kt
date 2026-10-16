@@ -83,6 +83,7 @@ import com.rodrig20.isodroid.models.FileEntryRequest
 import com.rodrig20.isodroid.models.DiskImageNaming
 import com.rodrig20.isodroid.models.DiskImageSize
 import com.rodrig20.isodroid.models.DiskItem
+import com.rodrig20.isodroid.models.DiskItemOrder
 import com.rodrig20.isodroid.ui.theme.ISOdroidTheme
 import com.rodrig20.isodroid.util.IsoLog
 import com.rodrig20.isodroid.util.ScriptMessages
@@ -559,8 +560,7 @@ fun HomeScreen(
                 }
             }
             item { SectionHeader(context.getString(R.string.title_disk_images)) }
-            // 区分「一个镜像都没有」与「全部被隐藏」：后者要说清文件还在，
-            // 可以去设置里恢复，否则用户会以为文件消失了（计划 §3.2）。
+            // 空态区分没有记录与全部隐藏；隐藏项可在设置中恢复显示。
             if (itemList.isEmpty()) {
                 item {
                     PreferenceRow(
@@ -579,7 +579,7 @@ fun HomeScreen(
                 }
             }
             // Display all disk items in the list
-            items(items = itemList.filter { !it.isHidden }, key = { it.id }) { item ->
+            items(items = itemList.filter { !it.isHidden }.sortedWith(DiskItemOrder), key = { it.id }) { item ->
                 val lunId = usbViewModel.lunIdOf(item)
                 val mounted = lunId != null
                 // 共享关闭时勾选只保存选择；共享运行时勾选立即挂载/弹出。

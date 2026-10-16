@@ -2,6 +2,7 @@ package com.rodrig20.isodroid.manager
 
 import com.rodrig20.isodroid.models.BackingPath
 import com.rodrig20.isodroid.models.DiskItem
+import com.rodrig20.isodroid.models.DiskItemOrder
 import com.rodrig20.isodroid.models.MountAssociation
 import com.rodrig20.isodroid.models.UsbGadgetSnapshot
 import kotlinx.coroutines.delay
@@ -181,7 +182,7 @@ class UsbStorageController(
         }
     }
 
-    /** 当前选中的镜像，按持久配置顺序。 */
+    /** 读取持久选择；启动时按显示名称排序。 */
     suspend fun selectedItems(): List<DiskItem> =
         store.items().filter { it.isSelected && !it.isHidden }
 
@@ -231,7 +232,8 @@ class UsbStorageController(
         _state.value = _state.value.copy(busy = true, lastError = null)
         var wroteDevice = false
         try {
-            val visible = (selected ?: selectedItems()).filter { !it.isHidden }
+            // 启动顺序与列表一致，同一份列表同时用于预装和建立 LUN 关联。
+            val visible = (selected ?: selectedItems()).filter { !it.isHidden }.sortedWith(DiskItemOrder)
             val error = validateSelection(visible)
             if (error != null) return@withLock error
 

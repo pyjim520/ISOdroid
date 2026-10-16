@@ -1,6 +1,5 @@
 #!/system/bin/sh
-# Probe which disk image formats this kernel can create.
-# Checks mkfs tool presence
+# 只读探测格式化工具与所需 loop 设备的可用性。
 
 
 # First match wins: absolute vendor path, then PATH lookup.

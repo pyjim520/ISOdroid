@@ -75,16 +75,16 @@
     <string name="summary_android_defaults">Android 默认值</string>
     <string name="title_lun_limit">LUN 上限</string>
     <string name="summary_disable_gadget_to_change">请先停用 USB 设备才能修改（%1$s）</string>
-    <string name="summary_device_count_one">%1$s 个设备</string>
-    <string name="summary_device_count_other">%1$s 个设备</string>
+    <string name="summary_device_count_one">%1$s 个 LUN</string>
+    <string name="summary_device_count_other">%1$s 个 LUN</string>
     <string name="summary_some_hosts_max8">· 部分主机最多显示 8 个</string>
     <string name="title_usb_identity">USB 标识</string>
     <string name="title_disk_format">磁盘镜像格式</string>
     <string name="status_applying_change">正在应用更改…</string>
     <string name="status_charging_unsupported">当前内核不支持</string>
-    <string name="label_device_count">设备数量</string>
+    <string name="label_device_count">LUN 数量</string>
     <string name="desc_hosts_max8">部分主机每个 USB 设备最多显示 8 个</string>
-    <string name="desc_simultaneous">同时模拟的虚拟 USB 设备数</string>
+    <string name="desc_simultaneous">每个镜像使用一个逻辑单元（LUN）</string>
     <string name="status_probing">正在探测…</string>
     <string name="label_manufacturer">制造商</string>
     <string name="label_product">产品名</string>
@@ -92,14 +92,14 @@
     <string name="hint_android_default">Android 默认</string>
     <string name="desc_identity_applies">下次启用时生效。新的序列号会让电脑将其识别为新设备。</string>
     <string name="desc_format_used_for_new">创建新磁盘镜像时使用。</string>
-    <string name="err_format_not_supported">当前内核不支持 %1$s</string>
+    <string name="err_format_not_supported">当前无法创建 %1$s 镜像</string>
     <string name="dlg_kernel_lun_title">内核 LUN 上限</string>
     <string name="dlg_kernel_lun_msg_rescan">当前内核最多支持 %1$d 个 LUN，但多数主机在不手动重新扫描时只显示前 8 个。是否将其设为上限？</string>
     <string name="dlg_kernel_lun_msg">当前内核最多支持 %1$d 个 LUN。是否将其设为上限？</string>
 
     <!-- ============ 磁盘格式 ============ -->
     <string name="fmt_none">无（裸镜像）</string>
-    <string name="probe_no_tool">当前内核没有 mkfs 工具</string>
+    <string name="probe_no_tool">缺少格式化工具</string>
     <string name="probe_no_loop">没有可用的 loop 设备</string>
 
     <!-- ================================================================
@@ -195,7 +195,7 @@
     <string name="library_repair">重新授权</string>
     <string name="library_change">更换目录</string>
     <string name="empty_all_hidden">所有镜像已隐藏</string>
-    <string name="empty_all_hidden_hint">文件仍在，可在设置中恢复</string>
+    <string name="empty_all_hidden_hint">可在设置中恢复显示</string>
     <string name="status_file_task_busy">正在处理文件\u2026</string>
     <string name="label_file_missing">文件缺失</string>
     <string name="library_dir_summary">用于创建、导入和扫描镜像</string>

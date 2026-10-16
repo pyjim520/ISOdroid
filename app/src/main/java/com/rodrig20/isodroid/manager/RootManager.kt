@@ -300,8 +300,7 @@ class RootManager(context: Context) {
     }
 
     /**
-     * Probes which disk image formats this kernel can create (tool layer).
-     * Read-only: creates nothing.
+     * 只读探测格式化工具与所需 loop 设备的可用性，不执行格式化。
      * @return "Success:<fmt>=<0|1>[:reason] ..." or "Error: ..." for UI feedback
      */
     suspend fun probeFsTools(): String {
