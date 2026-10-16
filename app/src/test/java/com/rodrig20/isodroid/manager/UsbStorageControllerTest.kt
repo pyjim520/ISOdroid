@@ -232,6 +232,91 @@ class UsbStorageControllerTest {
     }
 
     @Test
+    fun selectingBeyondLunLimitKeepsExistingSelection() = runBlocking {
+        val first = iso("a", "/a.iso")
+        val second = iso("b", "/b.iso")
+        val h = harness(store = FakeStore(listOf(first, second)), maxDevices = 1)
+
+        assertEquals("Success", h.controller.setSelected(first, true))
+        assertEquals("Error: Selection exceeds LUN limit (1)", h.controller.setSelected(second, true))
+        assertEquals(listOf(first.copy(isSelected = true), second), h.store.items)
+        assertTrue(h.backend.log.isEmpty())
+    }
+
+    @Test
+    fun repeatingSelectionUsesCurrentRecordEvenWhenAlreadyOverLimit() = runBlocking {
+        val stale = iso("a", "/a.iso")
+        val current = stale.copy(isSelected = true, name = "renamed")
+        val items = listOf(current, iso("b", "/b.iso", selected = true))
+        val h = harness(store = FakeStore(items), maxDevices = 1)
+
+        assertEquals("Success", h.controller.setSelected(stale, true))
+        assertEquals(items, h.store.items)
+    }
+
+    @Test
+    fun deselectingIsAllowedWhenExistingSelectionExceedsLunLimit() = runBlocking {
+        val first = iso("a", "/a.iso", selected = true)
+        val second = iso("b", "/b.iso", selected = true)
+        val h = harness(store = FakeStore(listOf(first, second)), maxDevices = 1)
+
+        assertEquals("Success", h.controller.setSelected(second, false))
+        assertEquals(listOf(first, second.copy(isSelected = false)), h.store.items)
+    }
+
+    @Test
+    fun hiddenSelectionDoesNotUseAnAvailableLun() = runBlocking {
+        val hidden = iso("hidden", "/hidden.iso", selected = true, hidden = true)
+        val visible = iso("visible", "/visible.iso")
+        val h = harness(store = FakeStore(listOf(hidden, visible)), maxDevices = 1)
+
+        assertEquals("Success", h.controller.setSelected(visible, true))
+        assertEquals(listOf(hidden, visible.copy(isSelected = true)), h.store.items)
+    }
+
+    @Test
+    fun staleSelectedRecordCannotBypassLunLimit() = runBlocking {
+        val first = iso("a", "/a.iso", selected = true)
+        val second = iso("b", "/b.iso")
+        val items = listOf(first, second)
+        val h = harness(store = FakeStore(items), maxDevices = 1)
+
+        assertEquals(
+            "Error: Selection exceeds LUN limit (1)",
+            h.controller.setSelected(second.copy(isSelected = true), true)
+        )
+        assertEquals(items, h.store.items)
+    }
+
+    @Test(timeout = 5000)
+    fun concurrentSelectionRequestsShareTheLunLimit() = runBlocking {
+        val first = iso("a", "/a.iso")
+        val second = iso("b", "/b.iso")
+        val store = FakeStore(listOf(first, second))
+        val readingLimit = CompletableDeferred<Unit>()
+        val resumeLimitRead = CompletableDeferred<Unit>()
+        val controller = UsbStorageController(
+            backend = FakeBackend(), store = store, associations = FakeAssociations(),
+            fileOps = FakeFileOps(), bootId = { BOOT },
+            maxDevices = {
+                readingLimit.complete(Unit)
+                resumeLimitRead.await()
+                1
+            }
+        )
+
+        val a = async { controller.setSelected(first, true) }
+        readingLimit.await()
+        val b = async { controller.setSelected(second, true) }
+        yield()
+        resumeLimitRead.complete(Unit)
+
+        assertEquals("Success", a.await())
+        assertEquals("Error: Selection exceeds LUN limit (1)", b.await())
+        assertEquals(listOf(first.copy(isSelected = true), second), store.items)
+    }
+
+    @Test
 
     // T10
     fun refreshOnlyReadsAndNeverWritesConfigfs() = runBlocking {
@@ -264,8 +349,18 @@ class UsbStorageControllerTest {
 
         val result = h.controller.startSharing(listOf(iso("a", "/a.iso"), iso("b", "/b.iso")))
 
-        assertTrue(result.startsWith("Error"))
-        assertTrue(h.backend.log.none { it.startsWith("turnOn") })
+        assertEquals("Error: Selection exceeds LUN limit (1)", result)
+        assertTrue(h.backend.log.isEmpty())
+    }
+
+    @Test
+    fun persistedSelectionAboveCurrentLunLimitIsRejectedBeforeAnyUsbAction() = runBlocking {
+        val items = listOf(iso("a", "/a.iso", selected = true), iso("b", "/b.iso", selected = true))
+        val h = harness(store = FakeStore(items), maxDevices = 1)
+
+        assertEquals("Error: Selection exceeds LUN limit (1)", h.controller.startSharing())
+        assertEquals(items, h.store.items)
+        assertTrue(h.backend.log.isEmpty())
     }
 
     @Test

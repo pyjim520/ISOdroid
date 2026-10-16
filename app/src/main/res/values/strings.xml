@@ -162,6 +162,7 @@
     <string name="msg_err_enable_gadget_failed">Could not enable USB gadget</string>
     <string name="msg_err_set_charging_failed">Could not set charging state</string>
     <string name="msg_err_exec_failed">Could not execute script - %1$s</string>
+    <string name="msg_err_selection_limit">Select up to %1$s image(s). Deselect another image first.</string>
     <string name="status_select_images_first">Select an image first</string>
     <string name="status_selected_count">%1$d image(s) selected, turn on to share</string>
     <string name="label_pending_share">Pending</string>
@@ -197,7 +198,7 @@
     <string name="empty_all_hidden_hint">Files are still there - restore them in Settings</string>
     <string name="status_file_task_busy">Working on files\u2026</string>
     <string name="label_file_missing">File missing</string>
-    <string name="library_dir_summary">New folder is used for later create, import and scan; existing records and sharing stay as they are</string>
+    <string name="library_dir_summary">Used to create, import and scan images</string>
     <string name="library_block_busy">Wait for the current image operation to finish</string>
     <string name="library_block_sharing">Turn USB sharing off first</string>
     <string name="library_block_media">Eject the mounted image first</string>
@@ -207,11 +208,11 @@
     <string name="status_charging_resumed">Charging is allowed</string>
     <string name="status_charging_failed">Could not read charging state</string>
     <string name="dlg_library_setup_title">Choose an image folder</string>
-    <string name="dlg_library_setup_msg">Create, import and scan all use this folder. You only choose it once.</string>
+    <string name="dlg_library_setup_msg">Used to create, import and scan images.</string>
     <string name="dlg_library_reauth_title">Re-authorize the image folder</string>
-    <string name="dlg_library_reauth_msg">Access to the image folder expired. Choose the same folder again to continue.</string>
+    <string name="dlg_library_reauth_msg">Choose the same folder to restore access.</string>
     <string name="dlg_library_unavailable_title">Image folder unavailable</string>
-    <string name="dlg_library_unavailable_msg">The folder could not be read right now. Retry, or choose another folder.</string>
+    <string name="dlg_library_unavailable_msg">Retry or choose another folder.</string>
     <string name="action_retry">Retry</string>
     <string name="action_choose_folder">Choose folder</string>
     <string name="action_change_folder">Change folder</string></resources>

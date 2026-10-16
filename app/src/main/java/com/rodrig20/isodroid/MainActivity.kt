@@ -585,7 +585,11 @@ fun HomeScreen(
                 // 共享关闭时勾选只保存选择；共享运行时勾选立即挂载/弹出。
                 val onToggle = { checkedNow: Boolean ->
                     if (!usbState.isSharing) {
-                        usbViewModel.setSelected(item, checkedNow)
+                        usbViewModel.setSelected(item, checkedNow) { result ->
+                            if (result.startsWith("Error")) coroutineScope.launch {
+                                snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                            }
+                        }
                     } else if (checkedNow) {
                         usbViewModel.mountItem(item) { result ->
                             coroutineScope.launch {

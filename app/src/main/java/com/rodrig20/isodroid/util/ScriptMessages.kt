@@ -9,6 +9,8 @@ import com.rodrig20.isodroid.R
  */
 object ScriptMessages {
 
+    private val selectionLimit = Regex("Error: Selection exceeds LUN limit \\(([0-9]+)\\)")
+
     /** A message that carries a value after a fixed prefix. */
     private class Prefixed(val prefix: String, val res: Int)
 
@@ -97,6 +99,10 @@ object ScriptMessages {
         if (msg.isEmpty()) return msg
 
         exact[msg]?.let { return context.getString(it) }
+
+        selectionLimit.matchEntire(msg)?.let {
+            return context.getString(R.string.msg_err_selection_limit, it.groupValues[1])
+        }
 
         for (rule in prefixed) {
             if (msg.startsWith(rule.prefix)) {

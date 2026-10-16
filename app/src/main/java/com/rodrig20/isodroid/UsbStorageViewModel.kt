@@ -681,8 +681,8 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
     /** 重新核验真实状态（回前台、用户主动刷新）。只读，不写设备。 */
     fun refresh() = viewModelScope.launch { controller.refresh() }
 
-    fun setSelected(item: DiskItem, selected: Boolean) =
-        viewModelScope.launch { controller.setSelected(item, selected) }
+    fun setSelected(item: DiskItem, selected: Boolean, onResult: (String) -> Unit) =
+        viewModelScope.launch { onResult(controller.setSelected(item, selected)) }
 
     fun occupancyOf(item: DiskItem): Occupancy = controller.occupancyOf(item)
     fun canEdit(item: DiskItem): Boolean = controller.canEdit(item)

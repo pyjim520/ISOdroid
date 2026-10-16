@@ -162,6 +162,7 @@
     <string name="msg_err_enable_gadget_failed">无法启用 USB 设备</string>
     <string name="msg_err_set_charging_failed">无法设置充电状态</string>
     <string name="msg_err_exec_failed">脚本执行失败 - %1$s</string>
+    <string name="msg_err_selection_limit">最多可选择 %1$s 个镜像，请先取消其他选择</string>
     <string name="status_select_images_first">请先选择镜像</string>
     <string name="status_selected_count">已选择 %1$d 个镜像，开启后共享</string>
     <string name="label_pending_share">待共享</string>
@@ -197,7 +198,7 @@
     <string name="empty_all_hidden_hint">文件仍在，可在设置中恢复</string>
     <string name="status_file_task_busy">正在处理文件\u2026</string>
     <string name="label_file_missing">文件缺失</string>
-    <string name="library_dir_summary">新目录用于后续创建、导入和扫描；已有镜像记录与共享保持原状</string>
+    <string name="library_dir_summary">用于创建、导入和扫描镜像</string>
     <string name="library_block_busy">请等待当前镜像操作完成</string>
     <string name="library_block_sharing">请先停止 USB 共享</string>
     <string name="library_block_media">请先弹出已挂载的镜像</string>
@@ -207,11 +208,11 @@
     <string name="status_charging_resumed">允许充电</string>
     <string name="status_charging_failed">无法读取充电状态</string>
     <string name="dlg_library_setup_title">选择镜像文件夹</string>
-    <string name="dlg_library_setup_msg">创建、导入和扫描都会使用这个文件夹。只需选择一次。</string>
+    <string name="dlg_library_setup_msg">用于创建、导入和扫描镜像。</string>
     <string name="dlg_library_reauth_title">重新授权镜像文件夹</string>
-    <string name="dlg_library_reauth_msg">镜像文件夹的访问授权已失效。请再次选择同一个文件夹以继续。</string>
+    <string name="dlg_library_reauth_msg">请选择原文件夹以恢复访问。</string>
     <string name="dlg_library_unavailable_title">镜像文件夹不可用</string>
-    <string name="dlg_library_unavailable_msg">当前无法读取该文件夹。可以重试，或更换目录。</string>
+    <string name="dlg_library_unavailable_msg">请重试或更换文件夹。</string>
     <string name="action_retry">重试</string>
     <string name="action_choose_folder">选择文件夹</string>
     <string name="action_change_folder">更换目录</string></resources>

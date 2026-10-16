@@ -186,10 +186,23 @@ class UsbStorageController(
         store.items().filter { it.isSelected && !it.isHidden }
 
     /** 保存单个条目的选择状态。共享运行时由挂载/弹出结果决定。 */
-    suspend fun setSelected(item: DiskItem, selected: Boolean) = usbMutex.withLock {
+    suspend fun setSelected(item: DiskItem, selected: Boolean): String = usbMutex.withLock {
         // 关闭态点击若排在启动后才获得锁，已是过期操作，不能只改选择却漏掉实际挂载。
-        if (_state.value.isSharing) return@withLock
-        updateItem(item) { it.copy(isSelected = selected) }
+        if (_state.value.isSharing) return@withLock "Success"
+        val limit = maxDevices()
+        var result = "Success"
+        // 数量检查与选择写入共用最新列表；重复勾选、取消勾选不占新增名额。
+        store.mutate { items ->
+            val current = items.firstOrNull { it.id == item.id } ?: return@mutate null
+            if (current.isSelected == selected) return@mutate null
+            if (selected && !current.isHidden && items.count { it.isSelected && !it.isHidden } >= limit) {
+                result = "Error: Selection exceeds LUN limit ($limit)"
+                null
+            } else {
+                items.map { if (it.id == current.id) it.copy(isSelected = selected) else it }
+            }
+        }
+        result
     }
 
     /** 只改本次字段，不能用弹窗/点击时的整条旧记录覆盖并发保存的配置。 */
