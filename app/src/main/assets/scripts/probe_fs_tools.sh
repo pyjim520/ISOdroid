@@ -28,13 +28,15 @@ if [ -n "$(resolve_tool mkfs.exfat)" ]; then
 else
     OUT="$OUT exfat=0:no-tool"
 fi
-# vfat32: newfs_msdos/mkfs.vfat plus a loop device (block device needed).
-if [ -n "$(resolve_tool newfs_msdos)" ] || [ -n "$(resolve_tool mkfs.vfat)" ]; then
+# FAT32 与创建流程保持相同优先级：newfs 需要 loop，mkfs.vfat 直接写文件。
+if [ -n "$(resolve_tool newfs_msdos)" ]; then
     if loop_available; then
         OUT="$OUT vfat32=1"
     else
         OUT="$OUT vfat32=0:no-loop"
     fi
+elif [ -n "$(resolve_tool mkfs.vfat)" ]; then
+    OUT="$OUT vfat32=1"
 else
     OUT="$OUT vfat32=0:no-tool"
 fi

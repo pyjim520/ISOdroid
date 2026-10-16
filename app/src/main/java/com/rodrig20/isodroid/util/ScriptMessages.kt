@@ -68,9 +68,22 @@ object ScriptMessages {
         "Error: F2FS formatting needs a missing tool (mkfs.f2fs)" to R.string.msg_err_no_mkfs_f2fs,
         "Error: F2FS formatting needs a free loop device" to R.string.msg_err_f2fs_no_loop,
         "Error: mkfs.f2fs failed" to R.string.msg_err_mkfs_f2fs_failed,
+        "Error: Could not detach loop device" to R.string.msg_err_loop_detach_failed,
 
         // set_charging_state.sh
-        "Error: Charging control did not take effect (no usable input_suspend/charging_enabled node)" to R.string.msg_err_charging_failed
+        "Error: Charging control did not take effect (no usable input_suspend/charging_enabled node)" to R.string.msg_err_charging_failed,
+
+        // 镜像库：目录管理门禁（与设置页禁用态显示的原因共用同一条文案）
+        "Error: Wait for the current operation to finish" to R.string.library_block_busy,
+        "Error: Turn USB sharing off before changing the image library" to R.string.library_block_sharing,
+        "Error: Eject the mounted image before changing the image library" to R.string.library_block_media,
+
+        // 镜像库：创建与导入
+        "Error: Select an image folder first" to R.string.err_no_library,
+        "Error: Target already exists" to R.string.msg_err_target_exists,
+        "Error: Only .iso and .img files can be imported" to R.string.msg_err_import_only_images,
+        "Error: Could not import image" to R.string.msg_err_import_failed,
+        "Error: Could not publish disk image" to R.string.msg_err_create_failed
     )
 
     /**

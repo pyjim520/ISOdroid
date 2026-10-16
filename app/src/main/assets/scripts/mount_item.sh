@@ -46,7 +46,10 @@ TARGET=$(lun_dir_for "$SELECTED_LUN")
 FILE_NODE="$TARGET/file"
 
 # Ensure the LUN is empty before touching flags.
-echo "" > "$FILE_NODE" 2>/dev/null || true
+if ! printf '\n' > "$FILE_NODE" 2>/dev/null; then
+    echo "Error: Host locked this LUN (eject/unmount on the PC first, then retry)"
+    exit 1
+fi
 
 # LUN flags, written while the LUN is still empty.
 # Explicit per-item values win; empty falls back to
@@ -70,13 +73,25 @@ if [ "$CDROM_VALUE" = "1" ]; then
     RO_VALUE=1
 fi
 
-echo "$RO_VALUE" > "$TARGET/ro" 2>/dev/null || true
+# 关键标志必须在发布 backing 前写入并回读；不能带着旧标志挂载新镜像。
+if ! printf '%s\n' "$RO_VALUE" > "$TARGET/ro" 2>/dev/null; then
+    echo "Error: Could not set read-only flag"
+    exit 1
+fi
 echo 1 > "$TARGET/removable" 2>/dev/null || true
-echo "$CDROM_VALUE" > "$TARGET/cdrom" 2>/dev/null || true
+if ! printf '%s\n' "$CDROM_VALUE" > "$TARGET/cdrom" 2>/dev/null; then
+    echo "Error: Could not set CD-ROM flag"
+    exit 1
+fi
+if [ "$(cat "$TARGET/ro" 2>/dev/null)" != "$RO_VALUE" ] ||
+   [ "$(cat "$TARGET/cdrom" 2>/dev/null)" != "$CDROM_VALUE" ]; then
+    echo "Error: LUN flags did not match the requested values"
+    exit 1
+fi
 # inquiry_string is cosmetic (never fail the mount if the kernel refuses it bound).
 printf '%s' "$DISPLAY_NAME" 2>/dev/null | cut -c1-16 > "$TARGET/inquiry_string" 2>/dev/null || true
 
-if echo "$BACKING" > "$FILE_NODE" 2>/dev/null; then
+if printf '%s\n' "$BACKING" > "$FILE_NODE" 2>/dev/null; then
     echo "Success:$SELECTED_LUN"
 else
     # Roll the flags back: they were set before the backing file. Leaving

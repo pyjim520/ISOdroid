@@ -1,0 +1,764 @@
+package com.rodrig20.isodroid.manager
+
+import com.rodrig20.isodroid.models.BackingPath
+import com.rodrig20.isodroid.models.DiskItem
+import com.rodrig20.isodroid.models.MountAssociation
+import com.rodrig20.isodroid.models.UsbGadgetSnapshot
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.InternalSerializationApi
+
+/** 目标 gadget 与 function；关联记录里保存它们，避免把别的 gadget 的占用算进来。 */
+private const val GADGET_NAME = "g1"
+private const val FUNCTION_NAME = "mass_storage.0"
+
+/** 建立关联时的观测次数与间隔：覆盖「主机打开 LUN 前后」两种渲染形态。 */
+private const val OBSERVE_SAMPLES = 3
+private const val OBSERVE_INTERVAL_MS = 1200L
+
+/**
+ * 某个条目底层文件的占用判定。
+ *
+ * 三态是刻意的：**「无法确认关联」绝不能退化成「空闲」**。
+ * 内核通过 FUSE 视图回报的路径会丢失挂载根（实测 `/storage/emulated/0/...`
+ * 被回报成 `/0/...`），所以路径字符串不等**不代表**文件没被占用。
+ */
+enum class Occupancy {
+    /** 已确认没有 LUN 占用介质。 */
+    FREE,
+
+    /** 已确认被占用（含本条目自己的装载，以及任何无法排除的占用）。 */
+    OCCUPIED,
+
+    /** 无法确认：快照读取失败，或存在占用但无法把任何一条关联到本条目。 */
+    UNKNOWN
+}
+
+/**
+ * USB 共享的唯一串行入口。
+ *
+ * 设计要点：
+ * - 一个 USB Mutex 保护 ConfigFS 读写、相关选择写入与关联写入；持锁后重新读取最新配置。
+ * - 界面只提交动作、观察 StateFlow。
+ * - 「选中」只来自持久配置，「实际装载」只来自只读快照，「关联」只来自回读确认的记录。
+ *
+ * 批量启动在绑定前预装；运行中的单项操作不重新绑定整个 USB。
+ */
+@OptIn(InternalSerializationApi::class)
+class UsbStorageController(
+    private val backend: UsbBackend,
+    private val store: DiskItemStore,
+    private val associations: MountAssociationStore,
+    private val fileOps: FileOps,
+    private val maxDevices: suspend () -> Int,
+    private val bootId: suspend () -> String,
+    private val fileOpsMutex: Mutex = Mutex()
+) {
+    private val usbMutex = Mutex()
+
+    private val _state = MutableStateFlow(UsbStorageState())
+    val state: StateFlow<UsbStorageState> = _state.asStateFlow()
+
+    /**
+     * 读取真实状态，核对关联，并采纳可确认的选择。
+     *
+     * 只读取：不 mount、不绑定、不改 ConfigFS。
+     */
+    suspend fun refresh() = usbMutex.withLock { refreshLocked() }
+
+    /** @return true 表示快照可信；false 表示核验失败（状态已标记为不可信）。 */
+    private suspend fun refreshLocked(): Boolean {
+        val snapshotResult = backend.readSnapshot()
+        val snapshot = snapshotResult.getOrNull()
+        if (snapshot == null) {
+            // 核验失败与「没有共享」必须可区分：保留旧快照不可信，直接标记失败。
+            // 关联一并视为不可用 —— 没有内核事实就无法核对，界面显示核验失败。
+            _state.value = _state.value.copy(
+                snapshotOk = false,
+                snapshotError = snapshotResult.exceptionOrNull()?.message,
+                snapshot = null,
+                verified = true,
+                unassociatedLuns = emptyList(),
+                validAssociations = emptyList()
+            )
+            return false
+        }
+
+        val valid = reconcileAssociations(snapshot)
+        adoptSelectionLocked(valid)
+        _state.value = _state.value.copy(
+            snapshotOk = true,
+            snapshotError = null,
+            snapshot = snapshot,
+            verified = true,
+            validAssociations = valid,
+            unassociatedLuns = computeUnassociated(snapshot, valid)
+        )
+        return true
+    }
+
+    /**
+     * 把快照标记为不可信。
+     *
+     * 设备写入之后若发生异常或协程取消，刷新会被跳过，旧快照就与设备实际状态
+     * 脱节。此时必须显式失效，让界面显示「无法核验」而不是继续展示过期事实
+     * —— 否则用户会基于错误信息做删除/覆盖判断。
+     */
+    private fun invalidateSnapshotLocked() {
+        _state.value = _state.value.copy(
+            snapshotOk = false,
+            snapshotError = "Error: USB state is unknown after an interrupted operation",
+            snapshot = null,
+            verified = true,
+            unassociatedLuns = emptyList(),
+            validAssociations = emptyList()
+        )
+    }
+
+    /**
+     * 每次恢复先读内核，再核对关联（决策 B 规则 3）。
+     *
+     * 任一条不成立即丢弃该关联：LUN 不存在、LUN 为空、**内核回报原文变化**、
+     * ro/cdrom 变化、或 bootId 不同。
+     *
+     * 「丢弃」的准确含义（两种「记录」要分清）：
+     * - **用户的镜像记录与选择（DiskItem）一律不改写** —— 丢弃关联不等于取消选择，
+     *   更不等于删除条目；界面只把它显示成「未装载」。
+     * - 关联存储里那条**已失效的运行时事实会被清掉**，免得它继续参与后续判定
+     *   （真机上内核回报的路径字符串会随进程视角变化，留着只会误关联）。
+     */
+    private suspend fun reconcileAssociations(snapshot: UsbGadgetSnapshot): List<MountAssociation> {
+        val currentBootId = bootId()
+        val stored = associations.current()
+
+        // 设备重启后整份关联失效（规则 2）。
+        if (stored.bootId != currentBootId) {
+            if (stored.associations.isNotEmpty()) {
+                associations.clearAll()
+            }
+            return emptyList()
+        }
+
+        val kept = stored.associations.filter { association ->
+            val lun = snapshot.luns.firstOrNull { it.lunId == association.lunId }
+            lun != null &&
+                lun.hasMedia &&
+                // 只接受实际观测过的形态；变成未观测形态即丢弃。
+                lun.backingPath in association.observedBackings &&
+                lun.readOnly == association.readOnly &&
+                lun.cdrom == association.cdrom
+        }
+
+        // 清掉已失效的条目，避免它们继续影响后续判定。
+        val dropped = stored.associations - kept.toSet()
+        dropped.forEach { associations.clearLun(it.lunId) }
+        return kept
+    }
+
+    /**
+     * 把仍被内核占用且关联成立的镜像采纳为「已选中」。
+     *
+     * 与旧实现的关键区别：不再用路径字符串去匹配记录 —— 那在本设备上必然失败。
+     */
+    private suspend fun adoptSelectionLocked(
+        valid: List<MountAssociation>
+    ) {
+        if (valid.isEmpty()) return
+
+        val targetIds: Set<java.util.UUID> = valid.map { it.itemId }.toSet()
+        store.mutate { items ->
+            var changed = false
+            val updated = items.map { item ->
+                if (item.isHidden || item.isSelected || item.id !in targetIds) return@map item
+                changed = true
+                item.copy(isSelected = true)
+            }
+            if (changed) updated else null
+        }
+    }
+
+    /** 当前选中的镜像，按持久配置顺序。 */
+    suspend fun selectedItems(): List<DiskItem> =
+        store.items().filter { it.isSelected && !it.isHidden }
+
+    /** 保存单个条目的选择状态。共享运行时由挂载/弹出结果决定。 */
+    suspend fun setSelected(item: DiskItem, selected: Boolean) = usbMutex.withLock {
+        // 关闭态点击若排在启动后才获得锁，已是过期操作，不能只改选择却漏掉实际挂载。
+        if (_state.value.isSharing) return@withLock
+        updateItem(item) { it.copy(isSelected = selected) }
+    }
+
+    /** 只改本次字段，不能用弹窗/点击时的整条旧记录覆盖并发保存的配置。 */
+    private suspend fun updateItem(item: DiskItem, transform: (DiskItem) -> DiskItem) {
+        store.mutate { items -> items.map { if (it.id == item.id) transform(it) else it } }
+    }
+
+    /** 配置编辑与 USB 写入互斥，提交时重新核验，弹窗打开时的 enabled 不作安全依据。 */
+    suspend fun editItem(item: DiskItem, transform: (DiskItem) -> DiskItem): String = usbMutex.withLock {
+        if (!refreshLocked() || occupancyOf(item) != Occupancy.FREE) {
+            return@withLock "Error: Cannot confirm the image is not in use"
+        }
+        updateItem(item, transform)
+        "Success"
+    }
+
+    /**
+     * 启动共享。
+     *
+     * 镜像在**绑定之前**由脚本一次装好，主机首次枚举就看到完整设备；
+     * 前置校验失败时在影响 USB 之前就返回。
+     * 一旦发生过设备写操作，**无论成功失败都必须重新核验** —— 否则部分失败后
+     * 界面会继续显示旧状态（例如「已关闭」而实际上 A 已挂载）。
+     */
+    suspend fun startSharing(selected: List<DiskItem>? = null): String = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        var wroteDevice = false
+        try {
+            val visible = (selected ?: selectedItems()).filter { !it.isHidden }
+            val error = validateSelection(visible)
+            if (error != null) return@withLock error
+
+            // 启动前必须在串行区内重新核验。内核状态可能已被外部改变（另一个
+            // 工具、上一次异常收尾），而「无法核验」绝不能当成「已停止」——
+            // 那会在仍占用的情况下再写一次 USB 配置。
+            if (!refreshLocked()) {
+                val e = "Error: Could not verify USB state"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+            // 仍有介质占用（未关联的残留）时不能启动：脚本会拒绝，这里给出明确原因。
+            val stray = _state.value.snapshot?.luns?.count { it.hasMedia } ?: 0
+            if (stray > 0) {
+                val e = "Error: A LUN still holds media (turn USB sharing off first)"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+
+            wroteDevice = true
+            val turnedOn = backend.turnOnGadget(visible)
+            if (!turnedOn.startsWith("Success")) {
+                refreshLocked()
+                _state.value = _state.value.copy(lastError = turnedOn)
+                return@withLock turnedOn
+            }
+
+            // 脚本按顺序把镜像装进 LUN 0..n-1；回读确认后逐条建立关联。
+            val unconfirmed = recordAssociationsAfterStart(visible)
+
+            val verified = refreshLocked()
+            if (unconfirmed.isNotEmpty()) {
+                // 设备已写入但回读没确认：不能报成功。界面会显示核验失败与未关联介质，
+                // 用户不会误以为可以安全地再次挂载同一镜像。
+                val e = "Error: Could not confirm ${unconfirmed.size} of ${visible.size} images"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+            if (!verified || !_state.value.isSharing || visible.any { !isMounted(it) }) {
+                val e = "Error: Could not verify USB state after starting sharing"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+            if (turnedOn.contains("waiting-host")) return@withLock "Success:waiting-host"
+            "Success"
+        } catch (t: Throwable) {
+            // 已经写过设备却中断：快照不再可信，必须显式失效而不是留着旧值。
+            if (wroteDevice) invalidateSnapshotLocked()
+            throw t
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * 批量启动后一次性回读并建立关联。
+     *
+     * 脚本按顺序装入 LUN 0..n-1，所以每个条目的 LUN 是已知的；只需要读一次快照，
+     * 把每条 LUN 上**实际观测到**的原文记录下来。任何一条读不到就不为它建关联
+     * —— 没有内核事实就不猜测。
+     *
+     * @return 没能确认的条目。**必须由调用方报出**：静默跳过会让界面显示成功，
+     *   而用户看不到自己以为已共享的镜像其实没有关联，再次挂载就可能重复占用。
+     */
+    private suspend fun recordAssociationsAfterStart(visible: List<DiskItem>): List<DiskItem> {
+        if (visible.isEmpty()) return emptyList()
+        val snapshot = backend.readSnapshot().getOrNull() ?: return visible
+        val currentBootId = bootId()
+        val unconfirmed = mutableListOf<DiskItem>()
+        visible.forEachIndexed { index, item ->
+            val lun = snapshot.luns.firstOrNull { it.lunId == index.toString() && it.hasMedia }
+            if (lun == null || lun.readOnly != (item.cdrom || item.effectiveReadOnly()) || lun.cdrom != item.cdrom) {
+                unconfirmed += item
+                return@forEachIndexed
+            }
+            associations.record(
+                MountAssociation(
+                    itemId = item.id,
+                    requestPath = BackingPath.of(item) ?: "",
+                    gadget = GADGET_NAME,
+                    function = FUNCTION_NAME,
+                    lunId = lun.lunId,
+                    observedBackings = listOf(lun.backingPath),
+                    readOnly = lun.readOnly,
+                    cdrom = lun.cdrom,
+                    bootId = currentBootId
+                )
+            )
+            updateItem(item) { it.copy(isSelected = true) }
+        }
+        return unconfirmed
+    }
+
+    /**
+     * 在 USB 串行区内重新确认「可以安全修改 USB 配置」，然后执行 [block]。
+     *
+     * 设置页原先只依据界面上的 `isSharing == false` 就写仓库。界面状态可能是
+     * 过期的，更关键的是**核验失败**（无法读到内核）并不等于「已停止」——
+     * 此时修改 LUN 上限或 USB 标识会作用在一个未知状态的设备上。
+     *
+     * @return null 表示已执行；非 null 是拒绝原因
+     */
+    suspend fun withUsbConfigWritable(block: suspend () -> Unit): String? = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        try {
+            if (!refreshLocked()) {
+                val e = "Error: Could not verify USB state"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+            // 仍有介质占用时不允许改配置：改上限会改变哪些槽位会被发布。
+            val occupied = _state.value.snapshot?.luns?.count { it.hasMedia } ?: 0
+            if (_state.value.isSharing || occupied > 0) {
+                val e = "Error: Turn USB sharing off before changing USB settings"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+            block()
+            null
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * 在 USB 串行区内重新读取真实状态，并把**占用事实**交给 [block] 执行。
+     *
+     * 与 [withUsbConfigWritable] 的区别：这里**不**要求状态可核验，也**不**要求
+     * 未共享。目录设置只写 DataStore，不改任何 USB 配置，也不动已挂载 LUN 的
+     * configfs `file`；是否允许由调用方按 `LibraryGate` 的规则判定（状态未知时允许）。
+     *
+     * 存在的意义是**把门禁判定与提交放进同一个短串行区**：SAF 校验可能持续数秒，
+     * 若先在区外判定、再在区外提交，校验期间用户启动共享就会在被判定为「空闲」之后
+     * 完成换库，违反「共享时禁止换目录」。
+     *
+     * 传给 [block] 的 [UsbSerialOccupancy] 不含 `busy`：区内的 busy 只代表本次调用
+     * 自己，调用方判门禁时不应把它算成「别的操作在跑」。
+     *
+     * [block] 运行期间本控制器不可被其他 USB 操作插入；因此块内只做短操作
+     * （写设置、释放/持久化授权），慢速枚举留在区外。
+     *
+     * @return [block] 的返回值
+     */
+    suspend fun <T> withUsbSerialOccupancy(block: suspend (UsbSerialOccupancy) -> T): T = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        try {
+            // 重新读内核：本地状态可能已被外部变化（拔插、主机挂载）超越。
+            // 读取失败也不拒绝 —— 状态未知不是「已确认占用」的证据。
+            refreshLocked()
+            val state = _state.value
+            block(
+                UsbSerialOccupancy(
+                    snapshotOk = state.snapshotOk,
+                    isSharing = state.isSharing,
+                    anyLunHasMedia = state.anyLunHasMedia
+                )
+            )
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * 停止共享。
+     *
+     * 遇主机锁定立即停止后续关闭，不自动强制弹出，也不谎报关闭。
+     */
+    suspend fun stopSharing(): String = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        var wroteDevice = false
+        try {
+            // 缓存可能已失效；读不到介质列表时绝不能跳过逐 LUN 安全弹出。
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            val occupied = _state.value.snapshot?.luns?.filter { it.hasMedia } ?: emptyList()
+            for (lun in occupied) {
+                wroteDevice = true
+                val result = backend.ejectItem(lun.lunId)
+                if (!result.startsWith("Success")) {
+                    refreshLocked()
+                    _state.value = _state.value.copy(lastError = result)
+                    return@withLock result
+                }
+                associations.clearLun(lun.lunId)
+            }
+
+            wroteDevice = true
+            val turnedOff = backend.turnOffGadget()
+            val verified = refreshLocked()
+            if (!turnedOff.startsWith("Success")) {
+                _state.value = _state.value.copy(lastError = turnedOff)
+                return@withLock turnedOff
+            }
+            if (!verified || _state.value.isSharing || _state.value.anyLunHasMedia) {
+                val e = "Error: Could not confirm USB sharing has stopped"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+            "Success"
+        } catch (t: Throwable) {
+            if (wroteDevice) invalidateSnapshotLocked()
+            throw t
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /** 共享运行时挂载单个镜像；写入并回读成功后才建立关联与选择。 */
+    suspend fun mountSelected(item: DiskItem): String = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        var wroteDevice = false
+        try {
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            // 上一次写入成功但回读失败时会留下未关联介质；身份未知不能当成空闲重试。
+            if (_state.value.unassociatedLuns.isNotEmpty()) {
+                return@withLock "Error: Unassociated media is still mounted (turn USB sharing off first)"
+            }
+            if (isBackingMountedElsewhere(item)) {
+                val e = "Error: This image is already shared on another slot"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+
+            wroteDevice = true
+            val result = backend.mountItem(item)
+            if (!result.startsWith("Success")) {
+                refreshLocked()
+                _state.value = _state.value.copy(lastError = result)
+                return@withLock result
+            }
+            // 回读没确认就不能报成功：否则界面显示已装载，再次操作可能重复占用。
+            if (!recordAssociationAfterMount(item, result)) {
+                val e = "Error: Could not confirm the image was mounted"
+                refreshLocked()
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
+            if (!refreshLocked() || !isMounted(item)) {
+                return@withLock "Error: Could not confirm the image was mounted"
+            }
+            result
+        } catch (t: Throwable) {
+            if (wroteDevice) invalidateSnapshotLocked()
+            throw t
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * 共享运行时取消某个镜像。
+     *
+     * 已装载 → 弹出后取消选择。
+     * 未装载但**确认未占用** → 只取消选择，不做任何 USB 操作（决策 B 规则 6 对应的行为）。
+     * 无法确认 → 不改动，返回错误。
+     */
+    suspend fun ejectSelected(item: DiskItem): String = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        var wroteDevice = false
+        try {
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            val lunId = lunIdOf(item)
+            if (lunId == null) {
+                // 没有关联或关联已失效。只有在确认没有任何介质被占用时才允许只取消选择。
+                return@withLock when (occupancyOf(item)) {
+                    Occupancy.FREE -> {
+                        updateItem(item) { it.copy(isSelected = false) }
+                        associations.clearItem(item.id)
+                        "Success"
+                    }
+                    Occupancy.OCCUPIED, Occupancy.UNKNOWN ->
+                        "Error: Cannot confirm this image is unmounted"
+                }
+            }
+            wroteDevice = true
+            val result = backend.ejectItem(lunId)
+            if (result.startsWith("Success")) {
+                updateItem(item) { it.copy(isSelected = false) }
+                associations.clearItem(item.id)
+            } else {
+                _state.value = _state.value.copy(lastError = result)
+            }
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            result
+        } catch (t: Throwable) {
+            if (wroteDevice) invalidateSnapshotLocked()
+            throw t
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /** 强制弹出；调用方必须先取得用户对数据风险的确认。 */
+    suspend fun forceEjectSelected(item: DiskItem): String = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        var wroteDevice = false
+        try {
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            val lunId = lunIdOf(item) ?: return@withLock "Error: Not mounted"
+            wroteDevice = true
+            val result = backend.forceEjectItem(lunId)
+            if (result.startsWith("Success")) {
+                updateItem(item) { it.copy(isSelected = false) }
+                associations.clearItem(item.id)
+            }
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            result
+        } catch (t: Throwable) {
+            if (wroteDevice) invalidateSnapshotLocked()
+            throw t
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * 删除条目（可同时删除底层文件）。
+     *
+     * 必须走这里而不是从界面直接调文件删除：弹窗打开后设备状态可能已经变化，
+     * 只在界面上禁用删除图标不足以保证安全。这里在串行区内**重新核验**占用。
+     */
+    suspend fun deleteItem(item: DiskItem, deleteFile: Boolean): String = usbMutex.withLock {
+        // 与扫描/创建共用文件锁，顺序固定 USB → 文件；防止旧扫描结果重新登记已删文件。
+        // 文件任务可能很长；不能持 USB 锁等待它，否则会阻塞正常停止共享。
+        if (!fileOpsMutex.tryLock()) return@withLock "Error: Image library is busy"
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        try {
+            // 重新读取内核状态：不能沿用弹窗打开时的旧判定。
+            refreshLocked()
+
+            val occupancy = occupancyOf(item)
+            if (occupancy != Occupancy.FREE) {
+                val msg = when (occupancy) {
+                    Occupancy.OCCUPIED -> "Error: Image is in use by the USB gadget"
+                    else -> "Error: Cannot confirm the image is not in use"
+                }
+                _state.value = _state.value.copy(lastError = msg)
+                return@withLock msg
+            }
+
+            if (deleteFile) {
+                val path = BackingPath.of(item)
+                    ?: return@withLock "Error: Missing backing path"
+                val deleted = fileOps.deleteFile(path)
+                if (!deleted.startsWith("Success")) {
+                    _state.value = _state.value.copy(lastError = deleted)
+                    return@withLock deleted
+                }
+            }
+
+            store.remove(item.id)
+            associations.clearItem(item.id)
+            refreshLocked()
+            "Success"
+        } finally {
+            fileOpsMutex.unlock()
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * 写入成功后回读内核，记录**观察到的原文**。
+     *
+     * 关键：不要求它等于请求路径 —— 内核通过 FUSE 视图回报的路径会丢失挂载根
+     * （实测 `/storage/emulated/0/...` 被回报为 `/0/...`），要求相等就永远建不了关联。
+     * 回读失败时不建立关联：没有内核事实就不猜测。
+     */
+    private suspend fun recordAssociationAfterMount(item: DiskItem, mountResult: String): Boolean {
+        val lunId = mountResult.substringAfter("Success:", "").trim().trimStart(':')
+        if (lunId.isEmpty()) return false
+
+        val observed = observeLun(lunId)
+        val lun = observed.lun ?: return false
+        if (observed.forms.isEmpty()) return false
+        if (lun.readOnly != (item.cdrom || item.effectiveReadOnly()) || lun.cdrom != item.cdrom) return false
+
+        associations.record(
+            MountAssociation(
+                itemId = item.id,
+                requestPath = BackingPath.of(item) ?: "",
+                gadget = GADGET_NAME,
+                function = FUNCTION_NAME,
+                lunId = lun.lunId,
+                observedBackings = observed.forms,
+                readOnly = lun.readOnly,
+                cdrom = lun.cdrom,
+                bootId = bootId()
+            )
+        )
+        // 只有回读确认后才保存选择。
+        updateItem(item) { it.copy(isSelected = true) }
+        return true
+    }
+
+    /**
+     * 同一 backing 是否已装载在**别的** LUN 上。
+     *
+     * 一个可写镜像被同时装进两个 LUN，主机侧会出现两个可写卷指向同一镜像，
+     * 两边的写入互相破坏。装载前必须核验重复占用。
+     */
+    private fun isBackingMountedElsewhere(item: DiskItem): Boolean {
+        val raw = BackingPath.of(item) ?: return false
+        val backing = BackingPath.normalize(raw) ?: return false
+        return _state.value.validAssociations.any { association ->
+            association.itemId == item.id || BackingPath.sameTarget(association.requestPath, backing)
+        }
+    }
+
+    /** 一次观测的产物：见到的形态集合 + 最后一次读到的 LUN 事实。 */
+    private class LunObservation(
+        val forms: MutableList<String> = mutableListOf(),
+        var lun: com.rodrig20.isodroid.models.LunFact? = null
+    )
+
+    /**
+     * 观测指定 LUN 的 backing 形态。
+     *
+     * 内核在主机打开 LUN 前后会用不同方式渲染同一路径（写入的原始字符串 / `d_path()` 的结果），
+     * 且 `d_path()` 与读取进程的挂载命名空间有关。这里在挂载后做有限次采样，
+     * 把**实际观测到**的形态都收集起来；连续两次相同即认为已稳定，提前结束。
+     *
+     * 只记录观测值，不推断任何未观测形态。顺带返回最后一次读到的 LUN 事实，
+     * 避免为了取 ro/cdrom 再多读一次内核。
+     */
+    private suspend fun observeLun(lunId: String): LunObservation {
+        val result = LunObservation()
+        repeat(OBSERVE_SAMPLES) { index ->
+            if (index > 0) delay(OBSERVE_INTERVAL_MS)
+            val lun = backend.readSnapshot().getOrNull()
+                ?.luns?.firstOrNull { it.lunId == lunId && it.hasMedia } ?: return result
+            result.lun = lun
+            if (lun.backingPath !in result.forms) result.forms += lun.backingPath
+            // 第二次采样仍然只有一个形态 ⇒ 已稳定，无需继续等待。
+            if (index >= 1 && result.forms.size == 1) return result
+        }
+        return result
+    }
+
+    /**
+     * 内核里被占用、但没有任何有效关联指向它的 LUN。
+     *
+     * 界面必须显示这类占用，否则用户看到「未选中」却不知道设备正占着介质。
+     */
+    private fun computeUnassociated(
+        snapshot: UsbGadgetSnapshot,
+        valid: List<MountAssociation>
+    ): List<com.rodrig20.isodroid.models.LunFact> {
+        val claimed = valid.map { it.lunId }.toSet()
+        return snapshot.luns.filter { it.hasMedia && it.lunId !in claimed }
+    }
+
+    /**
+     * 只从列表移除（隐藏），**不删除文件**。
+     *
+     * 同时取消选择：隐藏项若仍带选择，下次启动的共享集合会变得难以解释。
+     * 占用或核验失败时禁止 —— 隐藏一个正在被内核使用的文件会让用户失去对它的线索。
+     */
+    suspend fun hideItem(item: DiskItem): String = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        try {
+            refreshLocked()
+            val occupancy = occupancyOf(item)
+            if (occupancy != Occupancy.FREE) {
+                val msg = when (occupancy) {
+                    Occupancy.OCCUPIED -> "Error: Image is in use by the USB gadget"
+                    else -> "Error: Cannot confirm the image is not in use"
+                }
+                _state.value = _state.value.copy(lastError = msg)
+                return@withLock msg
+            }
+            updateItem(item) { it.copy(isHidden = true, isSelected = false) }
+            "Success"
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
+
+    /**
+     * 恢复隐藏项：保留 UUID 与模式等配置，并保持未选中。
+     *
+     * 已经存在于隐藏记录的文件被显式重新添加时也走这里 —— 恢复原记录而不是
+     * 新建 UUID，否则同一文件会出现两条历史。
+     */
+    suspend fun restoreItem(item: DiskItem): String = usbMutex.withLock {
+        updateItem(item) { it.copy(isHidden = false, isSelected = false) }
+        "Success"
+    }
+
+    // ---- 运行时查询 ----
+
+    /** 该条目当前是否真的装载在内核里（来自有效关联 + 内核占用）。 */
+    fun lunIdOf(item: DiskItem): String? =
+        _state.value.validAssociations.firstOrNull { it.itemId == item.id }?.lunId
+
+    fun isMounted(item: DiskItem): Boolean = lunIdOf(item) != null
+
+    /**
+     * 该条目底层文件的占用判定。
+     *
+     * 存在任何占用且无法把它关联到本条目时返回 [Occupancy.UNKNOWN]，
+     * **不返回 FREE** —— 路径字符串不等不能证明文件空闲。
+     */
+    fun occupancyOf(item: DiskItem): Occupancy {
+        val s = _state.value
+        if (!s.snapshotOk) return Occupancy.UNKNOWN
+        val snapshot = s.snapshot ?: return Occupancy.UNKNOWN
+        if (snapshot.luns.none { it.hasMedia }) return Occupancy.FREE
+        // 有介质被占用：只有确认属于本条目时才允许操作，其余一律视为无法确认。
+        return if (lunIdOf(item) != null) Occupancy.OCCUPIED else Occupancy.UNKNOWN
+    }
+
+    /** 能否编辑该条目。 */
+    fun canEdit(item: DiskItem): Boolean = occupancyOf(item) == Occupancy.FREE
+
+    /** 能否移除该条目。 */
+    fun canRemove(item: DiskItem): Boolean = occupancyOf(item) == Occupancy.FREE
+
+    // ---- 校验 ----
+
+    /**
+     * 启动前校验；返回 null 表示可以继续。
+     *
+     * 失败发生在任何 unbind/bind 之前，保证不会「先拆掉现有共享再发现参数不对」。
+     */
+    private suspend fun validateSelection(selected: List<DiskItem>): String? {
+        val visible = selected.filter { !it.isHidden }
+        if (visible.isEmpty()) return "Error: No images selected"
+
+        val limit = maxDevices()
+        if (visible.size > limit) {
+            return "Error: Selection exceeds LUN limit ($limit)"
+        }
+
+        val backings = visible.mapNotNull { BackingPath.normalize(BackingPath.of(it)) }
+        if (backings.size != visible.size) {
+            return "Error: Selected image has no usable backing path"
+        }
+        val duplicates = backings.groupingBy { it }.eachCount().filter { it.value > 1 }.keys
+        if (duplicates.isNotEmpty()) {
+            return "Error: Duplicate backing path in selection"
+        }
+        return null
+    }
+}

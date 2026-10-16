@@ -29,10 +29,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -51,67 +54,41 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.google.accompanist.systemuicontroller.rememberSystemUiController
-import com.rodrig20.isodroid.data.DiskItemRepository
+import com.rodrig20.isodroid.data.LibrarySetting
 import com.rodrig20.isodroid.data.SettingsRepository
-import com.rodrig20.isodroid.data.createAndAddDiskItem
 import com.rodrig20.isodroid.manager.RootManager
+import com.rodrig20.isodroid.manager.UsbStorageState
+import com.rodrig20.isodroid.models.FileAction
+import com.rodrig20.isodroid.models.FileEntryRequest
+import com.rodrig20.isodroid.models.DiskImageNaming
+import com.rodrig20.isodroid.models.DiskImageSize
 import com.rodrig20.isodroid.models.DiskItem
 import com.rodrig20.isodroid.ui.theme.ISOdroidTheme
 import com.rodrig20.isodroid.util.IsoLog
 import com.rodrig20.isodroid.util.ScriptMessages
-import com.rodrig20.isodroid.utils.getDisplayName
-import com.rodrig20.isodroid.utils.getRealPathFromTreeUri
-import com.rodrig20.isodroid.utils.getRealPathFromURI
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.InternalSerializationApi
-import java.io.File
 
-/**
- * Copies a content URI into app-private storage so the USB gadget (which
- * needs a real file path, not a content:// URI) can use it. Returns the
- * absolute path of the copy, or null when the content can't be read.
- */
-private suspend fun copyUriToAppStorage(context: Context, uri: Uri): String? =
-    withContext(Dispatchers.IO) {
-        try {
-            val rawName = getDisplayName(context, uri)?.takeIf { it.isNotBlank() }
-                ?: "image_${System.currentTimeMillis()}.iso"
-            val safeName = File(rawName).name
-            val dir = File(context.filesDir, "images").apply { mkdirs() }
-            val out = File(dir, safeName)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                out.outputStream().use { output -> input.copyTo(output) }
-            } ?: return@withContext null
-            out.absolutePath
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-
-// Screen navigation sealed class to handle different screens in the app
-sealed class Screen {
-    object Home : Screen()
-    object Settings : Screen()
-}
 
 /**
  * Main activity for the ISOdroid application
@@ -171,6 +148,12 @@ private fun modeLabel(context: Context, mode: String): String =
         if (mode.equals("Disk", ignoreCase = true)) R.string.label_disk else R.string.label_iso
     )
 
+// Screen navigation sealed class to handle different screens in the app
+sealed class Screen {
+    object Home : Screen()
+    object Settings : Screen()
+}
+
 /**
  * Main App composable that handles the application lifecycle and navigation
  * Manages app state, root checks, and screen navigation
@@ -180,17 +163,11 @@ private fun modeLabel(context: Context, mode: String): String =
 fun App() {
     // State management for app navigation and state
     var currentScreen by remember { mutableStateOf<Screen>(Screen.Home) }
-    val context = LocalContext.current
-    val settingsRepository = remember { SettingsRepository(context) }
-    val diskItemRepository = remember { DiskItemRepository(context) }
-    // Observe maximum devices setting from data store
-    val maxDevices by settingsRepository.maxDevicesFlow.collectAsState(initial = 15)
-    val rootManager = remember { RootManager(context) }
-    // Observe app enabled state from root manager
-    val isAppEnabled by rootManager.isAppEnabledFlow.collectAsState()
+    // 运行时事实由控制器持有：共享是否开启、每个镜像实际装载在哪个 LUN。
+    val usbViewModel: UsbStorageViewModel = viewModel()
+    val usbState by usbViewModel.usbState.collectAsState()
     var isRooted by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
-    val coroutineScope = rememberCoroutineScope()
 
     // System UI controller to manage status bar and navigation bar colors
     val systemUiController = rememberSystemUiController()
@@ -224,19 +201,30 @@ fun App() {
         )
     }
 
-    // Initialize app when maxDevices changes
-    LaunchedEffect(maxDevices) {
-        rootManager.setMaxDevicesProvider { maxDevices }
-        rootManager.checkRoot()
-        isRooted = rootManager.isRooted
-        IsoLog.i("root check: isRooted=${rootManager.isRooted}")
-        if (rootManager.isRooted) {
-            // Once root is granted, capture what makes a device work or not.
-            rootManager.logRootEnvironment()
+    // 只做初始化与一次只读核验：打开 App 不启动、停止或恢复任何挂载。
+    LaunchedEffect(Unit) {
+        usbViewModel.initialize {
+            isRooted = usbViewModel.isRooted
+            IsoLog.i("root check: isRooted=${usbViewModel.isRooted}")
+            isLoading = false
+            // 首次进入主页：已配置库时立即扫描一次。
+            usbViewModel.scanLibrary()
         }
-        rootManager.initializeAppState()
-        rootManager.getChargingState() // Initialize charging state
-        isLoading = false
+    }
+
+    // 回前台重新核验：设备状态可能被外部工具、主机或系统改变，
+    // 只靠启动时那一次读取会让界面一直沿用过期状态。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                usbViewModel.refresh()
+                // 回前台是固定的扫描触发点之一：外部可能刚把文件复制进来。
+                usbViewModel.scanLibrary()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Handle app loading and root status
@@ -250,65 +238,131 @@ fun App() {
         // Render appropriate screen based on navigation state
         // Shared snackbar state so enable/disable errors surface in the UI instead of failing silently.
         val snackbarHostState = remember { SnackbarHostState() }
-        // While a turn on/off script runs, lock the toggle with a
-        // progress bar so taps feel answered immediately.
-        var isToggling by remember { mutableStateOf(false) }
-        when (currentScreen) {
-            is Screen.Home -> HomeScreen(
-                isAppEnabled = isAppEnabled,
-                snackbarHostState = snackbarHostState,
-                isToggling = isToggling,
-                onAppEnabledChange = { enabled ->
-                    // Handle app enable/disable actions
-                    if (isToggling) return@HomeScreen
-                    IsoLog.i("user toggled gadget: enabled=$enabled")
-                    isToggling = true
-                    coroutineScope.launch {
-                        try {
-                            if (enabled) {
-                                val result = rootManager.turnOnApp()
-                                if (result.startsWith("Error")) {
-                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
-                                } else if (result.contains("waiting-host")) {
-                                    snackbarHostState.showSnackbar(
-                                        context.getString(R.string.status_waiting_host)
-                                    )
-                                }
-                            } else {
-                                val result = rootManager.turnOffApp()
-                                if (result.startsWith("Error")) {
-                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
-                                }
+        val context = LocalContext.current
+        val fileFailure by usbViewModel.fileFailure.collectAsState()
+        // 全局文件/目录结果由稳定的 App 消费，两页共用 host，旋转取消展示时不提前清除。
+        LaunchedEffect(fileFailure) {
+            val failure = fileFailure ?: return@LaunchedEffect
+            if (failure.retryItem == null) {
+                snackbarHostState.showSnackbar(ScriptMessages.display(context, failure.message))
+                usbViewModel.dismissFileFailure(failure)
+            }
+        }
 
-                                // Eject all active disk items when disabling the app
-                                val diskItems = diskItemRepository.diskItems.first()
-                                val itemsToEject = mutableListOf<String>()
+        // 创建/导入的入口 launcher 注册在 App 这一稳定位置：
+        // 首页与设置页都只提交请求，回调由当前 ViewModel 接收，不持有会随页面
+        // 销毁而失效的局部状态。旋转时 launcher 自身会重放待处理结果。
+        // rememberSaveable：Activity 重建后表单仍在，但不会自动重放文件操作。
+        var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+        val importPicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            usbViewModel.importImage(uri)
+        }
+        val treePicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocumentTree()
+        ) { uri ->
+            if (uri == null) {
+                // 取消授权：不创建、不登记、不继续打开后续选择器。
+                usbViewModel.onLibraryPickCancelled()
+                return@rememberLauncherForActivityResult
+            }
+            usbViewModel.onLibraryPicked(uri)
+        }
 
-                                for (item in diskItems) {
-                                    if (item.isActive && item.lunId != null) {
-                                        diskItemRepository.updateDiskItem(
-                                            item.copy(isActive = false, lunId = null)
-                                        )
-                                        itemsToEject.add(item.lunId)
-                                    }
-                                }
+        // 消费一次入口请求：需要目录就先打开目录选择器，否则直接打开原入口。
+        // 先 consume 再 launch，重组/旋转不会重放同一个请求。
+        val fileEntryRequest by usbViewModel.fileEntryRequest.collectAsState()
+        LaunchedEffect(fileEntryRequest) {
+            val request = fileEntryRequest ?: return@LaunchedEffect
+            usbViewModel.consumeFileEntryRequest()
+            if (request.needsLibrary) {
+                // 首次配置可以直接在这里选择文件夹，不强制用户先找到设置页。
+                treePicker.launch(null)
+            } else {
+                when (request.action) {
+                    FileAction.CREATE_DISK -> showCreateDialog = true
+                    FileAction.IMPORT -> importPicker.launch(arrayOf("application/octet-stream", "*/*"))
+                    // 设置页主动换目录：授权完成即可，没有要接续的文件动作。
+                    null -> Unit
+                }
+            }
+        }
 
-                                for (lunId in itemsToEject) {
-                                    rootManager.ejectItem(lunId)
-                                }
+        // 授权/不可用的引导对话框：先解释，确认后才打开系统选择器。
+        val libraryPrompt by usbViewModel.libraryPrompt.collectAsState()
+        libraryPrompt?.let { prompt ->
+            AlertDialog(
+                onDismissRequest = { usbViewModel.dismissLibraryPrompt() },
+                title = {
+                    Text(
+                        context.getString(
+                            when (prompt.kind) {
+                                LibraryPromptKind.FIRST_SETUP -> R.string.dlg_library_setup_title
+                                LibraryPromptKind.REAUTHORIZE -> R.string.dlg_library_reauth_title
+                                LibraryPromptKind.UNAVAILABLE -> R.string.dlg_library_unavailable_title
                             }
-                        } finally {
-                            isToggling = false
+                        )
+                    )
+                },
+                text = {
+                    Text(
+                        context.getString(
+                            when (prompt.kind) {
+                                LibraryPromptKind.FIRST_SETUP -> R.string.dlg_library_setup_msg
+                                LibraryPromptKind.REAUTHORIZE -> R.string.dlg_library_reauth_msg
+                                LibraryPromptKind.UNAVAILABLE -> R.string.dlg_library_unavailable_msg
+                            }
+                        )
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        // 目录不可用时优先给「重试」；其余情况直接去选目录。
+                        if (prompt.kind == LibraryPromptKind.UNAVAILABLE) {
+                            usbViewModel.retryLibraryPrompt()
+                        } else {
+                            usbViewModel.confirmLibraryPrompt()
                         }
+                    }) {
+                        Text(
+                            context.getString(
+                                if (prompt.kind == LibraryPromptKind.UNAVAILABLE) R.string.action_retry
+                                else R.string.action_choose_folder
+                            )
+                        )
                     }
                 },
-                rootManager = rootManager,
+                dismissButton = {
+                    if (prompt.kind == LibraryPromptKind.UNAVAILABLE) {
+                        TextButton(onClick = { usbViewModel.confirmLibraryPrompt() }) {
+                            Text(context.getString(R.string.action_change_folder))
+                        }
+                    } else {
+                        TextButton(onClick = { usbViewModel.dismissLibraryPrompt() }) {
+                            Text(context.getString(R.string.action_cancel))
+                        }
+                    }
+                }
+            )
+        }
+
+        when (currentScreen) {
+            is Screen.Home -> HomeScreen(
+                usbState = usbState,
+                usbViewModel = usbViewModel,
+                snackbarHostState = snackbarHostState,
+                showCreateDialog = showCreateDialog,
+                onCreateDialogDismiss = { showCreateDialog = false },
                 onNavigateToSettings = { currentScreen = Screen.Settings }
             )
             is Screen.Settings -> SettingsScreen(
                 onNavigateBack = { currentScreen = Screen.Home },
-                rootManager = rootManager,
-                isAppEnabled = isAppEnabled
+                rootManager = usbViewModel.rootManagerForFileOps,
+                usbViewModel = usbViewModel,
+                snackbarHostState = snackbarHostState,
+                isAppEnabled = usbState.isSharing || !usbState.snapshotOk
             )
         }
     }
@@ -345,21 +399,20 @@ fun NotRootedScreen() {
 @OptIn(ExperimentalMaterial3Api::class, InternalSerializationApi::class)
 @Composable
 fun HomeScreen(
-    isAppEnabled: Boolean, // Whether the USB gadget is currently enabled
-    onAppEnabledChange: (Boolean) -> Unit, // Callback for changing the USB gadget state
-    rootManager: RootManager, // Manager for root operations
+    usbState: UsbStorageState,
+    usbViewModel: UsbStorageViewModel,
     onNavigateToSettings: () -> Unit, // Callback for navigating to settings
-    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
-    isToggling: Boolean = false // A turn on/off script is running
+    showCreateDialog: Boolean,
+    onCreateDialogDismiss: () -> Unit,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() }
 ) {
     val context = LocalContext.current
-    val diskItemRepository = remember { DiskItemRepository(context) }
+    // 复用 ViewModel 的仓库实例，避免两个 DataStore 观察者各写一份。
+    val diskItemRepository = usbViewModel.diskItemRepository
     // Observe disk items from the repository
     val itemList by diskItemRepository.diskItems.collectAsState(initial = emptyList())
-    var showDialog by remember { mutableStateOf(false) }
-    // Disk item whose FAT32 creation failed for being too small: offer
-    // fallback formats (null = no dialog).
-    var formatFallbackItem by remember { mutableStateOf<DiskItem?>(null) }
+    val fileFailure by usbViewModel.fileFailure.collectAsState()
+    val formatFallbackItem = fileFailure?.retryItem
     // Item awaiting remove confirmation (null = no dialog).
     var itemPendingRemove by remember { mutableStateOf<DiskItem?>(null) }
     // Item with open per-LUN settings (null = no dialog).
@@ -368,11 +421,23 @@ fun HomeScreen(
     var deleteFileToo by remember(itemPendingRemove) { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
+    // 镜像库只读状态：首页不再承担长期目录管理，创建/导入的入口请求由 App 统一协调。
+    val librarySetting by usbViewModel.libraryFlow.collectAsState(initial = LibrarySetting())
+    val libraryState by usbViewModel.libraryState.collectAsState()
+    // 文件任务忙碌：禁用重复创建/导入，并给出「正在处理」提示（计划 §5.4）。
+    val isFileTaskBusy by usbViewModel.fileTaskBusy.collectAsState()
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("ISOdroid") },
                 actions = {
+                    IconButton(enabled = !usbState.busy, onClick = {
+                        usbViewModel.refresh()
+                        usbViewModel.scanLibrary()
+                    }) {
+                        Icon(Icons.Default.Refresh, contentDescription = context.getString(R.string.action_refresh))
+                    }
                     IconButton(onClick = onNavigateToSettings) {
                         Icon(Icons.Default.Settings, contentDescription = context.getString(R.string.action_settings))
                     }
@@ -381,30 +446,121 @@ fun HomeScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showDialog = true }) {
-                Icon(Icons.Default.Add, contentDescription = context.getString(R.string.action_add_item))
+            // 「+」只提供两个动作；是否需要先授权由 ViewModel 判断。
+            var menuOpen by remember { mutableStateOf(false) }
+            Box {
+                FloatingActionButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Default.Add, contentDescription = context.getString(R.string.action_add_item))
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text(context.getString(R.string.action_import_image)) },
+                        enabled = !isFileTaskBusy,
+                        onClick = {
+                            menuOpen = false
+                            usbViewModel.onFileActionClick(FileAction.IMPORT)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(context.getString(R.string.action_create_disk)) },
+                        enabled = !isFileTaskBusy,
+                        onClick = {
+                            menuOpen = false
+                            usbViewModel.onFileActionClick(FileAction.CREATE_DISK)
+                        }
+                    )
+                }
             }
         }
     ) { paddingValues ->
         LazyColumn(modifier = Modifier.padding(paddingValues)) {
+            // 文件任务进行中：只提示状态，不禁用停止共享（计划 §5.4）。
+            if (isFileTaskBusy) {
+                item {
+                    PreferenceRow(
+                        title = context.getString(R.string.status_file_task_busy),
+                        enabled = false
+                    )
+                }
+            }
             item { SectionHeader(context.getString(R.string.title_usb_gadget)) }
             item {
+                // 总开关只控制实际共享的启停；关闭后选择保留。
+                val busy = usbState.busy
+                val sharing = usbState.isSharing
+                val selectedCount = itemList.count { it.isSelected && !it.isHidden }
                 PreferenceRow(
                     title = context.getString(R.string.title_enable_gadget),
-                    summary = if (isToggling) context.getString(R.string.status_applying_usb)
-                    else if (isAppEnabled) context.getString(R.string.desc_gadget_luns)
-                    else context.getString(R.string.desc_gadget_turn_into_drive),
-                    enabled = rootManager.isRooted && !isToggling,
+                    summary = when {
+                        busy -> context.getString(R.string.status_applying_usb)
+                        !usbState.snapshotOk -> context.getString(R.string.status_usb_unverified)
+                        !sharing && usbState.anyLunHasMedia -> context.getString(R.string.status_residual_media)
+                        sharing && usbState.waitingForHost -> context.getString(R.string.status_waiting_host)
+                        sharing -> context.getString(R.string.desc_gadget_luns)
+                        selectedCount == 0 -> context.getString(R.string.status_select_images_first)
+                        else -> context.getString(R.string.status_selected_count, selectedCount)
+                    },
+                    enabled = usbViewModel.isRooted && !busy && usbState.snapshotOk && (sharing || selectedCount > 0 || usbState.anyLunHasMedia),
                     trailing = {
-                        Switch(
-                            checked = isAppEnabled,
-                            onCheckedChange = onAppEnabledChange,
-                            enabled = rootManager.isRooted && !isToggling
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // 绑定失败会留下未共享的占用，必须有独立停止入口，而不是让用户再启动一次。
+                            if (!sharing && usbState.anyLunHasMedia) {
+                                TextButton(enabled = !busy && usbState.snapshotOk, onClick = {
+                                    usbViewModel.stopSharing { result ->
+                                        if (result.startsWith("Error")) coroutineScope.launch {
+                                            snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                                        }
+                                    }
+                                }) { Text(context.getString(R.string.action_clear_residual_media)) }
+                            }
+                            Switch(
+                                checked = sharing,
+                                enabled = usbViewModel.isRooted && !busy && usbState.snapshotOk &&
+                                    (sharing || (selectedCount > 0 && !usbState.anyLunHasMedia)),
+                                onCheckedChange = { enabled ->
+                                    if (busy) return@Switch
+                                    if (enabled) {
+                                        usbViewModel.startSharing { result ->
+                                            coroutineScope.launch {
+                                                if (result.startsWith("Error")) {
+                                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                                                } else if (result.contains("waiting-host")) {
+                                                    snackbarHostState.showSnackbar(context.getString(R.string.status_waiting_host))
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        usbViewModel.stopSharing { result ->
+                                            if (result.startsWith("Error")) {
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
                 )
             }
+            // 内核里被占用却无法关联到任何条目的介质：必须显示，否则界面说
+            // 「未选中」而设备其实正占着一个（可能是坏的）文件。
+            if (usbState.unassociatedLuns.isNotEmpty()) {
+                item {
+                    PreferenceRow(
+                        title = context.getString(R.string.label_unassociated_title),
+                        summary = context.getString(
+                            R.string.label_unassociated_summary,
+                            usbState.unassociatedLuns.size
+                        ),
+                        enabled = false
+                    )
+                }
+            }
             item { SectionHeader(context.getString(R.string.title_disk_images)) }
+            // 区分「一个镜像都没有」与「全部被隐藏」：后者要说清文件还在，
+            // 可以去设置里恢复，否则用户会以为文件消失了（计划 §3.2）。
             if (itemList.isEmpty()) {
                 item {
                     PreferenceRow(
@@ -413,47 +569,42 @@ fun HomeScreen(
                         enabled = false
                     )
                 }
+            } else if (itemList.none { !it.isHidden }) {
+                item {
+                    PreferenceRow(
+                        title = context.getString(R.string.empty_all_hidden),
+                        summary = context.getString(R.string.empty_all_hidden_hint),
+                        onClick = onNavigateToSettings
+                    )
+                }
             }
             // Display all disk items in the list
-            items(items = itemList, key = { it.id }) { item ->
-                // Handle mounting/ejecting of the disk item
-                val onToggle = { newItemState: Boolean ->
-                    coroutineScope.launch {
-                        var updatedItem: DiskItem
-                        if (newItemState) {
-                            // Mount the item if the new state is active
-                            val result = rootManager.mountItem(
-                                item.path ?: "",
-                                item.name,
-                                item.mode,
-                                readOnly = item.readOnly,
-                                cdrom = item.cdrom,
-                                imagePath = item.imageName
-                            )
-                            if (result.startsWith("Success:")) {
-                                val lunId = result.substring("Success:".length)
-                                updatedItem = item.copy(isActive = true, lunId = lunId)
-                            } else {
-                                snackbarHostState.showSnackbar(
-                                    ScriptMessages.display(
-                                        context,
-                                        result.ifBlank { context.getString(R.string.err_mount_failed) }
+            items(items = itemList.filter { !it.isHidden }, key = { it.id }) { item ->
+                val lunId = usbViewModel.lunIdOf(item)
+                val mounted = lunId != null
+                // 共享关闭时勾选只保存选择；共享运行时勾选立即挂载/弹出。
+                val onToggle = { checkedNow: Boolean ->
+                    if (!usbState.isSharing) {
+                        usbViewModel.setSelected(item, checkedNow)
+                    } else if (checkedNow) {
+                        usbViewModel.mountItem(item) { result ->
+                            coroutineScope.launch {
+                                if (result.startsWith("Error")) {
+                                    snackbarHostState.showSnackbar(
+                                        ScriptMessages.display(
+                                            context,
+                                            result.ifBlank { context.getString(R.string.err_mount_failed) }
+                                        )
                                     )
-                                )
-                                return@launch
+                                }
                             }
-                        } else {
-                            // Eject the item if the new state is inactive
-                            updatedItem = if (item.lunId != null) {
-                                val lunId = item.lunId
-                                val result = rootManager.ejectItem(lunId)
-                                if (result.startsWith("Success:")) {
-                                    item.copy(isActive = false, lunId = null)
-                                } else {
-                                    // Host holds the LUN (PREVENT-ALLOW MEDIUM
-                                    // REMOVAL): offer a per-LUN force eject that
-                                    // leaves the other LUNs serving.
-                                    IsoLog.w("eject blocked on lun=$lunId for ${item.name}, offering force")
+                        }
+                    } else {
+                        usbViewModel.ejectItem(item) { result ->
+                            if (result.startsWith("Error")) {
+                                coroutineScope.launch {
+                                    // 主机锁定该 LUN 时保留选择，并提供独立的强制弹出确认。
+                                    IsoLog.w("eject blocked for ${item.name}, offering force")
                                     val action = snackbarHostState.showSnackbar(
                                         message = ScriptMessages.display(
                                             context,
@@ -463,27 +614,22 @@ fun HomeScreen(
                                         duration = SnackbarDuration.Short
                                     )
                                     if (action == SnackbarResult.ActionPerformed) {
-                                        val forceResult = rootManager.forceEjectItem(lunId)
-                                        if (forceResult.startsWith("Success:")) {
-                                            item.copy(isActive = false, lunId = null)
-                                        } else {
-                                            snackbarHostState.showSnackbar(
-                                                ScriptMessages.display(
-                                                    context,
-                                                    forceResult.ifBlank { context.getString(R.string.err_force_eject_failed) }
-                                                )
-                                            )
-                                            return@launch
+                                        usbViewModel.forceEjectItem(item) { forceResult ->
+                                            if (forceResult.startsWith("Error")) {
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        ScriptMessages.display(
+                                                            context,
+                                                            forceResult.ifBlank { context.getString(R.string.err_force_eject_failed) }
+                                                        )
+                                                    )
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        return@launch
                                     }
                                 }
-                            } else {
-                                item.copy(isActive = false, lunId = null)
                             }
                         }
-                        diskItemRepository.updateDiskItem(updatedItem)
                     }
                 }
                 PreferenceRow(
@@ -494,31 +640,50 @@ fun HomeScreen(
                             val fileName = Uri.parse(fullPath).lastPathSegment?.split("/")?.last() ?: fullPath
                             append(" · $fileName")
                         }
-                        item.lunId?.let { append(" · " + context.getString(R.string.label_lun, it)) }
                         if (item.cdrom) append(" · " + context.getString(R.string.label_cdrom))
                         else if (item.effectiveReadOnly()) append(" · " + context.getString(R.string.label_readonly))
+                        // 旧目录或其他位置添加的条目：更换目录后原样保留，只标注位置。
+                        val backing = com.rodrig20.isodroid.models.BackingPath.of(item)
+                        if (librarySetting.isConfigured &&
+                            backing != null &&
+                            !com.rodrig20.isodroid.models.BackingPath.isDirectChild(backing, librarySetting.localPath)
+                        ) {
+                            append(" · " + context.getString(R.string.label_other_location))
+                        }
+                        // 文件缺失只依据**成功扫描**的结果：授权失效或扫描失败时
+                        // missingBackings 为空，表示「无法核验」，不表示文件存在。
+                        if (libraryState.isMissing(backing)) {
+                            append(" · " + context.getString(R.string.label_file_missing))
+                        }
+                        // 已装载来自内核快照，待共享来自持久选择 —— 两者不混用。
+                        val stateLabel = when {
+                            mounted -> context.getString(R.string.label_mounted_lun, lunId ?: "")
+                            item.isSelected -> context.getString(R.string.label_pending_share)
+                            else -> null
+                        }
+                        stateLabel?.let { append(" · $it") }
                     },
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             // Per-LUN settings (display name, read-only, CD-ROM).
                             IconButton(
                                 onClick = { itemPendingConfig = item },
-                                enabled = !item.isActive
+                                enabled = usbState.snapshotOk && usbViewModel.canEdit(item) && !usbState.busy
                             ) {
                                 Icon(Icons.Default.Edit, contentDescription = context.getString(R.string.action_edit))
                             }
                             // Remove opens a confirmation: list only, or list + file
-                            // Needs no gadget (list edit, root rm); only blocked
                             IconButton(
                                 onClick = { itemPendingRemove = item },
-                                enabled = !item.isActive
+                                enabled = usbState.snapshotOk && usbViewModel.canRemove(item) && !usbState.busy
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = context.getString(R.string.action_remove))
                             }
-                            Switch(
-                                checked = item.isActive,
+                            // 勾选用 Checkbox 表达选择；总开关用 Switch 表达共享。
+                            Checkbox(
+                                checked = item.isSelected,
                                 onCheckedChange = { onToggle(it) },
-                                enabled = isAppEnabled
+                                enabled = !usbState.busy && (usbState.isSharing || usbState.snapshotOk)
                             )
                         }
                     }
@@ -545,6 +710,15 @@ fun HomeScreen(
                 text = {
                     Column {
                         Text(context.getString(R.string.dlg_remove_title))
+                        // 显示「同时删除文件」的确切目标：删除只作用于这一个普通文件，
+                        // 不递归、不用通配符（§6.3）。
+                        targetFile?.let { file ->
+                            Text(
+                                text = file,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(top = 8.dp)
@@ -564,15 +738,25 @@ fun HomeScreen(
                 confirmButton = {
                     TextButton(onClick = {
                         itemPendingRemove = null
-                        coroutineScope.launch {
-                            if (deleteFileToo && !targetFile.isNullOrBlank()) {
-                                val deleted = rootManager.deleteFile(targetFile)
-                                if (!deleted.startsWith("Success")) {
-                                    snackbarHostState.showSnackbar(ScriptMessages.display(context, deleted))
-                                    return@launch
+                        if (deleteFileToo) {
+                            // 删文件：控制器在串行区内重新核验占用，成功后移除记录。
+                            usbViewModel.deleteItem(pending, deleteFile = true) { result ->
+                                if (!result.startsWith("Success")) {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                                    }
                                 }
                             }
-                            diskItemRepository.removeDiskItem(pending)
+                        } else {
+                            // 只从列表移除 = 隐藏记录。直接删记录会让下一次扫描
+                            // 把同一个文件重新加回来（§6.3）。
+                            usbViewModel.hideItem(pending) { result ->
+                                if (!result.startsWith("Success")) {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                                    }
+                                }
+                            }
                         }
                     }) { Text(context.getString(R.string.action_remove)) }
                 },
@@ -585,7 +769,12 @@ fun HomeScreen(
         // Per-LUN settings: read-only and CD-ROM flags.
         itemPendingConfig?.let { pending ->
             val live = itemList.find { it.id == pending.id } ?: pending
-            val editable = !live.isActive
+            val editable = usbState.snapshotOk && usbViewModel.canEdit(live)
+            val onConfigResult: (String) -> Unit = { result ->
+                if (result.startsWith("Error")) coroutineScope.launch {
+                    snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                }
+            }
             val roEffective = live.cdrom || live.effectiveReadOnly()
             // Display name draft: applied on Done. Renaming never touches
             // the file; legacy Disk items snapshot their image path first.
@@ -648,9 +837,8 @@ fun HomeScreen(
                             Switch(
                                 checked = roEffective,
                                 onCheckedChange = {
-                                    coroutineScope.launch {
-                                        diskItemRepository.updateDiskItem(live.copy(readOnly = it))
-                                    }
+                                    val checked = it
+                                    usbViewModel.editItem(live, { current -> current.copy(readOnly = checked) }, onConfigResult)
                                 },
                                 enabled = editable && !live.cdrom
                             )
@@ -674,9 +862,8 @@ fun HomeScreen(
                             Switch(
                                 checked = live.cdrom,
                                 onCheckedChange = {
-                                    coroutineScope.launch {
-                                        diskItemRepository.updateDiskItem(live.copy(cdrom = it))
-                                    }
+                                    val checked = it
+                                    usbViewModel.editItem(live, { current -> current.copy(cdrom = checked) }, onConfigResult)
                                 },
                                 enabled = editable
                             )
@@ -684,22 +871,17 @@ fun HomeScreen(
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = {
+                    TextButton(enabled = editable && !usbState.busy, onClick = {
                         itemPendingConfig = null
                         val trimmed = editedName.trim()
                         if (trimmed.isNotEmpty() && trimmed != live.name) {
-                            var updated = live.copy(name = trimmed)
-                            // Legacy Disk items predate imageName: snapshot the
-                            // current image path so the rename can't break mounts.
-                            if (updated.mode.equals("Disk", ignoreCase = true) &&
-                                updated.imageName == null && updated.path != null
-                            ) {
-                                updated = updated.copy(imageName = "${updated.path}/${live.name}.img")
-                            }
-                            val finalItem = updated
-                            coroutineScope.launch {
-                                diskItemRepository.updateDiskItem(finalItem)
-                            }
+                            usbViewModel.editItem(live, { current ->
+                                // 显示名变化不能改变历史 Disk 记录的真实 backing。
+                                val image = if (current.mode.equals("Disk", ignoreCase = true)) {
+                                    com.rodrig20.isodroid.models.BackingPath.of(current)
+                                } else current.imageName
+                                current.copy(name = trimmed, imageName = image)
+                            }, onConfigResult)
                         }
                     }) { Text(context.getString(R.string.action_done)) }
                 }
@@ -709,7 +891,7 @@ fun HomeScreen(
         // FAT32 fallback: image too small, offer other formats or cancel.
         formatFallbackItem?.let { pending ->
             AlertDialog(
-                onDismissRequest = { formatFallbackItem = null },
+                onDismissRequest = { fileFailure?.let(usbViewModel::dismissFileFailure) },
                 title = { Text(context.getString(R.string.dlg_fat32_title)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -717,16 +899,9 @@ fun HomeScreen(
                         SettingsRepository.DISK_FORMATS.filter { it != "vfat32" }.forEach { format ->
                             OutlinedButton(
                                 onClick = {
-                                    formatFallbackItem = null
-                                    coroutineScope.launch {
-                                        val error = createAndAddDiskItem(
-                                            pending, rootManager::createDiskImage,
-                                            diskItemRepository::addDiskItem, format
-                                        )
-                                        if (error != null) {
-                                            snackbarHostState.showSnackbar(ScriptMessages.display(context, error))
-                                        }
-                                    }
+                                    fileFailure?.let(usbViewModel::dismissFileFailure)
+                                    // 替代格式重试：仍走安全创建（临时 → 不覆盖发布）。
+                                    usbViewModel.addItem(pending, formatOverride = format)
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -736,32 +911,22 @@ fun HomeScreen(
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { formatFallbackItem = null }) { Text(context.getString(R.string.action_cancel)) }
+                    TextButton(onClick = { fileFailure?.let(usbViewModel::dismissFileFailure) }) { Text(context.getString(R.string.action_cancel)) }
                 },
                 confirmButton = { }
             )
         }
 
-        // Show the add item dialog if needed
-        if (showDialog) {
-            AddItemDialog(
-                rootManager = rootManager,
-                onDismiss = { showDialog = false},
+        // 纯磁盘创建表单；目标目录固定为当前镜像库。
+        if (showCreateDialog) {
+            CreateDiskImageDialog(
+                libraryPath = librarySetting.localPath,
+                initialName = formatFallbackItem?.name ?: "",
+                initialSizeGB = formatFallbackItem?.diskSizeGB ?: 0.0,
+                onDismiss = onCreateDialogDismiss,
                 onItemAction = { newItem ->
-                    // Add the new item to the repository
-                    coroutineScope.launch {
-                        val error = createAndAddDiskItem(
-                            newItem, rootManager::createDiskImage,
-                            diskItemRepository::addDiskItem
-                        )
-                        // 仅 FAT32 容量不足时选择替代格式，其余创建错误直接提示。
-                        if (error == "Error: FAT32_TOO_SMALL") {
-                            formatFallbackItem = newItem
-                        } else if (error != null) {
-                            snackbarHostState.showSnackbar(ScriptMessages.display(context, error))
-                        }
-                    }
-                    showDialog = false
+                    usbViewModel.addItem(newItem, formatOverride = null)
+                    onCreateDialogDismiss()
                 }
             )
         }
@@ -769,280 +934,110 @@ fun HomeScreen(
 }
 
 /**
- * Dialog for adding a new disk item
- * Allows users to specify whether it's an ISO or Disk image and provide required information
+ * 创建磁盘镜像表单。
+ *
+ * 只收集名称与容量：目标目录固定为当前镜像库，格式由设置页统一管理
+ * （计划 §5.1）。库内 ISO 由扫描登记，不再提供手输路径或模式切换。
  */
 @OptIn(InternalSerializationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-fun AddItemDialog(
-    rootManager: RootManager, // Manager for root operations
-    onDismiss: () -> Unit, // Callback for dismissing the dialog
-    onItemAction: (DiskItem) -> Unit // Callback for when an item is added
+fun CreateDiskImageDialog(
+    libraryPath: String, // 当前镜像库目录；创建位置固定在此
+    initialName: String = "",
+    initialSizeGB: Double = 0.0,
+    onDismiss: () -> Unit,
+    onItemAction: (DiskItem) -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    // Current disk image format for the hint below (creation reads it too).
     val settingsRepository = remember { SettingsRepository(context) }
     val diskFormat by settingsRepository.diskFormatFlow.collectAsState(
         initial = SettingsRepository.DISK_FORMAT_DEFAULT
     )
-    var selectedMode by remember { mutableStateOf("ISO") } // Selected mode: ISO or Disk
-    var path by remember { mutableStateOf<String?>(null) } // File or folder path
-    var name by remember { mutableStateOf("") } // Display name for the item
-    var diskSizeGB by remember { mutableStateOf(0.0) } // Size of the disk in GB
-    var isPathValid by remember { mutableStateOf(false) } // Whether the path is valid
-    var isPathValidationLoading by remember { mutableStateOf(false) } // Whether path validation is in progress
-    var isResolving by remember { mutableStateOf(false) } // Reading/copying a picked file
-    var resolveNote by remember { mutableStateOf<String?>(null) } // Picker outcome hint
 
-    // System file picker: the USB gadget needs a real file path, so picked content is resolved to a path when possible, else copied into app storage; the display name is pre-filled from the file.
-    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val picked = uri ?: return@rememberLauncherForActivityResult
-        isResolving = true
-        resolveNote = null
-        scope.launch(Dispatchers.IO) {
-            val resolved = getRealPathFromURI(context, picked)
-            if (resolved != null) {
-                withContext(Dispatchers.Main) {
-                    path = resolved
-                    if (name.isBlank()) {
-                        getDisplayName(context, picked)?.let { name = it }
-                    }
-                    isResolving = false
-                }
-            } else {
-                val copied = copyUriToAppStorage(context, picked)
-                withContext(Dispatchers.Main) {
-                    if (copied != null) {
-                        path = copied
-                        if (name.isBlank()) {
-                            getDisplayName(context, picked)?.let { name = it }
-                        }
-                        resolveNote = context.getString(R.string.msg_copied_app_storage)
-                    } else {
-                        resolveNote = context.getString(R.string.err_could_not_read)
-                    }
-                    isResolving = false
-                }
-            }
-        }
+    // 旋转/重建后保留已填写的名称与容量：用户不该因为转屏丢掉输入。
+    var name by rememberSaveable { mutableStateOf(initialName) }
+    var sizeText by rememberSaveable {
+        mutableStateOf(if (initialSizeGB > 0) initialSizeGB.toString() else "")
     }
 
-    // System folder picker for Disk mode: the folder holds the created image; tree URIs only resolve on the primary volume, otherwise manual input is needed.
-    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        val picked = uri ?: return@rememberLauncherForActivityResult
-        val resolved = getRealPathFromTreeUri(context, picked)
-        if (resolved != null) {
-            path = resolved
-            resolveNote = null
-        } else {
-            resolveNote = context.getString(R.string.msg_resolve_folder_failed)
-        }
+    val nameError = remember(name) {
+        if (name.isBlank()) null else DiskImageNaming.validateName(name).exceptionOrNull()?.message
     }
-
-    // Validate the path whenever it changes using RootManager
-    LaunchedEffect(path, selectedMode) {
-        if (!path.isNullOrBlank()) {
-            isPathValidationLoading = true
-            isPathValid = try {
-                rootManager.validatePath(path, selectedMode)
-            } catch (_: Exception) {
-                false
-            }
-            isPathValidationLoading = false
-        } else {
-            isPathValid = false
-        }
-    }
-
-    // Enable the add button based on validation criteria
-    val isAddButtonEnabled = when (selectedMode) {
-        "ISO" -> !path.isNullOrBlank() && name.isNotBlank() && isPathValid && !isResolving
-        "Disk" -> !path.isNullOrBlank() && diskSizeGB > 0 && name.isNotBlank() && isPathValid
-        else -> name.isNotBlank()
-    }
+    val parsedSize = sizeText.toDoubleOrNull() ?: 0.0
+    val sizeOk = DiskImageSize.isAcceptable(parsedSize)
+    val canSubmit = libraryPath.isNotBlank() && name.isNotBlank() && nameError == null && sizeOk
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(context.getString(R.string.title_add_item)) },
+        title = { Text(context.getString(R.string.title_create_disk)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Mode selector chips instead of radio buttons
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = selectedMode == "ISO",
-                        onClick = { selectedMode = "ISO" },
-                        label = { Text(context.getString(R.string.label_iso)) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilterChip(
-                        selected = selectedMode == "Disk",
-                        onClick = { selectedMode = "Disk" },
-                        label = { Text(context.getString(R.string.label_disk)) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                // Display name input field
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text(context.getString(R.string.label_display_name_req)) },
                     placeholder = { Text(context.getString(R.string.hint_enter_display_name)) },
-                    isError = name.isBlank(),
+                    isError = name.isNotBlank() && nameError != null,
                     supportingText = {
-                        if (name.isBlank()) {
-                            Text(
-                                text = context.getString(R.string.err_display_name_required),
-                                color = MaterialTheme.colorScheme.error
-                            )
+                        if (nameError != null) {
+                            Text(text = nameError, color = MaterialTheme.colorScheme.error)
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
-
-                // Show different inputs based on selected mode
-                if (selectedMode == "ISO") {
-                    Column {
-                        // Path input for ISO files
-                        OutlinedTextField(
-                            value = path ?: "",
-                            onValueChange = { path = it },
-                            label = { Text(context.getString(R.string.label_iso_path)) },
-                            placeholder = { Text(context.getString(R.string.hint_enter_iso_path)) },
-                            isError = path.isNullOrBlank() || (!path.isNullOrBlank() && !isPathValid),
-                            supportingText = {
-                                if (path.isNullOrBlank()) {
-                                    Text(
-                                        text = context.getString(R.string.err_iso_path_required),
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                } else if (isPathValidationLoading) {
-                                    Text(
-                                        text = context.getString(R.string.status_checking_path),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                } else if (!isPathValid) {
-                                    Text(
-                                        text = context.getString(R.string.status_file_not_exist),
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                } else {
-                                    Text(
-                                        text = context.getString(R.string.status_file_exists),
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedButton(
-                            onClick = { pickFile.launch(arrayOf("*/*")) },
-                            enabled = !isResolving,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(if (isResolving) context.getString(R.string.status_reading_file) else context.getString(R.string.action_browse_files))
+                OutlinedTextField(
+                    value = sizeText,
+                    onValueChange = { sizeText = it },
+                    label = { Text(context.getString(R.string.label_disk_size)) },
+                    placeholder = { Text(context.getString(R.string.hint_enter_disk_size)) },
+                    isError = sizeText.isNotBlank() && !sizeOk,
+                    supportingText = {
+                        if (sizeText.isNotBlank() && !sizeOk) {
+                            Text(
+                                text = DiskImageSize.toBytes(parsedSize)
+                                    .exceptionOrNull()?.message
+                                    ?: context.getString(R.string.err_disk_size),
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
-                    }
-                } else if (selectedMode == "Disk") {
-                    Column {
-                        // Path input for disk folders
-                        OutlinedTextField(
-                            value = path ?: "",
-                            onValueChange = { path = it },
-                            label = { Text(context.getString(R.string.label_folder_path)) },
-                            placeholder = { Text(context.getString(R.string.hint_enter_folder_path)) },
-                            isError = path.isNullOrBlank() || (!path.isNullOrBlank() && !isPathValid),
-                            supportingText = {
-                                if (path.isNullOrBlank()) {
-                                    Text(
-                                        text = context.getString(R.string.err_folder_path_required),
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                } else if (isPathValidationLoading) {
-                                    Text(
-                                        text = context.getString(R.string.status_checking_path),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                } else if (!isPathValid) {
-                                    Text(
-                                        text = context.getString(R.string.status_folder_not_exist),
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                } else {
-                                    Text(
-                                        text = context.getString(R.string.status_folder_exists),
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedButton(
-                            onClick = { pickFolder.launch(null) },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(context.getString(R.string.action_browse_folders))
-                        }
-                        // Disk size input for disk mode
-                        OutlinedTextField(
-                            value = if (diskSizeGB > 0) diskSizeGB.toString() else "",
-                            onValueChange = {
-                                val value = it.toDoubleOrNull()
-                                diskSizeGB = value ?: 0.0
-                            },
-                            label = { Text(context.getString(R.string.label_disk_size)) },
-                            placeholder = { Text(context.getString(R.string.hint_enter_disk_size)) },
-                            isError = diskSizeGB <= 0,
-                            supportingText = {
-                                if (diskSizeGB <= 0) {
-                                    Text(
-                                        text = context.getString(R.string.err_disk_size),
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = context.getString(R.string.label_format_summary, SettingsRepository.diskFormatLabel(context, diskFormat)),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                // Picker outcome hint (copied into app storage, errors, ...).
-                resolveNote?.let { note ->
-                    Text(
-                        text = note,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                // 明确说明写入位置与格式：云端/库外导入会占空间，创建同理。
+                Text(
+                    text = context.getString(R.string.label_create_target, libraryPath),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = context.getString(
+                        R.string.label_format_summary,
+                        SettingsRepository.diskFormatLabel(context, diskFormat)
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         },
         confirmButton = {
             TextButton(
                 onClick = {
-                    // Create and add the new item
-                    val newItem = DiskItem(
-                        mode = selectedMode,
-                        path = path,
-                        name = name,
-                        diskSizeGB = diskSizeGB
+                    onItemAction(
+                        DiskItem(
+                            mode = "Disk",
+                            path = libraryPath,
+                            name = name.trim(),
+                            diskSizeGB = parsedSize
+                        )
                     )
-                    onItemAction(newItem)
                 },
-                enabled = isAddButtonEnabled
+                enabled = canSubmit
             ) {
-                Text(context.getString(R.string.action_add))
+                Text(context.getString(R.string.action_create_disk))
             }
         },
         dismissButton = {
@@ -1051,22 +1046,4 @@ fun AddItemDialog(
             }
         }
     )
-}
-
-/**
- * Preview function for Compose UI
- * Allows previewing the HomeScreen in Android Studio
- */
-@Preview(showBackground = true)
-@Composable
-fun DefaultPreview() {
-    val context = LocalContext.current
-    ISOdroidTheme {
-        HomeScreen(
-            isAppEnabled = true,
-            onAppEnabledChange = {},
-            rootManager = RootManager(context),
-            onNavigateToSettings = {}
-        )
-    }
 }

@@ -3,9 +3,13 @@ package com.rodrig20.isodroid.manager
 import android.content.Context
 import android.os.SystemClock
 import com.rodrig20.isodroid.data.SettingsRepository
+import com.rodrig20.isodroid.models.DiskItem
+import com.rodrig20.isodroid.models.BackingPath
+import com.rodrig20.isodroid.models.ChargingControl
 import com.rodrig20.isodroid.util.IsoLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -20,10 +24,20 @@ import java.util.zip.CRC32
 private fun shellQuote(value: String): String =
     "'" + value.replace("'", "'\"'\"'") + "'"
 
+/** 批量与单项挂载共用模式默认值：Disk 可写、ISO 只读，光盘始终只读。 */
+@OptIn(InternalSerializationApi::class)
+internal fun backingTuple(item: DiskItem): String = listOf(
+    BackingPath.of(item).orEmpty(),
+    item.name,
+    if (item.cdrom || item.effectiveReadOnly()) "1" else "0",
+    if (item.cdrom) "1" else "0"
+).joinToString("\t")
+
 /**
  * Root manager class that handles all operations requiring root access
  * Manages USB gadget configuration, mounting/ejecting items, and checking root status
  */
+@OptIn(InternalSerializationApi::class)
 class RootManager(context: Context) {
     private val appContext = context.applicationContext
 
@@ -31,9 +45,6 @@ class RootManager(context: Context) {
     var isRooted: Boolean = false
         private set
 
-    // State flow for tracking whether the app is enabled
-    private val _isAppEnabled = MutableStateFlow(false)
-    val isAppEnabledFlow: StateFlow<Boolean> = _isAppEnabled
 
     private val _isChargingSuspended = MutableStateFlow(false)
     val isChargingSuspendedFlow: StateFlow<Boolean> = _isChargingSuspended
@@ -41,6 +52,16 @@ class RootManager(context: Context) {
     // False when the kernel exposes no known charging-control node.
     private val _isChargingSupported = MutableStateFlow(true)
     val isChargingSupportedFlow: StateFlow<Boolean> = _isChargingSupported
+
+    /**
+     * 最近一次充电状态查询的进展。
+     *
+     * `_isChargingSuspended` 的默认值是 false，但那只是占位，不代表「充电已允许」。
+     * 界面在查询得出**本次**结论前必须显示加载状态；查询失败则显示失败态，
+     * 绝不把默认值或上一次的结果当成现状。
+     */
+    private val _chargingQuery = MutableStateFlow(ChargingControl.Query.LOADING)
+    val chargingQueryFlow: StateFlow<ChargingControl.Query> = _chargingQuery
 
     // Default value for maximum number of devices
     private var maxDevicesValue: Int = 1
@@ -76,53 +97,48 @@ class RootManager(context: Context) {
      * Updates the isAppEnabled flow based on the check result
      */
     suspend fun initializeAppState() {
-        val result = runScriptAsRoot("check_gadget_status.sh")
+        val result = runScriptAsRoot("check_gadget_status.sh").status()
         // Update the app enabled state based on the command output
-        _isAppEnabled.value = result.trim().equals("true", ignoreCase = true)
         IsoLog.i("state probe: gadget status=${result.trim()} rooted=$isRooted maxDevices=${getMaxDevices()}")
     }
 
     /**
-     * Turns on the USB gadget app by configuring the USB gadget system
-     * Creates the necessary configuration and enables the gadget.
-     * The script verifies the bind stuck; the flow is only set on success
-     * so the UI toggle never shows a phantom "on" state.
-     * @return "Success" or "Error: ..." for UI feedback
+     * 创建配置、**在绑定前预装选中的镜像**，然后只绑定一次。
+     *
+     * 一次绑定让主机首次枚举就得到完整设备；逐个挂载会让主机先看到一个空驱动器，
+     * 随后介质逐个出现，导致盘符跳动。
+     *
+     * @param selected 要预装的条目（按顺序占 LUN 0..n-1）
+     * @return "Success" / "Success:waiting-host" / "Error: ..."
      */
-    suspend fun turnOnApp(): String {
+    suspend fun turnOnApp(selected: List<DiskItem> = emptyList()): String {
         if (!isRooted) return "Error: Device is not rooted"
         val maxDevices = getMaxDevices()
         // USB identity shown to the host (empty fields keep Android defaults).
         val identity = SettingsRepository(appContext).usbIdentityFlow.first()
 
-        // Scripts print a single trailing status line ("Success..." / "Error: ..."); parse the last non-blank line.
-        val result = resultLine(
-            runScriptAsRoot(
-                "turn_on_gadget.sh",
-                listOf(
-                    maxDevices.toString(),
-                    identity.manufacturer,
-                    identity.product,
-                    identity.serial
-                )
-            )
-        )
+        val visible = selected.filter { !it.isHidden }
+        val tuples = visible.map { backingTuple(it) }
+
+        // 最终状态只从 stdout 的最后非空行解析；stderr 是诊断，不参与状态。
+        val result = runScriptAsRoot(
+            "turn_on_gadget.sh",
+            listOf(
+                maxDevices.toString(),
+                identity.manufacturer,
+                identity.product,
+                identity.serial,
+                tuples.size.toString()
+            ) + tuples
+        ).status()
         if (result.startsWith("Success")) {
-            _isAppEnabled.value = true
             // "Success" or "Success:waiting-host" (bound, host not enumerated yet).
-            IsoLog.i("turnOnApp: -> $result")
+            IsoLog.i("turnOnApp: preinstalled=${tuples.size} -> $result")
             return result
         }
-        // A transient HAL rebind may have settled in our favour; do one read-only re-check before giving up.
-        delay(1000)
-        val lateCheck = resultLine(runScriptAsRoot("check_gadget_status.sh"))
-        IsoLog.w("turnOnApp: script reported ($result); late re-check=$lateCheck")
-        if (lateCheck.equals("true", ignoreCase = true)) {
-            _isAppEnabled.value = true
-            IsoLog.i("turnOnApp: recovered -> Success, ${linkStatus()}")
-            return "Success"
-        }
-        _isAppEnabled.value = false
+        // 不再依据「bound + link 存在」把整批失败改判为成功：那只证明 UDC 被绑定，
+        // 不能证明本次请求的每个镜像都真的装载了。整体状态由控制器读取只读快照核验，
+        // 这里只记录现场并如实返回脚本错误。
         IsoLog.e("turnOnApp: failed -> ${result.ifBlank { "Error: Could not enable USB gadget" }}, ${linkStatus()}")
         return result.ifBlank { "Error: Could not enable USB gadget" }
     }
@@ -135,20 +151,44 @@ class RootManager(context: Context) {
     @OptIn(InternalSerializationApi::class)
     suspend fun turnOffApp(): String {
         if (!isRooted) return "Error: Device is not rooted"
-        val result = resultLine(runScriptAsRoot("turn_off_gadget.sh"))
-        // Always reflect off locally; report script errors to the UI.
-        _isAppEnabled.value = false
-        IsoLog.i("turnOffApp: -> ${result.ifBlank { "Success" }}")
-        return result.ifBlank { "Success" }
+        val result = runScriptAsRoot("turn_off_gadget.sh").status()
+        // 不能把空状态兜成成功：status() 在「非零退出却打印 Success」时故意返回空，
+        // 把它当成功会让界面显示已关闭，而设备可能仍在共享。
+        val status = result.ifBlank { "Error: Could not disable USB gadget" }
+        IsoLog.i("turnOffApp: -> $status")
+        return status
+    }
+
+
+    /**
+     * 在**显式临时路径**上创建并格式化镜像。
+     *
+     * 只操作 `.part` 临时文件：truncate 与 mkfs 会破坏目标内容，直接在最终文件上做
+     * 会留下看起来正常的半成品。脚本自身也会拒绝非 `.part` 目标。
+     *
+     * @return "Success" / "Error: FAT32_TOO_SMALL" / "Error: ..."
+     */
+    suspend fun createDiskImageToTemp(tempPath: String, sizeBytes: Long, format: String): String {
+        if (!isRooted) return "Error: Device is not rooted"
+        val result = runScriptAsRoot(
+            "create_disk_image.sh",
+            listOf(tempPath, sizeBytes.toString(), format)
+        ).status()
+        IsoLog.i("createTemp: format=$format size=$sizeBytes -> $result")
+        return result
     }
 
     /**
-     * Extracts the trailing status line from a script's merged stdout+stderr.
-     * Every script prints its result ("Success..." / "Error: ..." / "true" /
-     * "false" / "VALID_...") as the last non-blank line.
+     * 同目录**不覆盖**发布并核验结果。
+     *
+     * 不能只看 `mv -n` 的退出码：阶段 0 实测它在跳过同名目标时仍返回 0。
      */
-    fun resultLine(output: String): String =
-        output.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.lastOrNull() ?: ""
+    suspend fun publishFile(src: String, dst: String): String {
+        if (!isRooted) return "Error: Device is not rooted"
+        val result = runScriptAsRoot("publish_file.sh", listOf(src, dst)).status()
+        IsoLog.i("publishFile: -> $result")
+        return result
+    }
 
     /**
      * Mounts a file (ISO or disk image) to a LUN for USB mass storage
@@ -184,39 +224,9 @@ class RootManager(context: Context) {
         }
         val cdromArg = if (cdrom) "1" else "0"
 
-        val result = resultLine(runScriptAsRoot("mount_item.sh", listOf(filePath, displayName, mode, actualFilePath, (maxDevices - 1).toString(), roArg, cdromArg)))
+        val result = runScriptAsRoot("mount_item.sh", listOf(filePath, displayName, mode, actualFilePath, (maxDevices - 1).toString(), roArg, cdromArg)).status()
         IsoLog.i("mount: mode=$mode cdrom=$cdrom ro=${roArg.ifEmpty { "auto" }} -> $result")
         return result
-    }
-
-    /**
-     * Creates a disk image file in the specified folder with the given size
-     * @param folderPath Path to the folder where the image will be created
-     * @param diskName Name of the disk (without extension)
-     * @param sizeGB Size of the disk in gigabytes
-     * @return Result string indicating success or error
-     */
-    suspend fun createDiskImage(
-        folderPath: String,
-        diskName: String,
-        sizeGB: Double,
-        formatOverride: String? = null // Null = read from settings
-    ): String {
-        if (!isRooted) return "Error: Device is not rooted"
-        if (folderPath.isEmpty()) return "Error: Folder path is empty"
-        if (sizeGB <= 0) return "Error: Disk size must be greater than 0"
-
-        // Convert size from GB to bytes
-        val sizeInBytes = (sizeGB * 1000 * 1000 * 1000).toLong()
-        val format = formatOverride
-            ?: SettingsRepository(appContext).diskFormatFlow.first()
-
-        return resultLine(
-            runScriptAsRoot(
-                "create_disk_image.sh",
-                listOf(folderPath, diskName, sizeInBytes.toString(), format)
-            )
-        )
     }
 
     /**
@@ -228,7 +238,7 @@ class RootManager(context: Context) {
         if (!isRooted) return "Error: Device is not rooted"
         val cleanLunId = lunId.trim()
 
-        val result = resultLine(runScriptAsRoot("eject_item.sh", listOf(cleanLunId)))
+        val result = runScriptAsRoot("eject_item.sh", listOf(cleanLunId)).status()
         IsoLog.i("eject: lun=$cleanLunId -> $result")
         return result
     }
@@ -245,7 +255,7 @@ class RootManager(context: Context) {
         if (!isRooted) return "Error: Device is not rooted"
         val cleanLunId = lunId.trim()
 
-        val result = resultLine(runScriptAsRoot("force_eject_item.sh", listOf(cleanLunId)))
+        val result = runScriptAsRoot("force_eject_item.sh", listOf(cleanLunId)).status()
         IsoLog.i("forceEject: lun=$cleanLunId -> $result")
         return result
     }
@@ -258,7 +268,7 @@ class RootManager(context: Context) {
     suspend fun probeMaxLuns(): String {
         if (!isRooted) return "Error: Device is not rooted"
 
-        val result = resultLine(runScriptAsRoot("probe_max_luns.sh"))
+        val result = runScriptAsRoot("probe_max_luns.sh").status()
         IsoLog.i("probeMaxLuns: -> $result")
         return result
     }
@@ -297,7 +307,7 @@ class RootManager(context: Context) {
     suspend fun probeFsTools(): String {
         if (!isRooted) return "Error: Device is not rooted"
 
-        val result = resultLine(runScriptAsRoot("probe_fs_tools.sh"))
+        val result = runScriptAsRoot("probe_fs_tools.sh").status()
         IsoLog.i("probeFsTools: -> $result")
         return result
     }
@@ -330,7 +340,8 @@ class RootManager(context: Context) {
             val reader = BufferedReader(InputStreamReader(process.inputStream))
 
             for (command in commands) {
-                os.writeBytes("$command\n")
+                // 命令包含真实文件路径，必须用 UTF-8；writeBytes 会截断中文字符。
+                os.write("$command\n".toByteArray(Charsets.UTF_8))
             }
             os.writeBytes("exit\n")
             os.flush()
@@ -348,35 +359,6 @@ class RootManager(context: Context) {
     }
 
     /**
-     * Validates if a path exists and is of the correct type based on the selected mode
-     * @param path The file or directory path to validate
-     * @param selectedMode The mode - either "ISO" (expects a file) or "Disk" (expects a directory)
-     * @return True if the path exists and is of the expected type, false otherwise
-     */
-    suspend fun validatePath(path: String?, selectedMode: String): Boolean = withContext(Dispatchers.IO) {
-        if (path.isNullOrBlank()) {
-            return@withContext false
-        }
-
-        try {
-            // Determine expected type based on selected mode
-            val expectedType = if (selectedMode == "ISO") "file" else "dir"
-            val result = runScriptAsRoot("validate_path.sh", listOf(path, expectedType))
-
-            // Check if the path matches the expected type
-            val isValid = if (selectedMode == "ISO") {
-                result.trim() == "VALID_FILE"
-            } else {
-                result.trim() == "VALID_DIR"
-            }
-            isValid
-        } catch (e: Exception) {
-            e.printStackTrace()
-            false
-        }
-    }
-
-    /**
      * Gets the current charging suspension state
      * Probes known kernel backends (input_suspend, charging_enabled, ...);
      * marks control unsupported when none exists.
@@ -384,22 +366,41 @@ class RootManager(context: Context) {
      * @return True if charging is suspended, false otherwise
      */
     suspend fun getChargingState(): Boolean {
+        // 每次查询都重新进入加载态：上一次的结论不能当作本次的现状，否则重新进入
+        // 设置页会在查询完成前显示旧值，并按旧值允许操作。
+        _chargingQuery.value = ChargingControl.Query.LOADING
         if (!isRooted) {
             _isChargingSuspended.value = false
             _isChargingSupported.value = false
+            _chargingQuery.value = ChargingControl.Query.OK
             return false
         }
+        return try {
+            when (val parsed = ChargingControl.parseQuery(runScriptAsRoot("get_charging_state.sh").status())) {
+                is ChargingControl.QueryResult.Known -> {
+                    _isChargingSupported.value = parsed.supported
+                    _isChargingSuspended.value = parsed.suspended
+                    _chargingQuery.value = ChargingControl.Query.OK
+                    parsed.suspended
+                }
 
-        val result = resultLine(runScriptAsRoot("get_charging_state.sh"))
-        if (result.equals("unsupported", ignoreCase = true)) {
-            _isChargingSupported.value = false
+                ChargingControl.QueryResult.Failed -> {
+                    // 空输出（非零退出会吞掉 Success）或 Error: … 都不是结论。
+                    _isChargingSuspended.value = false
+                    _isChargingSupported.value = false
+                    _chargingQuery.value = ChargingControl.Query.FAILED
+                    false
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            // 取消不产生结论：保持加载态，界面不会把默认值当成实际状态。
+            throw cancelled
+        } catch (_: Exception) {
             _isChargingSuspended.value = false
-            return false
+            _isChargingSupported.value = false
+            _chargingQuery.value = ChargingControl.Query.FAILED
+            false
         }
-        _isChargingSupported.value = true
-        val isSuspended = result == "1"
-        _isChargingSuspended.value = isSuspended
-        return isSuspended
     }
 
     /**
@@ -411,15 +412,19 @@ class RootManager(context: Context) {
         if (!isRooted) return "Error: Device is not rooted"
 
         val value = if (suspend) "1" else "0"
-        val result = resultLine(runScriptAsRoot("set_charging_state.sh", listOf(value)))
-
-        // Update the flow with the new state if the operation was successful
-        if (!result.contains("Error")) {
-            _isChargingSupported.value = true
-            _isChargingSuspended.value = suspend
+        val result = runScriptAsRoot("set_charging_state.sh", listOf(value))
+        if (!result.isSuccess()) {
+            // 只有退出码为 0 且状态行明确 Success 才算写入生效（脚本自身已按效果
+            // 等待并回读）。失败时**不提交**请求值：空输出或 Error 都不是结论，
+            // 重新核验实际状态，让开关显示真实值而不是我们期望的值。
+            getChargingState()
+            return result.status().ifBlank { "Error: Could not set charging state" }
         }
 
-        return result.ifBlank { "Error: Could not set charging state" }
+        _isChargingSupported.value = true
+        _isChargingSuspended.value = suspend
+        _chargingQuery.value = ChargingControl.Query.OK
+        return result.status()
     }
 
     /**
@@ -486,14 +491,62 @@ class RootManager(context: Context) {
     }
 
     /**
-     * Loads and executes as root a script from the assets folder
-     * @param scriptName The name of the script file in assets/scripts/
-     * @param args List of arguments to pass to the script
-     * @return The output from the script execution
+     * 读取严格只读的 USB 共享快照。
+     *
+     * 与其它脚本不同，这里解析完整 stdout 而不是最后一行：快照本身是多行协议，
+     * 经过 resultLine() 的 trim/过滤空行会破坏定长结构（路径与 udcState 都可以是空行）。
+     *
+     * 读取失败返回 Result.failure，调用者必须与「没有共享」区分处理。
      */
-    private suspend fun runScriptAsRoot(scriptName: String, args: List<String> = emptyList()): String = withContext(Dispatchers.IO) {
-        var output: String
+    suspend fun readGadgetSnapshot(): Result<com.rodrig20.isodroid.models.UsbGadgetSnapshot> {
+        if (!isRooted) {
+            return Result.failure(IllegalStateException("Error: Device is not rooted"))
+        }
+        val result = runScriptAsRoot("read_gadget_state.sh")
+        // 退出码非零说明脚本主动判定无法核验。此时 stdout 可能仍是部分合法文本，
+        // 不能拿去解析 —— 半个快照会被当成真实状态，进而把「读不到」显示成「没有介质」。
+        if (result.exitCode != 0) {
+            val reason = result.stderr.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                ?: "Error: Snapshot script failed (exit ${result.exitCode})"
+            IsoLog.w("readGadgetSnapshot: exit=${result.exitCode} reason=$reason")
+            return Result.failure(IllegalStateException(reason))
+        }
+        return com.rodrig20.isodroid.models.GadgetStateParser.parse(result.stdout)
+    }
+
+    /**
+     * 读取设备启动标识。
+     *
+     * 用于让挂载关联在设备重启后整份失效：内核 boot_id 每次启动都不同，
+     * 且不依赖任何 App 权限。取不到时返回空串，调用方按「关联全部作废」处理。
+     */
+    suspend fun readBootId(): String {
+        if (!isRooted) return ""
+        return try {
+            runAsRootForChecking(listOf("cat /proc/sys/kernel/random/boot_id")).trim()
+        } catch (e: Exception) {
+            IsoLog.w("readBootId failed: ${e.message}")
+            ""
+        }
+    }
+
+    /**
+     * 以 root 执行 assets/scripts 下的脚本，返回结构化结果。
+     *
+     * 两个输出流必须并发消费：串行读取时，未被读取的那一路写满管道缓冲区后
+     * 子进程会阻塞在 write 上，脚本永远不返回（大输出时必然发生）。
+     *
+     * stdout 保留完整原文（快照是定长多行协议，不能 trim 或过滤空行）；
+     * 状态解析由调用方通过 [ScriptResult.status] 完成。
+     */
+    private suspend fun runScriptAsRoot(
+        scriptName: String,
+        args: List<String> = emptyList()
+    ): ScriptResult = withContext(Dispatchers.IO) {
         val startedAt = SystemClock.elapsedRealtime()
+        var tempScript: java.io.File? = null
         try {
             // Read the script content from assets
             val scriptContent = appContext.assets.open("scripts/$scriptName").bufferedReader().readText()
@@ -511,13 +564,14 @@ class RootManager(context: Context) {
             }
 
             // Create a temporary file for the script
-            val tempScript = java.io.File.createTempFile("temp_script_", ".sh", appContext.cacheDir)
-            tempScript.writeText(fullContent)
-            tempScript.setExecutable(true)
+            val file = java.io.File.createTempFile("temp_script_", ".sh", appContext.cacheDir)
+            tempScript = file
+            file.writeText(fullContent)
+            file.setExecutable(true)
 
             // Keep the script path as its own argv[0]; joining it with a
             // pre-quoted arg string would glue them together into one token.
-            val fullCommand = (listOf(tempScript.absolutePath) + args)
+            val fullCommand = (listOf(file.absolutePath) + args)
                 .joinToString(" ") { shellQuote(it) }
 
             IsoLog.d(
@@ -528,40 +582,33 @@ class RootManager(context: Context) {
 
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", fullCommand))
 
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val errorReader = BufferedReader(InputStreamReader(process.errorStream))
-            val outputBuilder = StringBuilder()
-
-            // Read standard output using useLines to prevent infinite blocking
-            reader.useLines { lines ->
-                lines.forEach { line ->
-                    outputBuilder.appendLine(line)
-                }
+            val stdoutDeferred = async(Dispatchers.IO) {
+                process.inputStream.bufferedReader().use { it.readText() }
             }
-
-            // Read error output if any using useLines to prevent infinite blocking
-            errorReader.useLines { lines ->
-                lines.forEach { line ->
-                    outputBuilder.appendLine(line)
-                }
+            val stderrDeferred = async(Dispatchers.IO) {
+                process.errorStream.bufferedReader().use { it.readText() }
             }
-
+            val stdout = stdoutDeferred.await()
+            val stderr = stderrDeferred.await()
             process.waitFor()
             val exitCode = process.exitValue()
 
-            // Clean up the temporary file
-            tempScript.delete()
-
-            output = outputBuilder.toString().trim()
-
             IsoLog.d("script $scriptName: end exit=$exitCode tookMs=${SystemClock.elapsedRealtime() - startedAt}")
-            IsoLog.block("script $scriptName", output)
+            IsoLog.block("script $scriptName", stdout)
+            if (stderr.isNotBlank()) {
+                IsoLog.block("script $scriptName (stderr)", stderr)
+            }
+
+            ScriptResult(stdout = stdout, stderr = stderr, exitCode = exitCode)
         } catch (e: Exception) {
             IsoLog.e("script $scriptName: threw after ${SystemClock.elapsedRealtime() - startedAt}ms", e)
-            e.printStackTrace()
-            output = "Error: Could not execute script - ${e.message}"
+            ScriptResult(
+                stdout = "Error: Could not execute script - ${e.message}",
+                stderr = "",
+                exitCode = -1
+            )
+        } finally {
+            tempScript?.delete()
         }
-
-        output
     }
 }

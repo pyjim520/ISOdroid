@@ -29,6 +29,19 @@ data class UsbIdentity(
 )
 
 /**
+ * 镜像库目录设置：SAF 树授权 + 可映射的本地路径。
+ *
+ * 两者必须**成对**存在：树授权用于 SAF 枚举与文件流，本地路径用于 root 创建
+ * 与内核打开。任一为空都视为未配置。
+ */
+data class LibrarySetting(
+    val treeUri: String = "",
+    val localPath: String = ""
+) {
+    val isConfigured: Boolean get() = treeUri.isNotEmpty() && localPath.isNotEmpty()
+}
+
+/**
  * Repository class for managing app settings
  * Provides methods to access and update app settings
  */
@@ -43,6 +56,9 @@ class SettingsRepository(private val context: Context) {
         private val USB_SERIAL_KEY = stringPreferencesKey("usb_serial")
         // Key for the disk image format for newly created images.
         private val DISK_FORMAT_KEY = stringPreferencesKey("disk_format")
+        // 镜像库目录：树授权与本地路径必须成对保存/读取。
+        private val LIBRARY_TREE_URI_KEY = stringPreferencesKey("library_tree_uri")
+        private val LIBRARY_PATH_KEY = stringPreferencesKey("library_path")
         // USB string descriptors cap (keep well under the 126-char limit).
         const val USB_STRING_MAX_LEN = 64
 
@@ -136,6 +152,32 @@ class SettingsRepository(private val context: Context) {
         val safe = if (DISK_FORMATS.contains(format)) format else DISK_FORMAT_DEFAULT
         context.settingsDataStore.edit { settings ->
             settings[DISK_FORMAT_KEY] = safe
+        }
+    }
+
+    // 镜像库目录（树授权 + 本地路径）。
+    //
+    // 必须从**同一份 Preferences 快照**一次读出两个键。分成两条 `data.map` 再
+    // `combine` 时，两次发射之间可能夹杂一次写入，于是会发出「新 URI + 旧路径」
+    // 这样的错配对；拿它去创建或扫描会指向错误的目录。
+    val libraryFlow: Flow<LibrarySetting> = context.settingsDataStore.data.map { prefs ->
+        LibrarySetting(
+            treeUri = prefs[LIBRARY_TREE_URI_KEY] ?: "",
+            localPath = prefs[LIBRARY_PATH_KEY] ?: ""
+        )
+    }
+
+    /**
+     * 成对保存目录设置。
+     *
+     * 必须在**同一次 edit** 内写入两个键：分开写会留下「有 URI 没路径」或
+     * 「有路径没 URI」的中间态，重启后可能拿错误的目录去创建或扫描文件。
+     * 保存前调用方必须已经确认树授权与本地路径都可用（§6.1）。
+     */
+    suspend fun setLibrary(treeUri: String, localPath: String) {
+        context.settingsDataStore.edit { settings ->
+            settings[LIBRARY_TREE_URI_KEY] = treeUri
+            settings[LIBRARY_PATH_KEY] = localPath
         }
     }
 }

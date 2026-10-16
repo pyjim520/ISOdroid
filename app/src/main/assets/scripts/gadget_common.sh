@@ -243,6 +243,27 @@ lun_dir_for() {
     fi
 }
 
+# 清空前 maxDevices 个 LUN 的介质与标志。
+#
+# 批量启动失败时调用：绝不绑定一个「装了一半」的设备 —— 那会让主机看到一个
+# 缺介质的驱动器，用户还会以为共享成功了。
+cleanup_all_luns() {
+    LIMIT=$1
+    case "$LIMIT" in
+        ''|*[!0-9]*) LIMIT=1 ;;
+    esac
+    I=0
+    while [ "$I" -lt "$LIMIT" ]; do
+        D=$(lun_dir_for "$I")
+        if [ -d "$D" ]; then
+            echo "" > "$D/file" 2>/dev/null || true
+            echo 0 > "$D/cdrom" 2>/dev/null || true
+            echo 0 > "$D/ro" 2>/dev/null || true
+        fi
+        I=$((I + 1))
+    done
+}
+
 # Dump the whole USB gadget state to stdout so a failed bind can be diagnosed
 # from the app log alone (the UI only shows the first line).
 #

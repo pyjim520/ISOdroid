@@ -1,0 +1,160 @@
+package com.rodrig20.isodroid.manager
+
+import com.rodrig20.isodroid.models.DiskItem
+import com.rodrig20.isodroid.models.LunFact
+import com.rodrig20.isodroid.models.MountAssociation
+import com.rodrig20.isodroid.models.MountAssociationSet
+import com.rodrig20.isodroid.models.UsbGadgetSnapshot
+import kotlinx.serialization.InternalSerializationApi
+import java.util.UUID
+
+/**
+ * 控制器需要的最小存储接口。
+ *
+ * 抽出来是为了让控制器可以在 JVM 单测里跑：DataStore 需要 Android Context，
+ * 而校验、顺序、选择写入这些规则不该依赖真实设备才能验证。
+ */
+@OptIn(InternalSerializationApi::class)
+interface DiskItemStore {
+    /** 当前全部记录。 */
+    suspend fun items(): List<DiskItem>
+
+    /** 删除单条记录。 */
+    suspend fun remove(itemId: UUID)
+
+    /**
+     * 在原子更新区内变换整份列表。
+     *
+     * 返回 null 表示无需改动。实现必须保证「基于当时记录」完成变换，
+     * 不能先读一份列表、稍后整体覆盖。
+     */
+    suspend fun mutate(transform: (List<DiskItem>) -> List<DiskItem>?): List<DiskItem>
+}
+
+/**
+ * 挂载关联记录的存储。
+ *
+ * 与 DiskItem 分开：关联是运行时事实，选择是用户配置。
+ */
+interface MountAssociationStore {
+    /** 当前整份关联（含 bootId）。 */
+    suspend fun current(): MountAssociationSet
+
+    /** 记录一次经回读确认的关联。 */
+    suspend fun record(association: MountAssociation)
+
+    /** 清除某个 LUN 的关联。 */
+    suspend fun clearLun(lunId: String)
+
+    /** 清除某个镜像的全部关联。 */
+    suspend fun clearItem(itemId: UUID)
+
+    /** 清除全部关联（设备启动标识变化时使用）。 */
+    suspend fun clearAll()
+}
+
+/**
+ * 文件操作边界。
+ *
+ * 删除必须经过控制器，这样「重新核验占用」与「实际删除」处于同一个串行区内；
+ * 从界面直接调文件删除会在弹窗打开期间被设备状态变化绕过。
+ */
+interface FileOps {
+    /** 删除底层镜像文件；返回 "Success" 或 "Error: ..."。 */
+    suspend fun deleteFile(path: String): String
+}
+
+/**
+ * 控制器依赖的最小后端：只覆盖真实 I/O 边界，便于单测注入 fake。
+ *
+ * 刻意不做成通用任务框架或事件总线 —— 这里只需要「执行一次真实操作」。
+ */
+@OptIn(InternalSerializationApi::class)
+interface UsbBackend {
+    /** 读取只读快照；失败必须返回 failure，不能伪造空状态。 */
+    suspend fun readSnapshot(): Result<UsbGadgetSnapshot>
+
+    /**
+     * 开启 gadget 并在**绑定前**预装这些镜像。
+     *
+     * 一次绑定让主机首次枚举就看到完整设备；逐个挂载会让主机先看到空驱动器，
+     * 随后介质逐个出现，导致盘符跳动。
+     *
+     * @return "Success" / "Success:waiting-host" / "Error: ..."
+     */
+    suspend fun turnOnGadget(selected: List<DiskItem>): String
+
+    /** 关闭 gadget。 */
+    suspend fun turnOffGadget(): String
+
+    /** 把镜像装载到一个空闲 LUN；返回 "Success:<lunId>" 或 "Error: ..."。 */
+    suspend fun mountItem(item: DiskItem): String
+
+    /** 弹出指定 LUN。 */
+    suspend fun ejectItem(lunId: String): String
+
+    /** 强制弹出指定 LUN（主机锁定时的兜底）。 */
+    suspend fun forceEjectItem(lunId: String): String
+}
+
+/**
+ * 控制器对外暴露的状态快照，只读。
+ *
+ * 「选择」来自持久配置，「实际装载」来自内核 + 回读确认的关联，
+ * 两者绝不互相覆盖。
+ */
+data class UsbStorageState(
+    /** 最近一次快照是否读取成功。false 表示核验失败，界面不得显示成「未占用」。 */
+    val snapshotOk: Boolean = false,
+    /** 快照失败原因（snapshotOk=false 时有效）。 */
+    val snapshotError: String? = null,
+    /** 最近一次成功的快照。 */
+    val snapshot: UsbGadgetSnapshot? = null,
+    /** 有 USB 操作正在进行；界面据此禁用交互。 */
+    val busy: Boolean = false,
+    /** 最近一次操作的失败原因。 */
+    val lastError: String? = null,
+    /** 本次进程启动后是否至少完成过一次核验。 */
+    val verified: Boolean = false,
+    /**
+     * 内核里被占用、但无法唯一关联到任何非隐藏记录的 LUN。
+     *
+     * 通常是外部工具写过 LUN，或记录被改名/移动过。必须显示给用户：
+     * 否则界面说「未选中」，设备却正占着一个（可能是坏的）文件。
+     */
+    val unassociatedLuns: List<LunFact> = emptyList(),
+    /** 本次核对通过、可用于判定装载状态的关联。 */
+    val validAssociations: List<MountAssociation> = emptyList()
+) {
+    /** 本应用正在共享：UDC 已绑定且受管链接存在。 */
+    val isSharing: Boolean
+        get() = snapshot?.udcBound == true && snapshot.managedLinkPresent
+
+    /** 已绑定但主机尚未枚举（等待电脑）。 */
+    val waitingForHost: Boolean
+        get() = isSharing && snapshot?.udcState.isNullOrBlank()
+
+    /** 任一 LUN 是否真的有介质。 */
+    val anyLunHasMedia: Boolean
+        get() = snapshot?.luns?.any { it.hasMedia } == true
+
+    /** 页面入口与后端配置门禁一致：未绑定的残留介质也不允许更改目录或 USB 配置。 */
+    val canChangeConfig: Boolean
+        get() = snapshotOk && !busy && !isSharing && !anyLunHasMedia
+}
+
+/**
+ * USB 串行区**内部**可用的占用事实。
+ *
+ * 刻意**不含** `busy`：调用方已经持有串行区，此刻的 `busy` 只代表本次调用自己。
+ * 把它当成「有别的操作在跑」会把调用方自己挡死 —— 目录提交路径就踩过这个坑
+ * （见 `LibraryGate.usbDirectoryBlock` 的注释）。用类型而不是注释来保证这一点。
+ */
+data class UsbSerialOccupancy(
+    /** 串行区内重新读取的快照是否可信；false 表示状态未知，不是「已确认空闲」。 */
+    val snapshotOk: Boolean,
+    /** 是否正在共享（需先停止共享才能改目录）。 */
+    val isSharing: Boolean,
+    /** 是否存在残留介质（需先弹出才能改目录）。 */
+    val anyLunHasMedia: Boolean
+)

@@ -4,7 +4,6 @@
     <!-- ============ 通用动作 ============ -->
     <string name="action_cancel">Cancel</string>
     <string name="action_done">Done</string>
-    <string name="action_add">Add</string>
     <string name="action_remove">Remove</string>
     <string name="action_edit">Edit</string>
     <string name="action_set">Set</string>
@@ -14,8 +13,6 @@
     <string name="action_back">Back</string>
     <string name="action_settings">Settings</string>
     <string name="action_add_item">Add Item</string>
-    <string name="action_browse_files">Browse files</string>
-    <string name="action_browse_folders">Browse folders</string>
     <string name="action_detect_kernel_max">Detect kernel max</string>
 
     <!-- ============ 权限/状态 ============ -->
@@ -26,14 +23,12 @@
     <string name="title_enable_gadget">Enable USB gadget</string>
     <string name="status_applying_usb">Applying USB change\u2026</string>
     <string name="desc_gadget_luns">Phone presents its LUNs to the PC</string>
-    <string name="desc_gadget_turn_into_drive">Turn the phone into a USB drive</string>
     <string name="status_waiting_host">Gadget on, but the PC has not enumerated it yet (plug the cable or rescan)</string>
 
     <!-- ============ 主界面：镜像列表 ============ -->
     <string name="title_disk_images">Disk images</string>
     <string name="empty_no_images">No images yet</string>
     <string name="empty_tap_add">Tap + to add an ISO or disk image</string>
-    <string name="label_lun">LUN %1$s</string>
     <string name="label_cdrom">CD-ROM</string>
     <string name="label_readonly">read-only</string>
 
@@ -66,27 +61,10 @@
     <string name="dlg_fat32_msg">FAT32 needs a bigger image (min ~36MB) for this %1$s GB disk. Create it with another format instead?</string>
 
     <!-- ============ 添加项目 ============ -->
-    <string name="title_add_item">Add item</string>
     <string name="label_iso">ISO</string>
     <string name="label_disk">Disk</string>
     <string name="label_display_name_req">Display Name *</string>
     <string name="hint_enter_display_name">Enter display name</string>
-    <string name="err_display_name_required">Display name is required</string>
-    <string name="label_iso_path">ISO File Path</string>
-    <string name="hint_enter_iso_path">Enter full path to ISO file</string>
-    <string name="err_iso_path_required">ISO file path is required</string>
-    <string name="status_checking_path">Checking path\u2026</string>
-    <string name="status_file_not_exist">File does not exist</string>
-    <string name="status_file_exists">File exists</string>
-    <string name="status_reading_file">Reading file\u2026</string>
-    <string name="msg_copied_app_storage">Copied into app storage</string>
-    <string name="err_could_not_read">Could not read this file</string>
-    <string name="msg_resolve_folder_failed">Could not resolve folder, type it manually</string>
-    <string name="label_folder_path">Folder Path</string>
-    <string name="hint_enter_folder_path">Enter full path to folder for creating disk image</string>
-    <string name="err_folder_path_required">Folder path is required</string>
-    <string name="status_folder_not_exist">Folder does not exist</string>
-    <string name="status_folder_exists">Folder exists</string>
     <string name="label_disk_size">Disk Size (GB)</string>
     <string name="hint_enter_disk_size">Enter disk size in GB</string>
     <string name="err_disk_size">Disk size must be greater than 0</string>
@@ -102,11 +80,8 @@
     <string name="summary_some_hosts_max8">\u00b7 some hosts show max 8</string>
     <string name="title_usb_identity">USB identity</string>
     <string name="title_disk_format">Disk image format</string>
-    <string name="title_allow_charging">Allow charging</string>
     <string name="status_applying_change">Applying change\u2026</string>
     <string name="status_charging_unsupported">Not supported by this kernel</string>
-    <string name="status_charging_enabled">Charging is enabled</string>
-    <string name="status_charging_suspended">Charging is suspended</string>
     <string name="label_device_count">Device Count</string>
     <string name="desc_hosts_max8">Some hosts show max 8 per USB device</string>
     <string name="desc_simultaneous">Simultaneous virtual USB devices</string>
@@ -175,6 +150,7 @@
     <string name="msg_err_no_mkfs_f2fs">F2FS formatting needs a missing tool (mkfs.f2fs)</string>
     <string name="msg_err_f2fs_no_loop">F2FS formatting needs a free loop device</string>
     <string name="msg_err_mkfs_f2fs_failed">mkfs.f2fs failed</string>
+    <string name="msg_err_loop_detach_failed">Could not confirm loop device release. The temporary file may remain.</string>
 
     <!-- set_charging_state.sh -->
     <string name="msg_err_charging_failed">Charging control did not take effect (no usable input_suspend/charging_enabled node)</string>
@@ -186,4 +162,56 @@
     <string name="msg_err_enable_gadget_failed">Could not enable USB gadget</string>
     <string name="msg_err_set_charging_failed">Could not set charging state</string>
     <string name="msg_err_exec_failed">Could not execute script - %1$s</string>
-</resources>
+    <string name="status_select_images_first">Select an image first</string>
+    <string name="status_selected_count">%1$d image(s) selected, turn on to share</string>
+    <string name="label_pending_share">Pending</string>
+    <string name="label_mounted_lun">Mounted on LUN %1$s</string>
+    <string name="label_unassociated_title">Unassociated media</string>
+    <string name="label_unassociated_summary">%1$d LUN(s) hold media that is not linked to any entry</string>
+    <string name="title_library">Image library</string>
+    <string name="library_not_configured">Select image folder</string>
+    <string name="label_other_location">Other location</string>
+    <string name="library_scan_failed">Image library unavailable</string>
+    <string name="library_permission_expired">Library permission expired - choose the folder again</string>
+    <string name="title_hidden_images">Hidden images</string>
+    <string name="hidden_none">No hidden images</string>
+    <string name="hidden_count">%1$d hidden</string>
+    <string name="action_restore">Restore</string>
+    <string name="hidden_summary">Removed from the list only; files are untouched</string>
+    <string name="action_import_image">Import image</string>
+    <string name="action_create_disk">Create disk image</string>
+    <string name="err_no_library">Select an image folder first</string>
+    <string name="msg_err_target_exists">Target already exists - choose another name</string>
+    <string name="msg_err_import_only_images">Only .iso and .img files can be imported</string>
+    <string name="msg_err_import_failed">Could not import the image</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="status_usb_unverified">USB state could not be verified. Refresh to retry.</string>
+    <string name="status_residual_media">Sharing is off, but a LUN still holds media</string>
+    <string name="action_clear_residual_media">Eject remaining media</string>
+    <string name="title_create_disk">Create disk image</string>
+    <string name="label_create_target">Location: %1$s</string>
+    <string name="library_setup">Set up</string>
+    <string name="library_repair">Re-authorize</string>
+    <string name="library_change">Change folder</string>
+    <string name="empty_all_hidden">All images are hidden</string>
+    <string name="empty_all_hidden_hint">Files are still there - restore them in Settings</string>
+    <string name="status_file_task_busy">Working on files\u2026</string>
+    <string name="label_file_missing">File missing</string>
+    <string name="library_dir_summary">New folder is used for later create, import and scan; existing records and sharing stay as they are</string>
+    <string name="library_block_busy">Wait for the current image operation to finish</string>
+    <string name="library_block_sharing">Turn USB sharing off first</string>
+    <string name="library_block_media">Eject the mounted image first</string>
+    <string name="title_pause_charging">Pause charging</string>
+    <string name="status_charging_loading">Checking\u2026</string>
+    <string name="status_charging_paused">Charging is paused</string>
+    <string name="status_charging_resumed">Charging is allowed</string>
+    <string name="status_charging_failed">Could not read charging state</string>
+    <string name="dlg_library_setup_title">Choose an image folder</string>
+    <string name="dlg_library_setup_msg">Create, import and scan all use this folder. You only choose it once.</string>
+    <string name="dlg_library_reauth_title">Re-authorize the image folder</string>
+    <string name="dlg_library_reauth_msg">Access to the image folder expired. Choose the same folder again to continue.</string>
+    <string name="dlg_library_unavailable_title">Image folder unavailable</string>
+    <string name="dlg_library_unavailable_msg">The folder could not be read right now. Retry, or choose another folder.</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_choose_folder">Choose folder</string>
+    <string name="action_change_folder">Change folder</string></resources>

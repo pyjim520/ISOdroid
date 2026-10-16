@@ -21,8 +21,6 @@ data class DiskItem(
     val id: UUID = UUID.randomUUID(), // Unique identifier for the disk item
     val mode: String,                 // Mode of the item (e.g. "ISO" or "Disk")
     val path: String? = null,        // Path to the file or folder
-    val isActive: Boolean = false,   // Whether the item is currently active/mounted
-    val lunId: String? = null,       // LUN ID if the item is mounted
     val name: String = "",           // Display name for the item
     val diskSizeGB: Double = 0.0,    // Size of the disk in GB (for disk mode)
     // Per-LUN flags, editable only while ejected. Null readOnly = auto
@@ -31,7 +29,13 @@ data class DiskItem(
     val cdrom: Boolean = false,      // CD-ROM emulation (forces read-only)
     // Fixed image file for Disk mode (folder/name.img at creation time).
     // Display renames never touch the file; null = legacy fallback.
-    val imageName: String? = null
+    val imageName: String? = null,
+    // 持久化的用户选择。与「实际装载到 LUN」是两回事：关闭共享后选择仍然保留，
+    // 实际装载状态一律来自内核快照，不写回这里。
+    val isSelected: Boolean = false,
+    // 「只从列表移除」的标记。隐藏项不出现在正常列表，但仍参与路径去重，
+    // 避免下一次扫描把它重新加回来。
+    val isHidden: Boolean = false
 ) {
     /** Effective read-only flag: explicit choice, else mode default. */
     fun effectiveReadOnly(): Boolean = readOnly ?: !mode.equals("Disk", ignoreCase = true)
