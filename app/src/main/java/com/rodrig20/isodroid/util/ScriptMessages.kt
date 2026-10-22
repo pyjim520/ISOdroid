@@ -10,6 +10,8 @@ import com.rodrig20.isodroid.R
 object ScriptMessages {
 
     private val selectionLimit = Regex("Error: Selection exceeds LUN limit \\(([0-9]+)\\)")
+    /** 脚本把配置路径拼进了消息，用正则取出路径再套本地化模板。 */
+    private val linkFailure = Regex("Error: Could not link mass_storage into (.+?) \\(toggle off and retry\\)")
 
     /** A message that carries a value after a fixed prefix. */
     private class Prefixed(val prefix: String, val res: Int)
@@ -102,6 +104,10 @@ object ScriptMessages {
 
         selectionLimit.matchEntire(msg)?.let {
             return context.getString(R.string.msg_err_selection_limit, it.groupValues[1])
+        }
+
+        linkFailure.matchEntire(msg)?.let {
+            return context.getString(R.string.msg_err_link_mass_storage, it.groupValues[1])
         }
 
         for (rule in prefixed) {

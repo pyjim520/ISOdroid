@@ -73,13 +73,10 @@ fi
 gadget_locate || exit 1
 
 # Quiesce Android USB HAL so it does not re-bind mid-setup (main EBUSY source).
+# 这里只改属性、不解绑：HAL 会在解绑约 300ms 后自行把 g1 重绑回 UDC，而 link 是最
+# 后一步，中间的准备操作会把 unbound 窗口吃干净。真正的解绑与 ln 合并到
+# relink_mass_storage 里，紧贴在一起执行。
 setprop sys.usb.config none 2>/dev/null || true
-
-OLD_STATE=$(udc_state)
-if ! gadget_is_unbound; then
-    unbind_gadget
-    poll_until_success 15 udc_state_changed_from "$OLD_STATE" || true
-fi
 
 # Remove only our mass_storage link (keep adb/ffs links intact).
 for l in "$CONFIG_PATH"/*; do
@@ -227,14 +224,41 @@ for tuple in "$@"; do
     INSTALLED=$((INSTALLED + 1))
 done
 
-rm -f "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || true
-if ! ln -s "$FUNC_PATH" "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null; then
-    # Diagnostics must come BEFORE the status line: RootManager takes the last
-    # non-blank line as the result, so the status must be printed last.
-    cleanup_all_luns "$MAX_DEVICES"
-    gadget_dump_state
-    echo "Error: Could not link mass_storage into $CONFIG_PATH (toggle off and retry)"
-    exit 1
+# configfs 在 gadget 已 bound 时拒绝对 configs/ 创建符号链接（实测 EINVAL，root 也一样），
+# 而 Android USB HAL 会在解绑约 300ms 后自行把 g1 重绑回 UDC。所以 unbind 与 ln 必须
+# 紧贴在一起，中间不夹任何其他操作。
+relink_mass_storage() {
+    echo "" > "$UDC_FILE" 2>/dev/null || true
+    # UDC 清空后内核同步释放 gadget_driver；轮询只是兜底，通常一次就通过。
+    poll_until_success 5 gadget_is_unbound || return 1
+    # 首次启用时 function 实例还不存在，创建同样必须在 unbound 下完成。
+    mkdir -p "$FUNC_PATH" 2>/dev/null || true
+    [ -d "$FUNC_PATH" ] || return 1
+    # 只清我们自己的链接（含历史名字），adb/ffs 的链接不动。
+    for l in "$CONFIG_PATH"/*; do
+        if [ -L "$l" ]; then
+            case "$(readlink "$l" 2>/dev/null)" in
+                *mass_storage*) rm -f "$l" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    rm -f "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || true
+    ln -s "$FUNC_PATH" "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || return 1
+    [ -L "$CONFIG_PATH/$FUNC_NAME" ]
+}
+
+if ! relink_mass_storage; then
+    # 单次有界重试：HAL 抢先重绑时需要再抢一次窗口。绝不循环轰炸 UDC ——
+    # 与 HAL 反复争夺绑定会在部分内核上把 gadget 驱动拖崩。
+    sleep 0.2 2>/dev/null || sleep 1
+    if ! relink_mass_storage; then
+        # Diagnostics must come BEFORE the status line: RootManager takes the last
+        # non-blank line as the result, so the status must be printed last.
+        cleanup_all_luns "$MAX_DEVICES"
+        gadget_dump_state
+        echo "Error: Could not link mass_storage into $CONFIG_PATH (toggle off and retry)"
+        exit 1
+    fi
 fi
 
 # Drop stale LUNs beyond the new limit; only empty ones are removed and the bare lun dir is never touched.

@@ -151,6 +151,7 @@
     <string name="msg_err_f2fs_no_loop">F2FS formatting needs a free loop device</string>
     <string name="msg_err_mkfs_f2fs_failed">mkfs.f2fs failed</string>
     <string name="msg_err_loop_detach_failed">Could not confirm loop device release. The temporary file may remain.</string>
+    <string name="msg_err_link_mass_storage">Could not link mass_storage into %1$s. Toggle USB off and on to retry.</string>
 
     <!-- set_charging_state.sh -->
     <string name="msg_err_charging_failed">Charging control did not take effect (no usable input_suspend/charging_enabled node)</string>

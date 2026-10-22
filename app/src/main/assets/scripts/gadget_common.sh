@@ -149,12 +149,6 @@ udc_state_is() {
     [ "$CUR" = "$1" ]
 }
 
-# Check if the UDC state changed from a previous value.
-udc_state_changed_from() {
-    CUR=$(udc_state) || return 1
-    [ "$CUR" != "$1" ]
-}
-
 # Poll a check function until it succeeds or the timeout runs out.
 poll_until_success() {
     TENTHS=$1; shift
@@ -280,7 +274,7 @@ gadget_dump_state() {
     echo "[diag] config_path='$CONFIG_PATH' exists=$([ -d "$CONFIG_PATH" ] && echo yes || echo no)"
     echo "[diag] func_path='$FUNC_PATH' exists=$([ -d "$FUNC_PATH" ] && echo yes || echo no)"
     echo "[diag] link_present=$(our_link_present && echo yes || echo no)"
-    echo "[diag] config_links='$(ls -l "$CONFIG_PATH" 2>/dev/null | awk '/->/{print $9"->"$11}' | tr '\n' ' ')'"
+    echo "[diag] config_links='$(ls -l "$CONFIG_PATH" 2>/dev/null | awk '/->/{print $(NF-2)"->"$NF}' | tr '\n' ' ')'"
     echo "[diag] g_dir='$G_DIR' configs='$(ls -1 "$G_DIR/configs" 2>/dev/null | tr '\n' ' ')'"
     echo "[diag] functions='$(ls -1 "$G_DIR/functions" 2>/dev/null | tr '\n' ' ')'"
     echo "[diag] other_gadgets='$(ls -1 "$CONFIG_ROOT/usb_gadget" 2>/dev/null | tr '\n' ' ')'"

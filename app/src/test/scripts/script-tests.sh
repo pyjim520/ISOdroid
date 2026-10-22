@@ -16,7 +16,9 @@ WORK="$(mktemp -d)"
 PASS=0
 FAIL=0
 
-cleanup() { rm -rf "$WORK"; }
+# 收尾：清临时树；并清掉子脚本可能在 CWD 留下的相对路径文件（如 UDC），
+# 避免测试污染仓库根。
+cleanup() { rm -rf "$WORK"; rm -f "$PWD/UDC"; }
 trap cleanup EXIT
 
 # 把脚本里的绝对根路径替换成假树。
@@ -205,6 +207,57 @@ mk_on "$R" "$WORK/on8.sh"
 OUT=$(sh "$WORK/on8.sh" 1 mfr prod ser 1 "$(tuple /media/nope.iso nope.iso 0 0)" 2>&1)
 contains "拒绝不存在的 backing" "Error: Backing file not found" "$OUT"
 check "拒绝时 UDC 仍为空" "" "$(cat "$R/usb_gadget/g1/UDC")"
+
+echo
+echo "=== 启用：gadget 已 bound 时 configfs 拒绝建链接（EINVAL），必须解绑后重链 ==="
+# 背景（真机实测）：configfs 在 gadget 已 bound 时对 configs/ 下的 ln -s 返回 EINVAL
+# （root 也一样）；Android USB HAL 会在解绑约 300ms 后自行把 g1 重绑回 UDC。
+# 旧实现把解绑放在流程最前面，走到 ln 时已 bound，启用必然失败。
+R="$WORK/relink-bound"; make_tree "$R" no
+printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+mkdir -p "$WORK/lnbin"
+REAL_LN=$(command -v ln)
+cat > "$WORK/lnbin/ln" <<SHIM
+#!/bin/sh
+# 只有 UDC 为空（未 bound）时才允许在 configs/ 下建链接，否则模拟内核 EINVAL。
+# 注意：解绑是 `echo "" > UDC`，文件里仍有一个换行，所以判「去掉空白后是否还有内容」。
+if [ -n "$(cat "\${FAKE_UDC_FILE:-/dev/null}" 2>/dev/null | tr -d '[:space:]')" ]; then
+    case "\$*" in
+        *configs*) echo "ln: Invalid argument" >&2; exit 1 ;;
+    esac
+fi
+exec "$REAL_LN" "\$@"
+SHIM
+chmod +x "$WORK/lnbin/ln"
+mk_on "$R" "$WORK/on-relink.sh"
+RL=$(mkbacking relink.img)
+OUT=$(cd "$WORK" && PATH="$WORK/lnbin:$PATH" FAKE_UDC_FILE="$R/usb_gadget/g1/UDC" \
+      sh "$WORK/on-relink.sh" 1 mfr prod ser 1 "$(tuple "$RL" relink.img 0 0)" 2>&1)
+contains "bound 状态下仍能完成链接" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "链接已建立" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
+check "结束后重新绑定 UDC" "fake-udc" "$(cat "$R/usb_gadget/g1/UDC")"
+
+echo
+echo "=== 启用：链接失败只做单次有界重试（不得循环轰炸 UDC） ==="
+R="$WORK/relink-retry"; make_tree "$R" no
+printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+mkdir -p "$WORK/lnretry"
+cat > "$WORK/lnretry/ln" <<SHIM
+#!/bin/sh
+# 记录调用次数；第一次必然失败（模拟抢窗口失败），之后放行。
+printf 'x\n' >> "\${FAKE_LN_COUNT:?}"
+if [ "\$(wc -l < "\$FAKE_LN_COUNT" | tr -d ' ')" -eq 1 ]; then exit 1; fi
+exec "$REAL_LN" "\$@"
+SHIM
+chmod +x "$WORK/lnretry/ln"
+mk_on "$R" "$WORK/on-retry.sh"
+RT=$(mkbacking retry.img)
+CNT="$WORK/ln-count"; rm -f "$CNT"
+OUT=$(cd "$WORK" && PATH="$WORK/lnretry:$PATH" FAKE_LN_COUNT="$CNT" \
+      sh "$WORK/on-retry.sh" 1 mfr prod ser 1 "$(tuple "$RT" retry.img 0 0)" 2>&1)
+contains "一次失败后重试成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "重试后链接已建立" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
+check "ln 共调用两次（单次重试）" "2" "$(wc -l < "$CNT" | tr -d ' ')"
 
 echo
 echo "=== 单项挂载：关键标志写失败必须在发布介质前终止 ==="

@@ -23,13 +23,11 @@ for f in "$FUNC_PATH"/lun*/file; do
     fi
 done
 
-OLD_STATE=$(udc_state)
 unbind_gadget
 if ! gadget_is_unbound; then
     echo "Error: Could not unbind USB controller"
     exit 1
 fi
-poll_until_success 5 udc_state_changed_from "$OLD_STATE" || true
 
 # Remove only our mass_storage link (keep adb/ffs links).
 for l in "$CONFIG_PATH"/*; do

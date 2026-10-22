@@ -151,6 +151,7 @@
     <string name="msg_err_f2fs_no_loop">格式化 F2FS 需要空闲的 loop 设备</string>
     <string name="msg_err_mkfs_f2fs_failed">mkfs.f2fs 执行失败</string>
     <string name="msg_err_loop_detach_failed">无法确认 loop 设备已释放，临时文件可能残留</string>
+    <string name="msg_err_link_mass_storage">无法把 mass_storage 挂到 %1$s，请关闭再打开 USB 后重试</string>
 
     <!-- set_charging_state.sh -->
     <string name="msg_err_charging_failed">充电控制未生效（没有可用的 input_suspend/charging_enabled 节点）</string>
