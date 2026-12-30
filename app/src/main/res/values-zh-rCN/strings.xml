@@ -216,4 +216,7 @@
     <string name="dlg_library_unavailable_msg">请重试或更换文件夹。</string>
     <string name="action_retry">重试</string>
     <string name="action_choose_folder">选择文件夹</string>
-    <string name="action_change_folder">更换目录</string></resources>
+    <string name="action_change_folder">更换目录</string>    <string name="title_about">关于与反馈</string>
+    <string name="label_app_version">版本</string>
+    <string name="status_copied_to_clipboard">已复制到剪贴板</string>
+</resources>

@@ -9,12 +9,45 @@ android {
     namespace = "com.rodrig20.isodroid"
     compileSdk = 34
 
+    val baseVersion = providers.gradleProperty("baseVersion").orNull
+        ?: System.getenv("BASE_VERSION")?.takeIf { it.isNotBlank() }
+        ?: "1.3.0"
+
+    fun gitOutput(vararg args: String): String? = try {
+        val proc = ProcessBuilder(listOf("git") + args)
+            .directory(rootDir)
+            .redirectErrorStream(true)
+            .start()
+        val text = proc.inputStream.bufferedReader().readText().trim()
+        if (proc.waitFor() == 0 && text.isNotEmpty()) text else null
+    } catch (_: Exception) {
+        null
+    }
+
+    val gitSha = gitOutput("rev-parse", "--short", "HEAD") ?: "nogit"
+    val gitDirty = gitOutput("status", "--porcelain")?.isNotEmpty() == true
+    val commitCount = gitOutput("rev-list", "--count", "HEAD")?.toIntOrNull() ?: 0
+
+    val resolvedVersionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull()
+        ?: System.getenv("VERSION_CODE")?.toIntOrNull()
+        ?: (1000 + commitCount)
+
+    val rawVersionName = providers.gradleProperty("versionName").orNull?.takeIf { it.isNotBlank() }
+        ?: System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() }
+
+    val resolvedVersionName = if (rawVersionName != null) {
+        rawVersionName.removePrefix("v") + (if (gitDirty && System.getenv("CI") != "true") "-dirty" else "")
+    } else {
+        "$baseVersion-dev.$gitSha" + (if (gitDirty) "-dirty" else "")
+    }
+
     defaultConfig {
         applicationId = "com.rodrig20.isodroid"
         minSdk = 24
         targetSdk = 34
-        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
-        versionName = System.getenv("VERSION_NAME") ?: "unknown"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
+        buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -29,9 +62,16 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            val hasKeystore = !System.getenv("KEYSTORE_FILE").isNullOrBlank()
+            if (hasKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
 
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -49,6 +89,13 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    lint {
+        // Compose BOM 2023.08 detectors crash under AGP 8.13 UAST (KotlinUastResolveProviderService NPE).
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 
     composeOptions {

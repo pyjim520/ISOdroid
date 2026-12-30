@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
@@ -343,6 +344,34 @@ fun SettingsScreen(
                 }
             )
         }
+
+        // ---- 关于与反馈 ----
+        SectionHeader(context.getString(R.string.title_about))
+        val packageInfo = remember {
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }
+        val versionLabel = "${packageInfo.versionName} (${packageInfo.longVersionCode})"
+        PreferenceRow(
+            icon = Icons.Default.Info,
+            title = context.getString(R.string.label_app_version),
+            summary = versionLabel,
+            onClick = {
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(
+                    android.content.ClipData.newPlainText(
+                        "version",
+                        "ISOdroid $versionLabel commit=${BuildConfig.GIT_SHA}"
+                    )
+                )
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(
+                        context.getString(R.string.status_copied_to_clipboard)
+                    )
+                }
+            }
+        )
+        
 
         // LUN limit editor dialog.
         if (showLunDialog) {
