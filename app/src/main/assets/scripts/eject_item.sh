@@ -11,12 +11,7 @@ fi
 
 gadget_locate || exit 1
 
-# Ejecting on an unbound gadget is a no-op for the host.
-if ! gadget_is_bound; then
-    echo "Error: Gadget is not bound, toggle USB gadget off and on again"
-    exit 1
-fi
-
+# 已绑定和未绑定的 LUN 都直接通过写入 file 节点清空介质。
 TARGET=$(lun_dir_for "$CLEAN_ID")
 LUN_FILE="$TARGET/file"
 

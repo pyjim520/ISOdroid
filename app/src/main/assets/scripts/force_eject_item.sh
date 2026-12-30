@@ -10,15 +10,10 @@ fi
 
 gadget_locate || exit 1
 
-if ! gadget_is_bound; then
-    echo "Error: Gadget is not bound, toggle USB gadget off and on again"
-    exit 1
-fi
-
 TARGET=$(lun_dir_for "$CLEAN_ID")
 
 if [ -f "$TARGET/forced_eject" ]; then
-    if echo "" > "$TARGET/forced_eject" 2>/dev/null; then
+    if echo 1 > "$TARGET/forced_eject" 2>/dev/null; then
         # Clear the flags too, otherwise the host keeps an empty optical drive
         # enumerated for this LUN (see eject_item.sh for the full rationale).
         echo 0 > "$TARGET/cdrom" 2>/dev/null || true
