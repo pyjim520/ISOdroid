@@ -32,8 +32,11 @@ jobs:
           bash app/src/test/scripts/script-tests.sh
           bash app/src/test/scripts/rom-matrix-tests.sh
 
+      - name: Run build script tests
+        run: pwsh -NoProfile -File scripts/tests/build-release.test.ps1
+
       - name: Run JVM unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon
+        run: ./gradlew testDebugUnitTest
 
       - name: Compute version
         id: ver

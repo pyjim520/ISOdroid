@@ -21,6 +21,13 @@ FAIL=0
 cleanup() { rm -rf "$WORK"; rm -f "$PWD/UDC"; }
 trap cleanup EXIT
 
+# 测试树中的状态推进由替身文件与轮询计数决定，无需真实等待；
+# PATH 级替身确保 sh 子进程同样命中，使超时分支与成功分支都按计数走完。
+mkdir -p "$WORK/test-bin"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/test-bin/sleep"
+chmod +x "$WORK/test-bin/sleep"
+export PATH="$WORK/test-bin:$PATH"
+
 # 把脚本里的绝对根路径替换成假树。
 # 注意 /config 只在其后紧跟 / 或位于行尾时替换：写成 s#/config#...#g 会把
 # "$G_DIR"/configs/* 也改掉，链接扫描就会静默失配。

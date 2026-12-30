@@ -35,11 +35,11 @@ jobs:
           bash app/src/test/scripts/script-tests.sh
           bash app/src/test/scripts/rom-matrix-tests.sh
 
-      - name: Run JVM unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon
+      - name: Run build script tests
+        run: pwsh -NoProfile -File scripts/tests/build-release.test.ps1
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Run unit tests and build debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
