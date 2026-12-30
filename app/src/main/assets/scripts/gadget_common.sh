@@ -17,6 +17,101 @@ gadget_log() {
     echo "[isodroid] $1" >&2
 }
 
+# Find the running vendor USB HAL init service name (e.g. vendor.usb-hal-1-2).
+detect_usb_hal_service() {
+    USB_HAL_SERVICE=$(getprop 2>/dev/null | grep '^\[init\.svc\.vendor\.usb-hal' | grep '\]: \[running\]' | head -n1 | sed 's/^\[init\.svc\.//' | sed 's/\].*//')
+    if [ -z "$USB_HAL_SERVICE" ]; then
+        USB_HAL_SERVICE=$(getprop 2>/dev/null | grep '^\[init\.svc\.android\.hardware\.usb' | grep '\]: \[running\]' | head -n1 | sed 's/^\[init\.svc\.//' | sed 's/\].*//')
+    fi
+}
+
+# Temporarily quiesce the vendor USB HAL so configfs links stay deterministic.
+quiesce_usb_hal() {
+    HAL_QUIESCED=0
+    detect_usb_hal_service
+    if [ -n "$USB_HAL_SERVICE" ]; then
+        stop "$USB_HAL_SERVICE" >/dev/null 2>&1 || true
+        sleep 0.3 2>/dev/null || sleep 1
+        HAL_QUIESCED=1
+    fi
+}
+
+# Restart the vendor USB HAL after gadget configuration settles.
+resume_usb_hal() {
+    if [ "${HAL_QUIESCED:-0}" = "1" ] && [ -n "${USB_HAL_SERVICE:-}" ]; then
+        start "$USB_HAL_SERVICE" >/dev/null 2>&1 || true
+        sleep 0.5 2>/dev/null || sleep 1
+    fi
+    HAL_QUIESCED=0
+}
+
+# Save the pre-sharing USB descriptor state (VID/PID and config symlinks) so
+# turn_off_gadget.sh can restore it verbatim without relying on init re-runs.
+# Stored in a regular filesystem directory: configfs forbids creating arbitrary files.
+usb_state_backup_file() {
+    if [ -n "${ISO_USB_STATE_FILE:-}" ]; then
+        echo "$ISO_USB_STATE_FILE"
+    else
+        echo "/data/local/tmp/.isodroid_usb_state_$(basename "$G_DIR")"
+    fi
+}
+
+save_usb_state() {
+    local BF CUR_VID CUR_PID CUR_OSDESC FIELD VAL l L
+    BF=$(usb_state_backup_file)
+    CUR_VID=$(cat "$G_DIR/idVendor" 2>/dev/null | tr -d '\r\n')
+    CUR_PID=$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n')
+    CUR_OSDESC=$(cat "$G_DIR/os_desc/use" 2>/dev/null | tr -d '\r\n')
+    printf 'VID\t%s\nPID\t%s\n' "$CUR_VID" "$CUR_PID" > "$BF" 2>/dev/null || true
+    case "$CUR_OSDESC" in 0|1) printf 'OSDESC\t%s\n' "$CUR_OSDESC" >> "$BF" 2>/dev/null || true ;; esac
+    for FIELD in manufacturer product serialnumber; do
+        VAL=$(cat "$G_DIR/strings/0x409/$FIELD" 2>/dev/null || true)
+        case "$VAL" in *"$(printf '\t')"*) continue ;; esac
+        printf 'STR\t%s\t%s\n' "$FIELD" "$VAL" >> "$BF" 2>/dev/null || true
+    done
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        L=$(readlink "$l" 2>/dev/null) || continue
+        printf 'LINK\t%s\t%s\n' "$(basename "$l")" "$L" >> "$BF" 2>/dev/null || true
+    done
+}
+
+restore_usb_state() {
+    local BF MS_REAL KIND A B l
+    BF=$(usb_state_backup_file)
+    if [ -f "$BF" ]; then
+        MS_REAL=$(basename "$FUNC_PATH")
+        # Clear current links so the restored set matches the snapshot 1:1.
+        for l in "$CONFIG_PATH"/*; do
+            [ -L "$l" ] && rm -f "$l" 2>/dev/null || true
+        done
+        while IFS="$(printf '\t')" read -r KIND A B; do
+            case "$KIND" in
+                VID) case "$A" in 0x*) echo "$A" > "$G_DIR/idVendor" 2>/dev/null || true ;; esac ;;
+                PID) case "$A" in 0x*) echo "$A" > "$G_DIR/idProduct" 2>/dev/null || true ;; esac ;;
+                OSDESC) case "$A" in 0|1) echo "$A" > "$G_DIR/os_desc/use" 2>/dev/null || true ;; esac ;;
+                STR)
+                    case "$A" in manufacturer|product|serialnumber) printf '%s' "$B" > "$G_DIR/strings/0x409/$A" 2>/dev/null || true ;; esac
+                    ;;
+                LINK)
+                    case "$A" in *[!A-Za-z0-9._-]*|"") continue ;; esac
+                    case "$B" in
+                        */functions/"$MS_REAL") continue ;;
+                        */functions/*) ln -s "$B" "$CONFIG_PATH/$A" 2>/dev/null || true ;;
+                    esac
+                    ;;
+            esac
+        done < "$BF"
+        rm -f "$BF" 2>/dev/null || true
+    fi
+}
+
+# Select a PID distinct from the everyday MTP pair so host drivers do not
+# apply cached or PID-specific composite bindings (e.g. PID_ff48 MI_01 fixed to ADB).
+apply_sharing_usb_ids() {
+    echo "0x9015" > "$G_DIR/idProduct" 2>/dev/null || true
+}
+
 # Load the kernel modules required for USB gadget and mass storage support.
 ensure_modules() {
     for mod in loop libcomposite usb_f_mass_storage; do
@@ -124,17 +219,22 @@ unbind_gadget() {
     fi
 }
 
+# True when the UDC node holds no controller ("none" is written by some init rules).
+udc_is_free() {
+    CUR=$(cat "$UDC_FILE" 2>/dev/null | tr -d '[:space:]')
+    [ -z "$CUR" ] || [ "$CUR" = "none" ] || [ "$CUR" = "(none)" ]
+}
+
 # Check if the gadget is currently bound to the UDC.
 gadget_is_bound() {
-    if [ -z "$UDC_NAME" ]; then return 1; fi
+    udc_is_free && return 1
     CUR=$(cat "$UDC_FILE" 2>/dev/null | tr -d '[:space:]')
     [ -n "$CUR" ] && [ "$CUR" = "$UDC_NAME" ]
 }
 
 # Check if the gadget is currently unbound.
 gadget_is_unbound() {
-    CUR=$(cat "$UDC_FILE" 2>/dev/null | tr -d '[:space:]')
-    [ -z "$CUR" ]
+    udc_is_free
 }
 
 # Read the raw UDC driver state.
@@ -185,9 +285,19 @@ await_live_gadget() {
     return 1
 }
 
-# Check if our mass_storage link is present in the config.
+# Check if a link resolving to our mass_storage function is present in the config.
+# Link names vary (mass_storage.0, f1, f2, ...), so match by resolved target.
 our_link_present() {
-    [ -L "$CONFIG_PATH/$FUNC_NAME" ] || [ -L "$CONFIG_PATH/f100" ] || [ -L "$CONFIG_PATH/mass_storage" ]
+    local l L
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        [ -e "$l" ] || continue
+        L=$(readlink "$l" 2>/dev/null) || continue
+        case "$L" in
+            */functions/"$FUNC_NAME") return 0 ;;
+        esac
+    done
+    return 1
 }
 
 # Bind the UDC once and verify it stuck.

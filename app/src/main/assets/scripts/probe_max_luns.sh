@@ -22,8 +22,11 @@ if ! mkdir "$PROBE_PATH" 2>/dev/null; then
     exit 1
 fi
 
-# Fresh instances may already contain lun.0: count what exists first.
+# Fresh instances may already contain bare `lun` (LUN 0) or `lun.0`: find the next free index.
 COUNT=0
+if [ -d "$PROBE_PATH/lun" ]; then
+    COUNT=1
+fi
 for d in "$PROBE_PATH"/lun.*; do
     if [ -d "$d" ]; then
         COUNT=$((COUNT + 1))

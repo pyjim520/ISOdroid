@@ -72,11 +72,16 @@ fi
 # ---------- 组装 LUN ----------
 gadget_locate || exit 1
 
-# Quiesce Android USB HAL so it does not re-bind mid-setup (main EBUSY source).
-# 这里只改属性、不解绑：HAL 会在解绑约 300ms 后自行把 g1 重绑回 UDC，而 link 是最
-# 后一步，中间的准备操作会把 unbound 窗口吃干净。真正的解绑与 ln 合并到
-# relink_mass_storage 里，紧贴在一起执行。
-setprop sys.usb.config none 2>/dev/null || true
+# 预装与链接在短暂停用的 vendor USB HAL 窗口内一次完成，保持 sys.usb.config 不变，
+# adbd 与既有调试链路持续运行；完成后重新启动 HAL。
+#
+# 内核启用 ro.boot.ramdump=enable 时，init 会在 mtp 类配置下自动装载 ramdump 分区。
+# 有 resetprop 时临时关闭该运行时规则（只改内存属性，重启后恢复原值）。
+if [ "$(getprop ro.boot.ramdump 2>/dev/null)" = "enable" ] && command -v resetprop >/dev/null 2>&1; then
+    resetprop ro.boot.ramdump disable 2>/dev/null || true
+fi
+
+save_usb_state
 
 # Remove only our mass_storage link (keep adb/ffs links intact).
 for l in "$CONFIG_PATH"/*; do
@@ -134,7 +139,7 @@ if ! gadget_ensure_function; then
 fi
 i=0
 while [ $i -lt "$MAX_DEVICES" ]; do
-    LUN_DIR="$FUNC_PATH/lun.$i"
+    LUN_DIR=$(lun_dir_for "$i")
     mkdir -p "$LUN_DIR" 2>/dev/null || true
     echo 1 > "$LUN_DIR/removable" 2>/dev/null || true
     i=$((i + 1))
@@ -175,7 +180,7 @@ for tuple in "$@"; do
     T_RO=$(printf '%s' "$tuple" | cut -f3)
     T_CDROM=$(printf '%s' "$tuple" | cut -f4)
 
-    LUN_DIR="$FUNC_PATH/lun.$INSTALLED"
+    LUN_DIR=$(lun_dir_for "$INSTALLED")
     mkdir -p "$LUN_DIR" 2>/dev/null || true
     FILE_NODE="$LUN_DIR/file"
 
@@ -224,36 +229,44 @@ for tuple in "$@"; do
     INSTALLED=$((INSTALLED + 1))
 done
 
-# configfs 在 gadget 已 bound 时拒绝对 configs/ 创建符号链接（实测 EINVAL，root 也一样），
-# 而 Android USB HAL 会在解绑约 300ms 后自行把 g1 重绑回 UDC。所以 unbind 与 ln 必须
-# 紧贴在一起，中间不夹任何其他操作。
+# 在停用 vendor USB HAL 的窗口内完成解绑、重链和绑定，链接组合保持为
+# ADB 在前、mass_storage 在后。
 relink_mass_storage() {
+    quiesce_usb_hal
     echo "" > "$UDC_FILE" 2>/dev/null || true
     # UDC 清空后内核同步释放 gadget_driver；轮询只是兜底，通常一次就通过。
     poll_until_success 5 gadget_is_unbound || return 1
     # 首次启用时 function 实例还不存在，创建同样必须在 unbound 下完成。
     mkdir -p "$FUNC_PATH" 2>/dev/null || true
     [ -d "$FUNC_PATH" ] || return 1
-    # 只清我们自己的链接（含历史名字），adb/ffs 的链接不动。
+    # 清理全部旧链接（含 mtp/ptp），保证接口顺序固定且唯一。
     for l in "$CONFIG_PATH"/*; do
         if [ -L "$l" ]; then
-            case "$(readlink "$l" 2>/dev/null)" in
-                *mass_storage*) rm -f "$l" 2>/dev/null || true ;;
-            esac
+            rm -f "$l" 2>/dev/null || true
         fi
     done
     rm -f "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || true
-    ln -s "$FUNC_PATH" "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || return 1
-    [ -L "$CONFIG_PATH/$FUNC_NAME" ]
+    # ADB function 链接放在第一个槽位，让主机端 ADB 驱动稳定绑定第一个接口。
+    for adb_func in "$G_DIR/functions/ffs.adb" "$G_DIR/functions/adb"; do
+        if [ -d "$adb_func" ]; then
+            ln -s "$adb_func" "$CONFIG_PATH/f1" 2>/dev/null || true
+            break
+        fi
+    done
+    # 链接名固定为 f1（ADB）和 f2（mass_storage）：内核按链接名顺序分配 bInterfaceNumber，
+    # 保证 ADB 为 MI_00、mass_storage 为 MI_01，与原厂复合驱动接口映射一致。
+    ln -s "$FUNC_PATH" "$CONFIG_PATH/f2" 2>/dev/null || return 1
+    our_link_present || return 1
+    apply_sharing_usb_ids
+    return 0
 }
 
 if ! relink_mass_storage; then
-    # 单次有界重试：HAL 抢先重绑时需要再抢一次窗口。绝不循环轰炸 UDC ——
-    # 与 HAL 反复争夺绑定会在部分内核上把 gadget 驱动拖崩。
+    resume_usb_hal
     sleep 0.2 2>/dev/null || sleep 1
     if ! relink_mass_storage; then
-        # Diagnostics must come BEFORE the status line: RootManager takes the last
-        # non-blank line as the result, so the status must be printed last.
+        resume_usb_hal
+        restore_usb_state
         cleanup_all_luns "$MAX_DEVICES"
         gadget_dump_state
         echo "Error: Could not link mass_storage into $CONFIG_PATH (toggle off and retry)"
@@ -275,14 +288,18 @@ while [ $i -le 31 ]; do
 done
 
 if ! bind_gadget; then
+    resume_usb_hal
+    restore_usb_state
     cleanup_all_luns "$MAX_DEVICES"
     gadget_dump_state
     echo "Error: Could not bind USB controller (toggle off and retry)"
     exit 1
 fi
 
-# Wait for host to configure us
-await_live_gadget 15
+resume_usb_hal
+
+# 短暂等待主机配置完成；未插线时约 0.5s 返回 waiting-host，不阻塞开关。
+await_live_gadget 5
 RC=$?
 if [ "$RC" -eq 0 ]; then
     echo "Success"
