@@ -16,10 +16,13 @@ if (-not $assignment) { throw 'JDK candidate assignment not found' }
 $selection = [scriptblock]::Create($assignment.Extent.Text)
 
 function Test-JdkSelection([string[]]$AvailableJdks) {
+    function Join-Path([string]$Path, [string]$ChildPath) {
+        return "$Path/$ChildPath"
+    }
     function Test-Path([Parameter(ValueFromPipeline = $true)][string]$LiteralPath, [string]$Path) {
         $target = if ($LiteralPath) { $LiteralPath } else { $Path }
         $normalized = $target -replace '\\', '/'
-        $allowed = @($AvailableJdks | ForEach-Object { (Join-Path $_ 'bin/javac.exe') -replace '\\', '/' })
+        $allowed = @($AvailableJdks | Where-Object { $_ } | ForEach-Object { ("$($_)" -replace '\\', '/') + '/bin/javac.exe' })
         return ($normalized -in $allowed)
     }
 
