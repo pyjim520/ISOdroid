@@ -74,7 +74,8 @@
     <string name="title_settings">设置</string>
     <string name="summary_android_defaults">Android 默认值</string>
     <string name="title_lun_limit">LUN 上限</string>
-    <string name="summary_disable_gadget_to_change">请先停用 USB 设备才能修改（%1$s）</string>
+    <string name="summary_disable_gadget_to_change">请先关闭 USB 共享才能修改（%1$s）</string>
+    <string name="summary_usb_unverified_to_change">USB 状态未核验，请刷新后重试（%1$s）</string>
     <string name="summary_device_count_one">%1$s 个 LUN</string>
     <string name="summary_device_count_other">%1$s 个 LUN</string>
     <string name="summary_some_hosts_max8">· 部分主机最多显示 8 个</string>

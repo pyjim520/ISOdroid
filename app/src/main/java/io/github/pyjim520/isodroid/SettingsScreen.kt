@@ -78,6 +78,7 @@ fun SettingsScreen(
     val settingsRepository = remember { SettingsRepository(context) }
 
     // Observe the maximum number of devices from the settings repository
+    val usbState by usbViewModel.usbState.collectAsState()
     val maxDevices by settingsRepository.maxDevicesFlow.collectAsState(initial = 1)
     // USB identity strings shown to the host (empty = Android default).
     val usbIdentity by settingsRepository.usbIdentityFlow.collectAsState(initial = UsbIdentity())
@@ -256,7 +257,11 @@ fun SettingsScreen(
             PreferenceRow(
                 icon = Icons.Default.Storage,
                 title = context.getString(R.string.title_lun_limit),
-                summary = if (usbConfigLocked) context.getString(R.string.summary_disable_gadget_to_change, maxDevices)
+                summary = if (usbConfigLocked) context.getString(
+                    if (usbState.isSharing) R.string.summary_disable_gadget_to_change
+                    else R.string.summary_usb_unverified_to_change,
+                    maxDevices
+                )
                 else {
                     val beyondHosts = maxDevices > 8
                     context.getString(
@@ -275,7 +280,11 @@ fun SettingsScreen(
             PreferenceRow(
                 icon = Icons.Default.Usb,
                 title = context.getString(R.string.title_usb_identity),
-                summary = if (usbConfigLocked) context.getString(R.string.summary_disable_gadget_to_change, usbIdentitySummary)
+                summary = if (usbConfigLocked) context.getString(
+                    if (usbState.isSharing) R.string.summary_disable_gadget_to_change
+                    else R.string.summary_usb_unverified_to_change,
+                    usbIdentitySummary
+                )
                 else usbIdentitySummary,
                 enabled = !usbConfigLocked,
                 onClick = {

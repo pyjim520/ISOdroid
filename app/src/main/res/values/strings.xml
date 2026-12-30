@@ -74,7 +74,8 @@
     <string name="title_settings">Settings</string>
     <string name="summary_android_defaults">Android defaults</string>
     <string name="title_lun_limit">LUN limit</string>
-    <string name="summary_disable_gadget_to_change">Disable the USB gadget to change (%1$s)</string>
+    <string name="summary_disable_gadget_to_change">Turn off USB sharing to change (%1$s)</string>
+    <string name="summary_usb_unverified_to_change">USB state unverified; refresh to retry (%1$s)</string>
     <string name="summary_device_count_one">%1$s LUN</string>
     <string name="summary_device_count_other">%1$s LUNs</string>
     <string name="summary_some_hosts_max8">\u00b7 some hosts show max 8</string>

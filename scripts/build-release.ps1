@@ -184,7 +184,7 @@ if (-not (Test-Path $apkSrc)) { throw "构建成功但找不到产物: $apkSrc" 
 
 $actualCode = $VersionCode
 $actualName = $cleanName
-if (-not $actualName) { $actualName = "$BaseVersion-dev.$gitSha" }
+if (-not $actualName) { $actualName = "$BaseVersion-dev.$gitSha" + $(if ($gitDirty) { '-dirty' } else { '' }) }
 if ($aapt -and (Test-Path $aapt)) {
     $badging = & $aapt dump badging $apkSrc | Select-Object -First 1
     if ($badging -match "versionCode='([^']+)'") { $actualCode = [int]$Matches[1] }
