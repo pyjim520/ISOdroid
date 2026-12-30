@@ -562,7 +562,21 @@ fun HomeScreen(
                             R.string.label_unassociated_summary,
                             usbState.unassociatedLuns.size
                         ),
-                        enabled = false
+                        enabled = true,
+                        trailing = {
+                            TextButton(
+                                enabled = !usbState.busy && usbState.snapshotOk,
+                                onClick = {
+                                    usbViewModel.ejectUnassociatedMedia { result ->
+                                        if (result.startsWith("Error")) coroutineScope.launch {
+                                            snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text(context.getString(R.string.action_eject))
+                            }
+                        }
                     )
                 }
             }

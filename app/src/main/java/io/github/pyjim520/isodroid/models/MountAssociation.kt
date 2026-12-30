@@ -37,7 +37,8 @@ data class MountAssociation(
      * 挂载命名空间（实测同一文件可被回报为
      * `/storage/emulated/0/Download/x.iso` 与 `/0/Download/x.iso`）。
      * 这些形态都是同一文件的**真实观测**，所以全部记录；
-     * 判定时只接受观测过的形态，**不做任何推断**。
+     * 判定时只接受与观测形态指向同一目标（含已知主用户存储别名等价）的回报，
+     * **不按前缀猜测未观测过的目录映射**。
      */
     val observedBackings: List<String>,
     val readOnly: Boolean,

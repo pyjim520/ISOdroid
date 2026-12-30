@@ -108,6 +108,17 @@ class BackingPathTest {
     }
 
     @Test
+    fun mapsKernelRenderedZeroPrefixToCanonicalStorageRoot() {
+        assertEquals(
+            "/storage/emulated/0/Download/x.iso",
+            BackingPath.normalize("/0/Download/x.iso")
+        )
+        assertTrue(BackingPath.sameTarget("/0/Download/x.iso", "/storage/emulated/0/Download/x.iso"))
+        // 相似前缀（如 /0x）不得被当作主用户存储别名改写
+        assertEquals("/0x/Download/x.iso", BackingPath.normalize("/0x/Download/x.iso"))
+    }
+
+    @Test
     fun doesNotRewriteLookalikePrefix() {
         // /sdcardx 不是别名，必须原样保留。
         assertEquals("/sdcardx/Images/x.iso", BackingPath.normalize("/sdcardx/Images/x.iso"))

@@ -24,7 +24,8 @@ object BackingPath {
     private val ALIAS_PREFIXES = listOf(
         "/sdcard",
         "/storage/self/primary",
-        "/mnt/sdcard"
+        "/mnt/sdcard",
+        "/0"
     )
 
     private const val CANONICAL_ROOT = "/storage/emulated/0"

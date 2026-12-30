@@ -698,6 +698,9 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
     fun forceEjectItem(item: DiskItem, onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.forceEjectSelected(item)) }
 
+    fun ejectUnassociatedMedia(onResult: (String) -> Unit) =
+        viewModelScope.launch { onResult(controller.ejectUnassociatedMedia()) }
+
     /** 只从列表移除（隐藏），不删除文件。 */
     fun hideItem(item: DiskItem, onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.hideItem(item)) }

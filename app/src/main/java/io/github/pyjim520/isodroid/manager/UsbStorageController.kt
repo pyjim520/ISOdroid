@@ -123,14 +123,15 @@ class UsbStorageController(
     /**
      * 每次恢复先读内核，再核对关联（决策 B 规则 3）。
      *
-     * 任一条不成立即丢弃该关联：LUN 不存在、LUN 为空、**内核回报原文变化**、
-     * ro/cdrom 变化、或 bootId 不同。
+     * 任一条不成立即丢弃该关联：LUN 不存在、LUN 为空、内核回报的路径与
+     * `observedBackings` 原文或其规范化别名均不一致、ro/cdrom 变化、或 bootId 不同。
      *
      * 「丢弃」的准确含义（两种「记录」要分清）：
      * - **用户的镜像记录与选择（DiskItem）一律不改写** —— 丢弃关联不等于取消选择，
      *   更不等于删除条目；界面只把它显示成「未装载」。
      * - 关联存储里那条**已失效的运行时事实会被清掉**，免得它继续参与后续判定
-     *   （真机上内核回报的路径字符串会随进程视角变化，留着只会误关联）。
+     *   （内核在不同挂载命名空间下可能改变路径前缀形态，如主机打开后由
+     *   `/storage/emulated/0/...` 变为 `/0/...`）。
      */
     private suspend fun reconcileAssociations(snapshot: UsbGadgetSnapshot): List<MountAssociation> {
         val currentBootId = bootId()
@@ -148,8 +149,7 @@ class UsbStorageController(
             val lun = snapshot.luns.firstOrNull { it.lunId == association.lunId }
             lun != null &&
                 lun.hasMedia &&
-                // 只接受实际观测过的形态；变成未观测形态即丢弃。
-                lun.backingPath in association.observedBackings &&
+                backingMatchesObserved(lun.backingPath, association.observedBackings) &&
                 lun.readOnly == association.readOnly &&
                 lun.cdrom == association.cdrom
         }
@@ -159,6 +159,10 @@ class UsbStorageController(
         dropped.forEach { associations.clearLun(it.lunId) }
         return kept
     }
+
+    /** 内核回报的 backing 与任一已观测形态指向同一目标即视为匹配（仍排除不同文件）。 */
+    private fun backingMatchesObserved(current: String, observedBackings: List<String>): Boolean =
+        current in observedBackings || observedBackings.any { BackingPath.sameTarget(it, current) }
 
     /**
      * 把仍被内核占用且关联成立的镜像采纳为「已选中」。
@@ -749,6 +753,35 @@ class UsbStorageController(
 
     /** 能否移除该条目。 */
     fun canRemove(item: DiskItem): Boolean = occupancyOf(item) == Occupancy.FREE
+
+    /**
+     * 弹出当前所有未关联到条目的残留介质 LUN：不清除任何条目的用户勾选，
+     * 也不关闭 USB gadget。主机锁定时停止后续弹出并返回脚本原始错误。
+     */
+    suspend fun ejectUnassociatedMedia(): String = usbMutex.withLock {
+        _state.value = _state.value.copy(busy = true, lastError = null)
+        var wroteDevice = false
+        try {
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            for (lun in _state.value.unassociatedLuns.toList()) {
+                wroteDevice = true
+                val result = backend.ejectItem(lun.lunId)
+                if (!result.startsWith("Success")) {
+                    refreshLocked()
+                    _state.value = _state.value.copy(lastError = result)
+                    return@withLock result
+                }
+            }
+
+            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            "Success"
+        } catch (t: Throwable) {
+            if (wroteDevice) invalidateSnapshotLocked()
+            throw t
+        } finally {
+            _state.value = _state.value.copy(busy = false)
+        }
+    }
 
     // ---- 校验 ----
 

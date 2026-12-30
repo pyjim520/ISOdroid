@@ -147,8 +147,10 @@ class UsbStorageControllerTest {
             return mountResult
         }
 
+        var ejectThrow: Throwable? = null
         override suspend fun ejectItem(lunId: String): String {
             log += "eject:$lunId"
+            ejectThrow?.let { throw it }
             val result = ejectResults.removeFirstOrNull() ?: "Success:$lunId"
             if (result.startsWith("Success")) clearMedia(lunId)
             return result
@@ -1218,6 +1220,175 @@ class UsbStorageControllerTest {
 
         assertEquals("0", h.controller.lunIdOf(item))
         assertTrue("重启后应采纳为已选中", h.store.items.single().isSelected)
+    }
+
+    @Test
+    fun associationSurvivesKernelPathRenderingAliasSwitch() = runBlocking {
+        // 挂载时记录到 /storage/emulated/0/...，主机打开后内核 d_path 回报为 /0/...，应视为同一形态。
+        val item = iso("a", "/storage/emulated/0/Download/a.iso")
+        val assoc = FakeAssociations()
+        assoc.set = MountAssociationSet(
+            bootId = BOOT,
+            associations = listOf(
+                MountAssociation(
+                    itemId = item.id,
+                    requestPath = "/storage/emulated/0/Download/a.iso",
+                    gadget = "g1", function = "mass_storage.0", lunId = "0",
+                    observedBackings = listOf("/storage/emulated/0/Download/a.iso"),
+                    readOnly = true, cdrom = true, bootId = BOOT
+                )
+            )
+        )
+        val h = harness(
+            backend = FakeBackend(snapshot = Result.success(sharingSnapshot(LunFact("0", "/0/Download/a.iso", true, true)))),
+            store = FakeStore(listOf(item)),
+            associations = assoc
+        )
+
+        h.controller.refresh()
+
+        assertEquals("0", h.controller.lunIdOf(item))
+        assertTrue("规范化等价形态应保持已装载状态", h.controller.state.value.unassociatedLuns.isEmpty())
+    }
+
+    @Test
+    fun associationIsStillDroppedWhenNormalizedBackingPointsToAnotherFile() = runBlocking {
+        val item = iso("a", "/storage/emulated/0/Download/a.iso")
+        val assoc = FakeAssociations()
+        assoc.set = MountAssociationSet(
+            bootId = BOOT,
+            associations = listOf(
+                MountAssociation(
+                    itemId = item.id, requestPath = "/storage/emulated/0/Download/a.iso",
+                    gadget = "g1", function = "mass_storage.0", lunId = "0",
+                    observedBackings = listOf("/storage/emulated/0/Download/a.iso"),
+                    readOnly = true, cdrom = true, bootId = BOOT
+                )
+            )
+        )
+        val h = harness(
+            backend = FakeBackend(snapshot = Result.success(sharingSnapshot(LunFact("0", "/0/Download/other.iso", true, true)))),
+            store = FakeStore(listOf(item)),
+            associations = assoc
+        )
+
+        h.controller.refresh()
+
+        assertNull(h.controller.lunIdOf(item))
+        assertEquals(1, h.controller.state.value.unassociatedLuns.size)
+    }
+
+    @Test
+    fun ejectUnassociatedMediaEjectsOnlyUnclaimedLunsWithoutTurningOffGadget() = runBlocking {
+        val item = iso("a", "/storage/emulated/0/a.iso")
+        val assoc = FakeAssociations()
+        assoc.set = MountAssociationSet(
+            bootId = BOOT,
+            associations = listOf(
+                MountAssociation(
+                    itemId = item.id, requestPath = "/storage/emulated/0/a.iso",
+                    gadget = "g1", function = "mass_storage.0", lunId = "0",
+                    observedBackings = listOf("/storage/emulated/0/a.iso"),
+                    readOnly = true, cdrom = true, bootId = BOOT
+                )
+            )
+        )
+        val h = harness(
+            backend = FakeBackend(snapshot = Result.success(sharingSnapshot(
+                LunFact("0", "/storage/emulated/0/a.iso", true, true),
+                LunFact("1", "/foreign.iso", true, true)
+            ))),
+            store = FakeStore(listOf(item)),
+            associations = assoc
+        )
+        h.controller.refresh()
+        assertEquals(listOf("1"), h.controller.state.value.unassociatedLuns.map { it.lunId })
+
+        val result = h.controller.ejectUnassociatedMedia()
+
+        assertEquals("Success", result)
+        assertTrue(h.backend.log.contains("eject:1"))
+        assertFalse("已关联的 LUN 0 不得被弹出", h.backend.log.contains("eject:0"))
+        assertFalse("不得关闭整个 USB gadget", h.backend.log.contains("turnOff"))
+        assertTrue(h.controller.state.value.unassociatedLuns.isEmpty())
+        assertTrue("已关联的 LUN 0 介质应保持挂载", h.controller.lunIdOf(item) != null)
+    }
+
+    @Test
+    fun ejectUnassociatedMediaStopsOnSecondLunFailureAndKeepsBusyFalse() = runBlocking {
+        val h = harness(
+            backend = FakeBackend(
+                snapshot = Result.success(sharingSnapshot(
+                    LunFact("0", "/foreign0.iso", true, true),
+                    LunFact("1", "/foreign1.iso", true, true)
+                )),
+                ejectResults = mutableListOf("Success:0", "Error: Host locked this LUN")
+            )
+        )
+        h.controller.refresh()
+
+        val result = h.controller.ejectUnassociatedMedia()
+
+        assertEquals("Error: Host locked this LUN", result)
+        assertFalse(h.controller.state.value.busy)
+        assertTrue("不得关闭整个 USB gadget", h.controller.state.value.isSharing)
+        assertEquals("残留 1 个未弹出 LUN", 1, h.controller.state.value.unassociatedLuns.size)
+        assertEquals("1", h.controller.state.value.unassociatedLuns.first().lunId)
+    }
+
+    @Test
+    fun ejectUnassociatedMediaInvalidatesSnapshotAndResetsBusyOnEjectException() = runBlocking {
+        val item = iso("a", "/storage/emulated/0/a.iso")
+        val assoc = FakeAssociations()
+        assoc.set = MountAssociationSet(
+            bootId = BOOT,
+            associations = listOf(
+                MountAssociation(
+                    itemId = item.id, requestPath = "/storage/emulated/0/a.iso",
+                    gadget = "g1", function = "mass_storage.0", lunId = "0",
+                    observedBackings = listOf("/storage/emulated/0/a.iso"),
+                    readOnly = true, cdrom = true, bootId = BOOT
+                )
+            )
+        )
+        val backend = FakeBackend(
+            snapshot = Result.success(sharingSnapshot(
+                LunFact("0", "/storage/emulated/0/a.iso", true, true),
+                LunFact("1", "/foreign.iso", true, true)
+            ))
+        )
+        val h = harness(backend = backend, store = FakeStore(listOf(item)), associations = assoc)
+        h.controller.refresh()
+        assertTrue(h.controller.state.value.snapshotOk)
+        assertEquals(1, h.controller.state.value.unassociatedLuns.size)
+        backend.ejectThrow = IllegalStateException("boom")
+
+        var threw = false
+        try {
+            h.controller.ejectUnassociatedMedia()
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+
+        assertTrue("写入中的异常应向调用方传播", threw)
+        assertFalse("异常后 busy 必须复位", h.controller.state.value.busy)
+        assertFalse("设备已写入却中断时快照必须失效", h.controller.state.value.snapshotOk)
+    }
+
+    @Test
+    fun ejectUnassociatedMediaReturnsErrorWhenHostLocksLun() = runBlocking {
+        val h = harness(
+            backend = FakeBackend(
+                snapshot = Result.success(sharingSnapshot(LunFact("0", "/foreign.iso", true, true))),
+                ejectResults = mutableListOf("Error: Host locked this LUN")
+            )
+        )
+        h.controller.refresh()
+
+        val result = h.controller.ejectUnassociatedMedia()
+
+        assertEquals("Error: Host locked this LUN", result)
+        assertEquals(1, h.controller.state.value.unassociatedLuns.size)
     }
 
     @Test
