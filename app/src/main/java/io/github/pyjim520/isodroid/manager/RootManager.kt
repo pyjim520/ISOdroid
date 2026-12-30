@@ -93,16 +93,6 @@ class RootManager(context: Context) {
     }
 
     /**
-     * Initializes the app state by checking if the USB gadget is currently configured
-     * Updates the isAppEnabled flow based on the check result
-     */
-    suspend fun initializeAppState() {
-        val result = runScriptAsRoot("check_gadget_status.sh").status()
-        // Update the app enabled state based on the command output
-        IsoLog.i("state probe: gadget status=${result.trim()} rooted=$isRooted maxDevices=${getMaxDevices()}")
-    }
-
-    /**
      * 创建配置、**在绑定前预装选中的镜像**，然后只绑定一次。
      *
      * 一次绑定让主机首次枚举就得到完整设备；逐个挂载会让主机先看到一个空驱动器，
@@ -331,7 +321,7 @@ class RootManager(context: Context) {
      * @param commands List of commands to execute
      * @return The last line of output from the executed commands
      */
-    suspend fun runAsRootForChecking(commands: List<String>): String = withContext(Dispatchers.IO) {
+    private suspend fun runAsRootForChecking(commands: List<String>): String = withContext(Dispatchers.IO) {
         var lastLine = ""
         try {
             val process = Runtime.getRuntime().exec("su")
@@ -441,29 +431,6 @@ class RootManager(context: Context) {
     }
 
     /**
-     * Logs the root-visible facts that decide whether this device can run the
-     * gadget: kernel release, ConfigFS root, UDC controller, LUN ceiling,
-     * available mkfs tools and the charging backend.
-     *
-     * These are the values that differ between a working and a broken setup,
-     * and they are exactly what a bug report needs. Without them the log says
-     * "Error: ConfigFS usb_gadget not found" with no hint of which half failed.
-     * Every probe is read-only and leaves the gadget and ConfigFS untouched.
-     */
-    suspend fun logRootEnvironment() {
-        if (!isRooted) return
-        IsoLog.i("env: kernel=${unameRelease()} ${linkStatus()}")
-        // Both probes log their own results; probing LUNs uses a throwaway
-        // unbound function instance, so it is safe to run while the gadget is on.
-        probeMaxLuns()
-        probeFsTools()
-    }
-
-    /** Kernel release string, or "unknown" when it cannot be read. */
-    private suspend fun unameRelease(): String =
-        runAsRootForChecking(listOf("uname -r")).trim().ifEmpty { "unknown" }
-
-    /**
      * One-line description of the USB link: where ConfigFS is mounted, which
      * UDC controllers exist, and what state each is in.
      *
@@ -562,19 +529,15 @@ class RootManager(context: Context) {
         var tempScript: java.io.File? = null
         try {
             // Read the script content from assets
-            val scriptContent = appContext.assets.open("scripts/$scriptName").bufferedReader().readText()
+            val scriptContent = appContext.assets.open("scripts/$scriptName").bufferedReader().use { it.readText() }
 
             // Inject shared gadget helpers to avoid duplicated shell logic.
-            val fullContent = if (scriptName == "gadget_common.sh") {
-                scriptContent
-            } else {
-                val common = try {
-                    appContext.assets.open("scripts/gadget_common.sh").bufferedReader().readText()
-                } catch (_: Exception) {
-                    ""
-                }
-                common + "\n" + scriptContent
+            val common = try {
+                appContext.assets.open("scripts/gadget_common.sh").bufferedReader().use { it.readText() }
+            } catch (_: Exception) {
+                ""
             }
+            val fullContent = common + "\n" + scriptContent
 
             // Create a temporary file for the script
             val file = java.io.File.createTempFile("temp_script_", ".sh", appContext.cacheDir)

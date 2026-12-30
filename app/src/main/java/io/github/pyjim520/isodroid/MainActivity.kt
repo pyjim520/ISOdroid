@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -37,7 +36,6 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,10 +74,8 @@ import androidx.core.view.WindowCompat
 import com.google.accompanist.systemuicontroller.rememberSystemUiController
 import io.github.pyjim520.isodroid.data.LibrarySetting
 import io.github.pyjim520.isodroid.data.SettingsRepository
-import io.github.pyjim520.isodroid.manager.RootManager
 import io.github.pyjim520.isodroid.manager.UsbStorageState
 import io.github.pyjim520.isodroid.models.FileAction
-import io.github.pyjim520.isodroid.models.FileEntryRequest
 import io.github.pyjim520.isodroid.models.DiskImageNaming
 import io.github.pyjim520.isodroid.models.DiskImageSize
 import io.github.pyjim520.isodroid.models.DiskItem

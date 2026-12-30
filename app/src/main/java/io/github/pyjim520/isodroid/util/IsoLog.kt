@@ -44,11 +44,6 @@ object IsoLog {
         }
     }
 
-    /** Appends a preformatted or raw line to the on-device store. */
-    fun recordRaw(line: String) {
-        store?.append(line)
-    }
-
     /** Returns merged persistent logs (or recent in-memory lines before init completes). */
     fun readStoredLogs(): String = store?.readAll() ?: ""
 

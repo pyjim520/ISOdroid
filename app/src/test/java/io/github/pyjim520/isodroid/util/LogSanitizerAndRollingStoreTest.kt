@@ -31,7 +31,7 @@ class LogSanitizerAndRollingStoreTest {
     }
 
     @Test
-    fun rollingLogStoreWritesAndRotatesWithoutLosingOrder() {
+    fun rollingLogStoreWritesAndRotatesWithinBound() {
         val tmp = Files.createTempDirectory("rolllog").toFile()
         try {
             val store = RollingLogStore(tmp, maxFileBytes = 512, maxMemoryLines = 500)

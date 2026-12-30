@@ -28,7 +28,6 @@ object ScriptMessages {
     private val exact: Map<String, Int> = mapOf(
         // Generic / RootManager
         "Error: Device is not rooted" to R.string.msg_err_not_rooted,
-        "Error: Folder path is empty" to R.string.msg_err_folder_empty,
         "Error: Empty path" to R.string.msg_err_empty_path,
         "Error: Could not delete file" to R.string.msg_err_delete_failed,
         "Error: Could not enable USB gadget" to R.string.msg_err_enable_gadget_failed,

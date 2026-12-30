@@ -42,8 +42,4 @@ object DiskImageNaming {
      * 放在**同一目录**：跨文件系统的重命名不是原子操作，发布就可能在中途失败。
      */
     fun tempFileName(token: String): String = "$TEMP_PREFIX$token$TEMP_SUFFIX"
-
-    /** 是否为本次流程产生的临时文件（扫描与清理都据此判断）。 */
-    fun isTempFileName(name: String): Boolean =
-        name.startsWith(TEMP_PREFIX) && name.endsWith(TEMP_SUFFIX)
 }

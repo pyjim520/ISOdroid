@@ -159,7 +159,6 @@
     <!-- RootManager.kt -->
     <string name="msg_err_delete_failed">Could not delete file</string>
     <string name="msg_err_empty_path">Empty path</string>
-    <string name="msg_err_folder_empty">Folder path is empty</string>
     <string name="msg_err_enable_gadget_failed">Could not enable USB gadget</string>
     <string name="msg_err_set_charging_failed">Could not set charging state</string>
     <string name="msg_err_exec_failed">Could not execute script - %1$s</string>

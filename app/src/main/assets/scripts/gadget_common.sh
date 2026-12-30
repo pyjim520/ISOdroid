@@ -1,5 +1,4 @@
 #!/system/bin/sh
-#!/system/bin/sh
 # Shared helpers for ISOdroid USB gadget scripts.
 # This file is prepended by RootManager before every script, so do NOT
 # execute it directly.
@@ -11,11 +10,6 @@
 #   while g1 holds the controller, and the HAL anchors ADB there anyway.
 # - Status is always the LAST stdout line: RootManager merges stderr after
 #   stdout, so keep helper stderr silent (2>/dev/null) or parsing breaks.
-
-# Log a gadget-related message to stderr.
-gadget_log() {
-    echo "[isodroid] $1" >&2
-}
 
 # Save the pre-sharing USB descriptor state (VID/PID and config symlinks) so
 # turn_off_gadget.sh can restore it verbatim without relying on init re-runs.
@@ -199,13 +193,6 @@ gadget_ensure_function() {
     return 0
 }
 
-# Clear the active UDC binding to detach the gadget from the host controller.
-unbind_gadget() {
-    if [ -f "$UDC_FILE" ]; then
-        echo "" > "$UDC_FILE" 2>/dev/null || true
-    fi
-}
-
 # True when the UDC node holds no controller ("none" is written by some init rules).
 udc_is_free() {
     CUR=$(cat "$UDC_FILE" 2>/dev/null | tr -d '[:space:]')
@@ -228,12 +215,6 @@ gadget_is_unbound() {
 udc_state() {
     if [ -z "$UDC_NAME" ]; then return 1; fi
     cat "/sys/class/udc/$UDC_NAME/state" 2>/dev/null | tr -d '[:space:]'
-}
-
-# Check if the UDC state matches the expected value.
-udc_state_is() {
-    CUR=$(udc_state) || return 1
-    [ "$CUR" = "$1" ]
 }
 
 # Poll a check function until it succeeds or the timeout runs out.

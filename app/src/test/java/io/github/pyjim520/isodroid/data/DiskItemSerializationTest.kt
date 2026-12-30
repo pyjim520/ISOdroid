@@ -91,7 +91,8 @@ class DiskItemSerializationTest {
     @Test
     fun emptyFileUsesDefaultValueInsteadOfFailing() {
         // 首次启动时文件为空；必须得到空列表而不是异常。
-        assertTrue(DiskItemSerializer.defaultValue.isEmpty())
+        assertTrue(read("").isEmpty())
+        assertTrue(read("  \n").isEmpty())
     }
 
     // ---- T15：新字段默认值，不覆盖旧显式值 ----

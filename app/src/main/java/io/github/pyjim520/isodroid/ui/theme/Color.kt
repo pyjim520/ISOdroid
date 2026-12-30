@@ -56,23 +56,3 @@ val md_theme_dark_outline = Color(0xFF948F99)
 val md_theme_dark_inverseOnSurface = Color(0xFF141218)
 val md_theme_dark_inverseSurface = Color(0xFFE6E0E9)
 val md_theme_dark_primaryInverse = Color(0xFF6750A4)
-
-// Extended color palette for Material You
-val Purple80 = Color(0xFFD0BCFF)
-val Purple40 = Color(0xFF6650a4)
-val PurpleGrey80 = Color(0xFFCCC2DC)
-val PurpleGrey40 = Color(0xFF625b71)
-val Pink80 = Color(0xFFEFB8C8)
-val Pink40 = Color(0xFF7D5260)
-
-val Blue80 = Color(0xFF96CDFB)
-val Blue40 = Color(0xFF1788B3)
-
-val Green80 = Color(0xFF89D9B3)
-val Green40 = Color(0xFF006C57)
-
-val Yellow80 = Color(0xFFF9E79F)
-val Yellow40 = Color(0xFFA78B00)
-
-val Red80 = Color(0xFFF28B82)
-val Red40 = Color(0xFFA7544F)

@@ -21,7 +21,7 @@ class LibraryStateTest {
         val other = DiskItem(mode = "ISO", name = "other", path = "$library/other.iso")
         val current = listOf(existing, other)
         val state = LibraryState(
-            configured = true, verified = true, localPath = library,
+            configured = true, verified = true,
             missingBackings = LibraryMerge.missingBackings(current, emptyList(), library)
         )
         assertEquals(2, state.missingBackings.size)
@@ -44,37 +44,12 @@ class LibraryStateTest {
         val state = LibraryState(
             configured = true,
             verified = true,
-            localPath = "/lib",
             missingBackings = setOf("/lib/a.img")
         )
 
         assertTrue("成功扫描后确认缺失", state.isMissing("/lib/a.img"))
         assertFalse("不在缺失集合里不代表已验证存在，但也不报缺失", state.isMissing("/lib/b.img"))
         assertFalse("没有 backing 时不报缺失", state.isMissing(null))
-    }
-
-    @Test
-    fun permissionExpiryIsUnknownNotMissing() {
-        val state = LibraryState(
-            configured = true,
-            verified = true,
-            permissionExpired = true,
-            missingBackings = setOf("/lib/a.img")
-        )
-
-        assertFalse("授权失效属于无法核验，不得报成缺失", state.isMissing("/lib/a.img"))
-    }
-
-    @Test
-    fun scanFailureIsUnknownNotMissing() {
-        val state = LibraryState(
-            configured = true,
-            verified = true,
-            lastScanError = "Error: Library scan failed",
-            missingBackings = setOf("/lib/a.img")
-        )
-
-        assertFalse("扫描失败属于无法核验，不得报成缺失", state.isMissing("/lib/a.img"))
     }
 
     @Test

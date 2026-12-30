@@ -36,9 +36,6 @@ data class UsbGadgetSnapshot(
      * 因此必须同时确认本应用自己的 mass_storage 链接存在。
      */
     val isSharing: Boolean get() = udcBound && managedLinkPresent
-
-    /** 主机是否已完成枚举；未完成时电脑还看不到盘符。 */
-    val hostConfigured: Boolean get() = udcState == "configured"
 }
 
 /**

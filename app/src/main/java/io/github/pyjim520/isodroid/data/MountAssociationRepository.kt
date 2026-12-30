@@ -7,7 +7,6 @@ import androidx.datastore.dataStore
 import io.github.pyjim520.isodroid.manager.MountAssociationStore
 import io.github.pyjim520.isodroid.models.MountAssociation
 import io.github.pyjim520.isodroid.models.MountAssociationSet
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.Json
 import java.io.InputStream
@@ -22,8 +21,6 @@ import java.io.OutputStream
 class MountAssociationRepository(private val context: Context) : MountAssociationStore {
 
     private val dataStore: DataStore<MountAssociationSet> = context.mountAssociationDataStore
-
-    val associations: Flow<MountAssociationSet> = dataStore.data
 
     /** 当前整份关联（含 bootId）。 */
     override suspend fun current(): MountAssociationSet = dataStore.data.first()

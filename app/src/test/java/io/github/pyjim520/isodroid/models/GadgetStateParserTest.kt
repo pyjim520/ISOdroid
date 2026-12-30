@@ -40,7 +40,6 @@ class GadgetStateParserTest {
         assertTrue(snap.managedLinkPresent)
         assertEquals("configured", snap.udcState)
         assertTrue(snap.isSharing)
-        assertTrue(snap.hostConfigured)
         assertEquals(1, snap.luns.size)
         assertEquals("0", snap.luns[0].lunId)
         assertEquals("/storage/emulated/0/Images/windows.iso", snap.luns[0].backingPath)
@@ -75,7 +74,7 @@ class GadgetStateParserTest {
 
     @Test
     fun keepsTrailingSpacesInPathBecauseTrimWouldCorruptIt() {
-        val path = "/storage/emulated/0/Images/name with trailing space.iso"
+        val path = "/storage/emulated/0/Images/name with trailing space "
         val snap = GadgetStateParser.parse(snapshot(lun("0", path))).getOrThrow()
 
         assertEquals(path, snap.luns[0].backingPath)
@@ -119,7 +118,6 @@ class GadgetStateParserTest {
         ).getOrThrow()
 
         assertEquals("", snap.udcState)
-        assertFalse(snap.hostConfigured)
     }
 
     @Test

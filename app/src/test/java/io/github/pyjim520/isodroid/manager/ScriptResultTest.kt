@@ -31,8 +31,7 @@ class ScriptResultTest {
 
         assertEquals("诊断不得覆盖状态", "Success", r.status())
         assertTrue(r.isSuccess())
-        assertFalse(r.isFailure())
-        assertEquals("[isodroid] probing udc\ndmesg noise", r.diagnostics())
+        assertEquals("stderr 原文保留供诊断读取", "[isodroid] probing udc\ndmesg noise\n", r.stderr)
     }
 
     @Test
@@ -51,7 +50,6 @@ class ScriptResultTest {
 
         assertEquals("非零退出时不能采信 Success", "", r.status())
         assertFalse(r.isSuccess())
-        assertTrue(r.isFailure())
     }
 
     @Test
@@ -64,7 +62,6 @@ class ScriptResultTest {
         )
 
         assertEquals("Error: Failed to create image with truncate", r.status())
-        assertTrue(r.isFailure())
         assertFalse(r.isSuccess())
     }
 
@@ -78,11 +75,9 @@ class ScriptResultTest {
 
     @Test
     fun nonStatusProtocolValuesArePreserved() {
-        // 路径校验、充电状态、格式探测各有自己的协议值，不能被当成状态被吞掉。
+        // 充电状态与格式探测的协议值不能被当成状态吞掉。
         val cases = mapOf(
-            "VALID_FILE" to "VALID_FILE",
             "unsupported" to "unsupported",
-            "true" to "true",
             "Success: exfat=1 vfat32=1" to "Success: exfat=1 vfat32=1"
         )
         cases.forEach { (stdout, expected) ->
@@ -107,18 +102,11 @@ class ScriptResultTest {
     }
 
     @Test
-    fun exitZeroWithErrorLineIsFailure() {
+    fun exitZeroWithErrorLineIsNotSuccess() {
         val r = ScriptResult(stdout = "Error: Host locked this LUN\n", stderr = "", exitCode = 0)
 
-        assertTrue(r.isFailure())
+        assertEquals("Error: Host locked this LUN", r.status())
         assertFalse(r.isSuccess())
-    }
-
-    @Test
-    fun diagnosticsAreEmptyWhenStderrIsBlank() {
-        val r = ScriptResult(stdout = "Success\n", stderr = "  \n", exitCode = 0)
-
-        assertEquals("", r.diagnostics())
     }
 
     @Test

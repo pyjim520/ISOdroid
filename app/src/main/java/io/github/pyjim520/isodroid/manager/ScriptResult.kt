@@ -34,10 +34,4 @@ data class ScriptResult(
 
     /** 严格成功：退出码为 0 且状态行以 Success 开头。 */
     fun isSuccess(): Boolean = exitCode == 0 && status().startsWith("Success")
-
-    /** 退出码非零，或状态行明确以 Error 开头。 */
-    fun isFailure(): Boolean = exitCode != 0 || status().startsWith("Error")
-
-    /** 诊断文本；为空表示没有 stderr 输出。 */
-    fun diagnostics(): String = stderr.trim()
 }

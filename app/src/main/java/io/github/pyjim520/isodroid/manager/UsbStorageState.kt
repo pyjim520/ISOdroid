@@ -137,10 +137,6 @@ data class UsbStorageState(
     /** 任一 LUN 是否真的有介质。 */
     val anyLunHasMedia: Boolean
         get() = snapshot?.luns?.any { it.hasMedia } == true
-
-    /** 页面入口与后端配置门禁一致：未绑定的残留介质也不允许更改目录或 USB 配置。 */
-    val canChangeConfig: Boolean
-        get() = snapshotOk && !busy && !isSharing && !anyLunHasMedia
 }
 
 /**

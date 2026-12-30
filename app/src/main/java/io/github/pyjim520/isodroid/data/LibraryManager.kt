@@ -5,7 +5,6 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Log
-import io.github.pyjim520.isodroid.models.LibraryLocation
 import io.github.pyjim520.isodroid.models.LibraryTree
 import io.github.pyjim520.isodroid.models.ScannedImage
 import kotlinx.coroutines.Dispatchers
@@ -177,7 +176,3 @@ class LibraryManager(private val context: Context) {
         const val TAG = "ISOdroid"
     }
 }
-
-/** 供调用方读取解析后的位置（不重复解析）。 */
-fun LibrarySetting.location(): LibraryLocation? =
-    LibraryTree.parse(treeUri).getOrNull()

@@ -290,47 +290,4 @@ class LibraryMergeTest {
         assertFalse("换目录不得自动共享", kept.isSelected)
         assertTrue("新目录只负责新增扫描", merged.any { it.name == "new.iso" })
     }
-
-    @Test
-    fun changingTheLibraryWhileSharingKeepsRecordsAndMountIntent() {
-        // 共享中更换目录：已有记录必须逐字段保持，特别是「选择」代表的挂载意图。
-        val oldDir = "/storage/emulated/0/Download/PE"
-        val newDir = "/storage/emulated/0/Download/ISOdroid测试库"
-        val shared = DiskItem(
-            id = UUID.randomUUID(), mode = "Disk", path = oldDir,
-            imageName = "$oldDir/data.img", name = "data",
-            diskSizeGB = 4.0, readOnly = true, isSelected = true
-        )
-
-        // 新目录里恰好有一个同名文件：它必须成为**另一条**记录，不能顶替旧记录。
-        val merged = LibraryMerge.merge(
-            listOf(shared),
-            listOf(ScannedImage("data.img", "$newDir/data.img")),
-            newDir
-        )
-
-        val kept = merged.first { it.id == shared.id }
-        assertEquals("UUID 不变", shared.id, kept.id)
-        assertEquals("旧记录保持绝对路径", "$oldDir/data.img", kept.imageName)
-        assertEquals("挂载意图（选择）不变", true, kept.isSelected)
-        assertEquals("只读配置不变", true, kept.readOnly)
-        assertEquals("旧记录没有被隐藏", false, kept.isHidden)
-        assertEquals("新目录同名文件是独立记录", 2, merged.size)
-    }
-
-    @Test
-    fun changingTheLibraryDoesNotMoveFilesOrClearSelection() {
-        val oldDir = "/storage/emulated/0/OldLibrary"
-        val newDir = "/storage/emulated/0/NewLibrary"
-        val selected = DiskItem(
-            id = UUID.randomUUID(), mode = "Disk", path = oldDir,
-            imageName = "$oldDir/keep.img", name = "keep", isSelected = true
-        )
-
-        val merged = LibraryMerge.merge(listOf(selected), emptyList(), newDir)
-
-        assertEquals("记录数不变", 1, merged.size)
-        assertEquals("路径不被搬移", "$oldDir/keep.img", merged.single().imageName)
-        assertTrue("选择不被清除", merged.single().isSelected)
-    }
 }

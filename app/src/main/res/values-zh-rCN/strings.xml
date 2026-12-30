@@ -159,7 +159,6 @@
     <!-- RootManager.kt -->
     <string name="msg_err_delete_failed">无法删除文件</string>
     <string name="msg_err_empty_path">路径为空</string>
-    <string name="msg_err_folder_empty">文件夹路径为空</string>
     <string name="msg_err_enable_gadget_failed">无法启用 USB 设备</string>
     <string name="msg_err_set_charging_failed">无法设置充电状态</string>
     <string name="msg_err_exec_failed">脚本执行失败 - %1$s</string>

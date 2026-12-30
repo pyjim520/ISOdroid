@@ -100,7 +100,7 @@ class LibraryTreeFiles(
     }
 
     /** 按文件名找到库内文档的 URI；找不到返回 null。 */
-    fun findDocument(fileName: String): Uri? {
+    private fun findDocument(fileName: String): Uri? {
         if (fileName.isEmpty()) return null
         return try {
             context.contentResolver.query(

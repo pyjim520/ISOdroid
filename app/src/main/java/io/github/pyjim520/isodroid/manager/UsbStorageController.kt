@@ -182,8 +182,8 @@ class UsbStorageController(
         }
     }
 
-    /** 读取持久选择；启动时按显示名称排序。 */
-    suspend fun selectedItems(): List<DiskItem> =
+    /** 读取持久选择中未隐藏的条目（调用方负责排序）。 */
+    private suspend fun selectedItems(): List<DiskItem> =
         store.items().filter { it.isSelected && !it.isHidden }
 
     /** 保存单个条目的选择状态。共享运行时由挂载/弹出结果决定。 */
@@ -727,7 +727,7 @@ class UsbStorageController(
     fun lunIdOf(item: DiskItem): String? =
         _state.value.validAssociations.firstOrNull { it.itemId == item.id }?.lunId
 
-    fun isMounted(item: DiskItem): Boolean = lunIdOf(item) != null
+    private fun isMounted(item: DiskItem): Boolean = lunIdOf(item) != null
 
     /**
      * 该条目底层文件的占用判定。

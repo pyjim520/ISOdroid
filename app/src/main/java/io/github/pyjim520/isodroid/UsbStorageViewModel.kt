@@ -12,7 +12,6 @@ import io.github.pyjim520.isodroid.data.FileTaskGate
 import io.github.pyjim520.isodroid.data.LibraryManager
 import io.github.pyjim520.isodroid.data.MountAssociationRepository
 import io.github.pyjim520.isodroid.data.SettingsRepository
-import io.github.pyjim520.isodroid.manager.Occupancy
 import io.github.pyjim520.isodroid.manager.RootManager
 import io.github.pyjim520.isodroid.manager.RootManagerBackend
 import io.github.pyjim520.isodroid.manager.UsbStorageController
@@ -45,7 +44,6 @@ import kotlinx.serialization.InternalSerializationApi
  */
 data class LibraryState(
     val configured: Boolean = false,
-    val localPath: String = "",
     /** 是否已用真实设置核验过一次；false 表示冷启动初期还没读过设置。 */
     val verified: Boolean = false,
     /** 最近一次扫描/授权失败的明确原因；null 表示最近一次成功。 */
@@ -151,8 +149,6 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
     )
 
     val usbState: StateFlow<UsbStorageState> = controller.state
-
-    val maxDevicesFlow = settingsRepository.maxDevicesFlow
 
     val isRooted: Boolean get() = rootManager.isRooted
 
@@ -544,7 +540,6 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
         if (!libraryManager.hasPersistedAccess(setting)) {
             _libraryState.value = LibraryState(
                 configured = true,
-                localPath = setting.localPath,
                 verified = true,
                 lastScanError = "Error: Library permission expired",
                 permissionExpired = true
@@ -563,7 +558,6 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 _libraryState.value = LibraryState(
                     configured = true,
-                    localPath = setting.localPath,
                     verified = true,
                     lastScanError = null,
                     missingBackings = LibraryMerge.missingBackings(items, images, setting.localPath)
@@ -574,7 +568,6 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
                 // 枚举失败是明确失败：不清库、不删记录。
                 _libraryState.value = LibraryState(
                     configured = true,
-                    localPath = setting.localPath,
                     verified = true,
                     lastScanError = error.message ?: "Error: Library scan failed"
                 )
@@ -684,7 +677,6 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
     fun setSelected(item: DiskItem, selected: Boolean, onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.setSelected(item, selected)) }
 
-    fun occupancyOf(item: DiskItem): Occupancy = controller.occupancyOf(item)
     fun canEdit(item: DiskItem): Boolean = controller.canEdit(item)
     fun canRemove(item: DiskItem): Boolean = controller.canRemove(item)
     fun lunIdOf(item: DiskItem): String? = controller.lunIdOf(item)
