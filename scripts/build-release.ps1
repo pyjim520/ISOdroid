@@ -103,7 +103,7 @@ $jdkCandidates = @(
         'C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot',
         'C:\Program Files\Android\Android Studio\jbr',
         $env:JAVA_HOME
-    ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\javac.exe')) }
+    ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin/javac.exe')) }
 )
 
 if (-not $jdkCandidates) {
@@ -111,7 +111,7 @@ if (-not $jdkCandidates) {
     if ($onPath) { $env:JAVA_HOME = Split-Path (Split-Path $onPath.Source -Parent) -Parent }
 }
 if ($jdkCandidates) { $env:JAVA_HOME = $jdkCandidates[0] }
-if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) {
+if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin/javac.exe'))) {
     throw "找不到可用的 JDK 17+（需要 javac），请设置 JAVA_HOME"
 }
 Write-Host "JDK      : $env:JAVA_HOME" -ForegroundColor Cyan

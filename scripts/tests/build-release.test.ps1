@@ -16,14 +16,17 @@ if (-not $assignment) { throw 'JDK candidate assignment not found' }
 $selection = [scriptblock]::Create($assignment.Extent.Text)
 
 function Test-JdkSelection([string[]]$AvailableJdks) {
-    function Test-Path([string]$Path) {
-        $Path -in @($AvailableJdks | ForEach-Object { Join-Path $_ 'bin\javac.exe' })
+    function Test-Path([Parameter(ValueFromPipeline = $true)][string]$LiteralPath, [string]$Path) {
+        $target = if ($LiteralPath) { $LiteralPath } else { $Path }
+        $normalized = $target -replace '\\', '/'
+        $allowed = @($AvailableJdks | ForEach-Object { (Join-Path $_ 'bin/javac.exe') -replace '\\', '/' })
+        return ($normalized -in $allowed)
     }
 
     . $selection
     if ($jdkCandidates -isnot [array]) { throw 'JDK candidates must remain an array' }
     $expectedCount = $AvailableJdks.Count
-    if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) { $expectedCount++ }
+    if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin/javac.exe'))) { $expectedCount++ }
     if ($jdkCandidates.Count -ne $expectedCount) { throw 'Wrong JDK candidate count' }
     if ($AvailableJdks.Count -gt 0 -and $jdkCandidates[0] -ne $AvailableJdks[0]) {
         throw 'The first JDK must be a full path, not its first character'
