@@ -19,26 +19,17 @@ for f in "$FUNC_PATH"/lun*/file; do
     fi
 done
 
-# 清掉共享时写入的自定义 inquiry_string，避免下次共享或切回 MTP 时沿用旧型号缓存。
+# 清掉共享时写入的自定义 inquiry_string。
 for ld in "$FUNC_PATH"/lun "$FUNC_PATH"/lun.*; do
     [ -d "$ld" ] || continue
     echo "" > "$ld/inquiry_string" 2>/dev/null || true
 done
 
-# 清理 init 属性规则管理的 f1..f9 槽位（部分 init 的 mtp,adb 规则只 symlink 不先 rm，旧链接占位会导致失败）。
-for l in "$CONFIG_PATH"/*; do
-    [ -L "$l" ] || continue
-    case "$(basename "$l")" in
-        f[1-9]) rm -f "$l" 2>/dev/null || true ;;
-    esac
-done
-
-# 恢复开启前用户所处的 USB 模式（如 mtp,adb / ptp,adb / adb），ro.boot.ramdump 已在开启时设为 disable。
-# 若原值缺失或为 none（停用 adbd 的模式），退回通用 mtp,adb 让 init 规则接管链接。
 PREV_CFG=$(saved_usb_config | tr -d '\r\n')
 case "$PREV_CFG" in
     ""|none|*mass_storage*) PREV_CFG=mtp,adb ;;
 esac
+
 CUR_CFG=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
 if [ "$CUR_CFG" != "$PREV_CFG" ]; then
     setprop sys.usb.config "$PREV_CFG" 2>/dev/null || true
@@ -49,24 +40,177 @@ else
 fi
 sleep 0.3 2>/dev/null || sleep 1
 
-# 若 ROM 没有处理目标配置的属性规则（链接未恢复，或仍残留本 mass_storage 链接），
-# 清理本 mass_storage 链接并回退到快照恢复链接与手动绑定。
-HAS_MS_LINK=0
-for l in "$CONFIG_PATH"/*; do
-    [ -L "$l" ] || continue
-    T=$(readlink "$l" 2>/dev/null || true)
-    case "$T" in
-        */functions/"$FUNC_BASENAME") HAS_MS_LINK=1; rm -f "$l" 2>/dev/null || true ;;
-    esac
-done
+clear_ms_links() {
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        T=$(readlink "$l" 2>/dev/null || true)
+        case "$T" in
+            */functions/"$FUNC_BASENAME") rm -f "$l" 2>/dev/null || true ;;
+        esac
+    done
+}
+
+# 回写开启前保存的 VID/PID/os_desc 与字符串描述符（不动链接，不删快照）。
+restore_saved_descriptors() {
+    BF=$(usb_state_backup_file 2>/dev/null || true)
+    [ -n "$BF" ] && [ -f "$BF" ] || return 0
+    while IFS="$(printf '\t')" read -r KIND A B; do
+        case "$KIND" in
+            VID) case "$A" in 0x*) echo "$A" > "$G_DIR/idVendor" 2>/dev/null || true ;; esac ;;
+            PID) case "$A" in 0x*) echo "$A" > "$G_DIR/idProduct" 2>/dev/null || true ;; esac ;;
+            OSDESC) case "$A" in 0|1) echo "$A" > "$G_DIR/os_desc/use" 2>/dev/null || true ;; esac ;;
+            STR)
+                case "$A" in manufacturer|product|serialnumber) printf '%s' "$B" > "$G_DIR/strings/0x409/$A" 2>/dev/null || true ;; esac
+                ;;
+        esac
+    done < "$BF"
+}
+
+clear_ms_links
+restore_saved_descriptors
 
 HAS_ANY_LINK=0
 for l in "$CONFIG_PATH"/*; do [ -L "$l" ] && HAS_ANY_LINK=1; done
-if [ "$HAS_MS_LINK" -eq 1 ] || [ "$HAS_ANY_LINK" -eq 0 ]; then
+if [ "$HAS_ANY_LINK" -eq 0 ]; then
     echo "" > "$UDC_FILE" 2>/dev/null || true
+    poll_until_success 10 udc_is_free || true
     restore_usb_state
+    restore_saved_descriptors
+    clear_ms_links
     if gadget_is_unbound; then
         bind_gadget || true
     fi
+fi
+
+link_to_non_ms_present() {
+    WANT=$1
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        T=$(readlink "$l" 2>/dev/null || true)
+        case "$T" in */functions/"$FUNC_BASENAME") continue ;; esac
+        case "$T" in
+            */functions/"$WANT") return 0 ;;
+        esac
+    done
+    return 1
+}
+
+has_adb_link() {
+    [ -d "$G_DIR/functions/ffs.adb" ] || return 0
+    link_to_non_ms_present "ffs.adb"
+}
+
+has_main_link_for_prev_cfg() {
+    case "$PREV_CFG" in
+        mtp,adb)
+            if [ -d "$G_DIR/functions/mtp.gs0" ]; then
+                link_to_non_ms_present mtp.gs0
+            elif [ -d "$G_DIR/functions/ffs.mtp" ]; then
+                link_to_non_ms_present ffs.mtp
+            else
+                return 0
+            fi
+            ;;
+        ptp,adb)
+            if [ -d "$G_DIR/functions/ptp.gs1" ]; then
+                link_to_non_ms_present ptp.gs1
+            elif [ -d "$G_DIR/functions/ffs.ptp" ]; then
+                link_to_non_ms_present ffs.ptp
+            else
+                return 0
+            fi
+            ;;
+        *) return 0 ;;
+    esac
+}
+
+restore_ok() {
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        T=$(readlink "$l" 2>/dev/null || true)
+        case "$T" in */functions/"$FUNC_BASENAME") return 1 ;; esac
+    done
+    gadget_is_bound || return 1
+    HAS_OTHER_FUNC=0
+    for fd in "$G_DIR"/functions/*; do
+        [ -d "$fd" ] || continue
+        case "$(basename "$fd")" in "$FUNC_BASENAME") continue ;; esac
+        HAS_OTHER_FUNC=1
+        break
+    done
+    if [ "$HAS_ANY_LINK" -eq 0 ] && [ "$HAS_OTHER_FUNC" -eq 0 ]; then
+        return 0
+    fi
+    if [ -d "$G_DIR/functions/ffs.adb" ]; then
+        has_adb_link || return 1
+    fi
+    has_main_link_for_prev_cfg || return 1
+    return 0
+}
+
+if ! restore_ok; then
+    echo "" > "$UDC_FILE" 2>/dev/null || true
+    poll_until_success 10 udc_is_free || true
+
+    IDX=1
+    while [ "$IDX" -le 9 ]; do
+        [ -L "$CONFIG_PATH/f$IDX" ] && rm -f "$CONFIG_PATH/f$IDX" 2>/dev/null || true
+        IDX=$((IDX + 1))
+    done
+
+    IDX=1
+    case "$PREV_CFG" in
+        mtp,adb)
+            for MF in mtp.gs0 ffs.mtp; do
+                if [ -d "$G_DIR/functions/$MF" ]; then
+                    ln -s "$G_DIR/functions/$MF" "$CONFIG_PATH/f$IDX" 2>/dev/null || true
+                    IDX=$((IDX + 1))
+                    break
+                fi
+            done
+            [ -d "$G_DIR/functions/ffs.adb" ] && ln -s "$G_DIR/functions/ffs.adb" "$CONFIG_PATH/f$IDX" 2>/dev/null || true
+            ;;
+        ptp,adb)
+            for PF in ptp.gs1 ffs.ptp; do
+                if [ -d "$G_DIR/functions/$PF" ]; then
+                    ln -s "$G_DIR/functions/$PF" "$CONFIG_PATH/f$IDX" 2>/dev/null || true
+                    IDX=$((IDX + 1))
+                    break
+                fi
+            done
+            [ -d "$G_DIR/functions/ffs.adb" ] && ln -s "$G_DIR/functions/ffs.adb" "$CONFIG_PATH/f$IDX" 2>/dev/null || true
+            ;;
+        adb) [ -d "$G_DIR/functions/ffs.adb" ] && ln -s "$G_DIR/functions/ffs.adb" "$CONFIG_PATH/f$IDX" 2>/dev/null || true ;;
+        mtp)
+            for MF in mtp.gs0 ffs.mtp; do
+                if [ -d "$G_DIR/functions/$MF" ]; then
+                    ln -s "$G_DIR/functions/$MF" "$CONFIG_PATH/f$IDX" 2>/dev/null || true
+                    break
+                fi
+            done
+            ;;
+        ptp)
+            for PF in ptp.gs1 ffs.ptp; do
+                if [ -d "$G_DIR/functions/$PF" ]; then
+                    ln -s "$G_DIR/functions/$PF" "$CONFIG_PATH/f$IDX" 2>/dev/null || true
+                    break
+                fi
+            done
+            ;;
+    esac
+
+    setprop sys.usb.config "$PREV_CFG" 2>/dev/null || true
+    restore_saved_descriptors
+    if gadget_is_unbound; then
+        bind_gadget || true
+    fi
+fi
+
+rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
+
+if ! restore_ok; then
+    gadget_dump_state
+    echo "Error: USB config did not restore cleanly"
+    exit 1
 fi
 echo "Success"
