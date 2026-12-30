@@ -9,10 +9,10 @@ import java.util.Locale
 /**
  * Single logging entry point for the whole app.
  *
- * Root operations shell out to scripts and throw away everything except the
- * trailing status line, so logs are the primary source for bug reports. Entries
- * go both to logcat (tag ISOdroid) and to a bounded on-device log file inside
- * the app-private directory so logs can be exported without a PC or ADB.
+ * Root operations capture full script stdout and stderr separately and log them
+ * in bounded blocks, while protocol status comes from the last non-empty stdout
+ * line. Entries go both to logcat (tag ISOdroid) and to a bounded on-device log
+ * file inside the app-private directory so logs can be exported without a PC or ADB.
  *
  * Release builds emit unconditionally: kernel-specific failures only happen on
  * user devices. Volume is bounded by [RollingLogStore] (two 1 MB files plus a
@@ -78,7 +78,7 @@ object IsoLog {
     }
 
     /**
-     * Logs a block of text (typically merged stdout+stderr from a root script)
+     * Logs a block of text (such as stdout or stderr from a root script)
      * one line per entry.
      *
      * A single multi-line message is awkward in logcat: it is hard to read,

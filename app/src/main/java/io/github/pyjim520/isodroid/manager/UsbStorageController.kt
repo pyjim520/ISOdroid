@@ -13,7 +13,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.InternalSerializationApi
 
-/** 目标 gadget 与 function；关联记录里保存它们，避免把别的 gadget 的占用算进来。 */
+/** 写入关联元数据时使用的默认 gadget 与 function 名称。 */
 private const val GADGET_NAME = "g1"
 private const val FUNCTION_NAME = "mass_storage.0"
 

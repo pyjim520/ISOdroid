@@ -4,12 +4,13 @@
 # execute it directly.
 #
 # Hard-won rules:
-# - SINGLE bind/unbind each, NEVER retry loops: hammering UDC writes races
-#   the HAL and panics the kernel (use-after-free in android_work -> reboot).
+# - SINGLE bind/unbind each, NEVER unbounded retry loops: hammering UDC writes
+#   races the HAL and panics the kernel (use-after-free in android_work -> reboot).
+#   A single bounded relink fallback is used when native init rules do not apply.
 # - Operate INSIDE Android's g1: creating a g2 gadget fails with ENOMEM
 #   while g1 holds the controller, and the HAL anchors ADB there anyway.
-# - Status is always the LAST stdout line: RootManager merges stderr after
-#   stdout, so keep helper stderr silent (2>/dev/null) or parsing breaks.
+# - Protocol status is parsed from the LAST non-empty stdout line; RootManager
+#   captures stdout and stderr separately, and stderr is diagnostics only.
 
 # Save the pre-sharing USB descriptor state (VID/PID and config symlinks) so
 # turn_off_gadget.sh can restore it verbatim without relying on init re-runs.
@@ -337,7 +338,7 @@ cleanup_all_luns() {
 }
 
 # Dump the whole USB gadget state to stdout so a failed bind can be diagnosed
-# from the app log alone (the UI only shows the first line).
+# from the app log alone (diagnostic lines go to stdout before the final status line).
 #
 # Answers the questions that actually matter when a bind "does not stick":
 #   - did the UDC stay bound, or did something unbind it?

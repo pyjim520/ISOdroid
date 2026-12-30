@@ -4,7 +4,7 @@
 # 思路：ISOdroid 与设备之间的全部耦合都发生在三处边界：
 #   1. configfs 文件/符号链接读写（/config/usb_gadget/...）
 #   2. Android 系统属性命令（getprop / setprop / resetprop）
-#   3. init 服务控制命令（stop / start）与 sleep 时序
+#   3. sleep 时序与 HAL 状态推进
 #
 # 本测试台在临时目录里造出可编程的 configfs 假树，并用 PATH 替身拦截上述命令。
 # 每个“ROM 模型”定义自己的内核 LUN 目录形态、init 属性触发规则（ramdump / adbd）、
@@ -63,37 +63,6 @@ SHIM
     cat > "$WORK/bin/resetprop" <<'SHIM'
 #!/usr/bin/env bash
 printf '%s' "$2" > "$FAKE_ROOT/prop_$1"
-SHIM
-
-    cat > "$WORK/bin/stop" <<'SHIM'
-#!/usr/bin/env bash
-echo "stop:$1" >> "$FAKE_ROOT/hal_ops.log"
-if [ "$1" = "adbd" ]; then
-    echo 0 > "$FAKE_ROOT/adbd_running"
-    exit 0
-fi
-# Stop vendor USB HAL -> mark not running.
-case "$1" in
-    *usb-hal*|*usb@*) echo 0 > "$FAKE_ROOT/hal_running" ;;
-esac
-exit 0
-SHIM
-
-    cat > "$WORK/bin/start" <<'SHIM'
-#!/usr/bin/env bash
-echo "start:$1" >> "$FAKE_ROOT/hal_ops.log"
-if [ "$1" = "adbd" ]; then
-    echo 1 > "$FAKE_ROOT/adbd_running"
-    exit 0
-fi
-case "$1" in
-    *usb-hal*|*usb@*)
-        echo 1 > "$FAKE_ROOT/hal_running"
-        # On HAL start, HAL binds UDC for the current sys.usb.config (via init rules).
-        "$FAKE_ROOT/sim_hal_bind.sh"
-        ;;
-esac
-exit 0
 SHIM
 
     cat > "$WORK/bin/setprop" <<'SHIM'
@@ -186,7 +155,6 @@ setup_rom_model() {
     printf 'adb' > "$root/prop_sys.usb.state"
     printf '1' > "$root/adbd_running"
     : > "$root/setprop.log"
-    : > "$root/hal_ops.log"
 
     export FAKE_ROOT="$root"
 
@@ -247,26 +215,7 @@ fi
 exit 0
 SIM
 
-    cat > "$root/sim_hal_bind.sh" <<'SIM'
-#!/usr/bin/env bash
-G="$FAKE_ROOT/usb_gadget/g1"
-if [ -z "$(cat "$G/UDC" 2>/dev/null | tr -d '[:space:]')" ]; then
-    CFG=$(cat "$FAKE_ROOT/prop_sys.usb.config" 2>/dev/null)
-    # Only re-add mtp if no mass_storage link exists (HAL sees custom gadget already bound or not).
-    HAS_MS=0
-    for l in "$G/configs/b.1"/*; do
-        [ -L "$l" ] && case "$(readlink -f "$l")" in *mass_storage*) HAS_MS=1 ;; esac
-    done
-    if [ "$HAS_MS" = "0" ]; then
-        ln -s "$G/functions/mtp.gs0" "$G/configs/b.1/f1" 2>/dev/null || true
-        ln -s "$G/functions/ffs.adb" "$G/configs/b.1/f2" 2>/dev/null || true
-        echo "a600000.dwc3" > "$G/UDC"
-    fi
-fi
-exit 0
-SIM
-
-    chmod +x "$root/sim_config_links.sh" "$root/sim_hal_tick.sh" "$root/sim_hal_bind.sh"
+    chmod +x "$root/sim_config_links.sh" "$root/sim_hal_tick.sh"
 
     case "$model" in
         mi10u_legacy)
@@ -303,7 +252,7 @@ SIM
             sh "$root/sim_config_links.sh" mtp,adb
             ;;
         no_hal_service)
-            # ROM without a controllable vendor.usb-hal service (stop is a no-op / unlisted).
+            # ROM without a running vendor USB HAL background service.
             echo "0" > "$root/hal_running"
             printf 'disable' > "$root/prop_ro.boot.ramdump"
             printf 'mtp,adb' > "$root/prop_sys.usb.config"

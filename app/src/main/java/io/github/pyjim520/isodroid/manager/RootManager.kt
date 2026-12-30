@@ -171,7 +171,7 @@ class RootManager(context: Context) {
     /**
      * 同目录**不覆盖**发布并核验结果。
      *
-     * 不能只看 `mv -n` 的退出码：阶段 0 实测它在跳过同名目标时仍返回 0。
+     * 不能只看 `mv -n` 的退出码：`mv -n` 在目标已存在而跳过时也可能返回 0，必须额外核验目标文件存在。
      */
     suspend fun publishFile(src: String, dst: String): String {
         if (!isRooted) return "Error: Device is not rooted"
@@ -251,8 +251,10 @@ class RootManager(context: Context) {
     }
 
     /**
-     * Probes the kernel's max LUN count via a throwaway unlinked function
-     * instance. No UDC touch, no host-visible change; safe anytime.
+     * Probes the kernel's max LUN count via a throwaway unbound function
+     * instance. Leaves the existing UDC binding and media untouched; kernels
+     * may refuse creating the probe instance while gadget functions are active,
+     * in which case it returns "Error: Cannot probe (disable the USB gadget and retry)".
      * @return "Success:<max>" or "Error: ..." for UI feedback
      */
     suspend fun probeMaxLuns(): String {
@@ -319,7 +321,7 @@ class RootManager(context: Context) {
      * Executes shell commands as root user for checking purposes
      * Used to validate file paths and other checks
      * @param commands List of commands to execute
-     * @return The last line of output from the executed commands
+     * @return 标准输出的最后一行（若最后一行为空行也会原样返回），命令失败时返回已读到的最后一行
      */
     private suspend fun runAsRootForChecking(commands: List<String>): String = withContext(Dispatchers.IO) {
         var lastLine = ""
@@ -460,7 +462,7 @@ class RootManager(context: Context) {
      * 读取严格只读的 USB 共享快照。
      *
      * 与其它脚本不同，这里解析完整 stdout 而不是最后一行：快照本身是多行协议，
-     * 经过 resultLine() 的 trim/过滤空行会破坏定长结构（路径与 udcState 都可以是空行）。
+     * 经过 `ScriptResult.status()` 的 trim/过滤空行会破坏定长结构（路径与 udcState 都可以是空行）。
      *
      * 读取失败返回 Result.failure，调用者必须与「没有共享」区分处理。
      */

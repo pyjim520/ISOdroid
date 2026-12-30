@@ -17,7 +17,7 @@
 
 ## 使用前提
 
-- **Root 权限**：Magisk、KernelSU、APatch 或兼容的 `su`，并带有 `resetprop` 工具。
+- **Root 权限**：Magisk、KernelSU、APatch 或兼容的 `su`（对于 `ro.boot.ramdump=enable` 的机型，推荐带有 `resetprop` 工具）。
 - **内核支持**：开启 ConfigFS 大容量存储（`CONFIG_USB_CONFIGFS_MASS_STORAGE`），且 `/config/usb_gadget` 或 `/sys/kernel/config/usb_gadget` 可写。大多数安卓 GKI 内核默认已开启。
 - **必须是真机**：MuMu、雷电等模拟器通常没有 USB 控制器（UDC），无法模拟 USB 大容量存储设备。
 
@@ -41,7 +41,7 @@
 
 - **停止共享前的弹出检查**：可写镜像需要先在电脑端正常弹出。若主机仍锁定占用介质，应用会拒绝强制解绑并提示先弹出，避免丢失尚未写入的数据。
 - **`ro.boot.ramdump` 属性**：当系统属性 `ro.boot.ramdump=enable` 时，开启共享会通过 `resetprop` 在当前内存中临时改为 `disable`；重启手机后恢复系统原值，不会改写系统分区文件。
-- **Linux 下超过 8 个 LUN 需要重扫**：Linux `usb-storage` 默认只扫描每个 SCSI 设备的 LUN 0–7。若内核支持更多 LUN（最多 16 个），执行下面命令可看到 8 号及以后的盘（把 `host0` 换成你电脑的对应主机号）：
+- **Linux 下超过 8 个 LUN 需要重扫**：Linux `usb-storage` 默认只扫描每个 SCSI 设备的 LUN 0–7。若内核支持更多 LUN（具体取决于内核支持，应用探测上限为 32 个），执行下面命令可看到 8 号及以后的盘（把 `host0` 换成你电脑的对应主机号，并按实际 LUN 数调整范围）：
   ```bash
   for l in 8 9 10 11 12 13 14 15; do
       echo "0 0 $l" | sudo tee /sys/class/scsi_host/host0/scan > /dev/null

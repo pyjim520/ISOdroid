@@ -360,7 +360,7 @@ fun App() {
                 rootManager = usbViewModel.rootManagerForFileOps,
                 usbViewModel = usbViewModel,
                 snackbarHostState = snackbarHostState,
-                isAppEnabled = usbState.isSharing || !usbState.snapshotOk
+                usbConfigLocked = usbState.isSharing || !usbState.snapshotOk
             )
         }
     }

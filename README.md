@@ -17,7 +17,7 @@ This repository is an independently maintained fork of [rodrig20/ISOdroid](https
 
 ## Requirements
 
-- **Root access**: Magisk, KernelSU, APatch or compatible `su` with `resetprop` support.
+- **Root access**: Magisk, KernelSU, APatch or compatible `su` (`resetprop` recommended for devices with `ro.boot.ramdump=enable`).
 - **Kernel**: ConfigFS mass storage enabled (`CONFIG_USB_CONFIGFS_MASS_STORAGE`) and a writable `/config/usb_gadget` or `/sys/kernel/config/usb_gadget`. Most Android GKI kernels ship with this enabled.
 - **Real hardware**: Emulators such as MuMu or LDPlayer usually lack a USB controller (`UDC`) and cannot emulate USB gadget mass storage.
 
@@ -41,7 +41,7 @@ This repository is an independently maintained fork of [rodrig20/ISOdroid](https
 
 - **Stopping sharing**: Writable images must be ejected cleanly on the PC before stopping. If the host still holds media open, stopping is refused so cached writes are not lost.
 - **`ro.boot.ramdump` property**: On ROMs with `ro.boot.ramdump=enable`, enabling sharing sets this runtime property to `disable` via `resetprop` in memory only. A reboot restores the system default.
-- **More than 8 LUNs on Linux**: Linux's `usb-storage` driver scans LUNs 0–7 by default per SCSI device. If your kernel supports more LUNs (up to 16), rescan the SCSI host to see LUNs 8+ (replace `host0` with your host):
+- **More than 8 LUNs on Linux**: Linux's `usb-storage` driver scans LUNs 0–7 by default per SCSI device. If your kernel supports more LUNs (the app probes up to 32 depending on kernel support), rescan the SCSI host to see LUNs 8+ (replace `host0` with your host and adjust the range to your LUN count):
   ```bash
   for l in 8 9 10 11 12 13 14 15; do
       echo "0 0 $l" | sudo tee /sys/class/scsi_host/host0/scan > /dev/null

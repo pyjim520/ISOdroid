@@ -12,14 +12,14 @@ import java.util.UUID
  * 因此无法用它做文件身份核验。本记录的作用是恢复日常体验，
  * **不是内核文件身份核验的等价替代**。
  *
- * 因此所有破坏性操作都不依赖本记录（见控制器里的文件安全规则）。
+ * 因此涉及介质占用的删除、隐藏等操作仍需经控制器占用门禁核验（见控制器里的文件安全规则）。
  */
 @Serializable
 data class MountAssociation(
     /** 镜像记录 UUID。 */
     @Serializable(with = UUIDSerializer::class)
     val itemId: UUID,
-    /** 当时请求的路径；仅用于诊断，不参与任何判定。 */
+    /** 当时请求的路径；参与同 backing 重复挂载检查，并保留作诊断参考。 */
     val requestPath: String,
     /** 目标 gadget 名。 */
     val gadget: String,

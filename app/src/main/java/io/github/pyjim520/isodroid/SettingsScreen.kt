@@ -72,7 +72,7 @@ fun SettingsScreen(
     usbViewModel: UsbStorageViewModel,
     onNavigateBack: () -> Unit,
     snackbarHostState: SnackbarHostState,
-    isAppEnabled: Boolean = false // LUN limit is locked while the gadget is on
+    usbConfigLocked: Boolean = false // 共享中或 USB 快照未核验时锁定 LUN 上限与 USB 标识
 ) {
     val context = LocalContext.current
     val settingsRepository = remember { SettingsRepository(context) }
@@ -256,7 +256,7 @@ fun SettingsScreen(
             PreferenceRow(
                 icon = Icons.Default.Storage,
                 title = context.getString(R.string.title_lun_limit),
-                summary = if (isAppEnabled) context.getString(R.string.summary_disable_gadget_to_change, maxDevices)
+                summary = if (usbConfigLocked) context.getString(R.string.summary_disable_gadget_to_change, maxDevices)
                 else {
                     val beyondHosts = maxDevices > 8
                     context.getString(
@@ -265,7 +265,7 @@ fun SettingsScreen(
                         maxDevices
                     ) + if (beyondHosts) " " + context.getString(R.string.summary_some_hosts_max8) else ""
                 },
-                enabled = !isAppEnabled,
+                enabled = !usbConfigLocked,
                 onClick = {
                     dialogText = maxDevices.toString()
                     showLunDialog = true
@@ -275,9 +275,9 @@ fun SettingsScreen(
             PreferenceRow(
                 icon = Icons.Default.Usb,
                 title = context.getString(R.string.title_usb_identity),
-                summary = if (isAppEnabled) context.getString(R.string.summary_disable_gadget_to_change, usbIdentitySummary)
+                summary = if (usbConfigLocked) context.getString(R.string.summary_disable_gadget_to_change, usbIdentitySummary)
                 else usbIdentitySummary,
-                enabled = !isAppEnabled,
+                enabled = !usbConfigLocked,
                 onClick = {
                     dialogManufacturer = usbIdentity.manufacturer
                     dialogProduct = usbIdentity.product
@@ -561,7 +561,7 @@ fun SettingsScreen(
                             val clamped = if (parsed != null && parsed >= 1) parsed else 1
                             showLunDialog = false
                             // 必须经控制器门禁：核验失败或仍在共享时拒绝写入，
-                            // 不能只凭界面上的 isAppEnabled 就改 USB 配置。
+                            // 不能只凭界面上的 usbConfigLocked 就改 USB 配置。
                             usbViewModel.setMaxDevices(clamped) { error ->
                                 if (error != null) {
                                     coroutineScope.launch {

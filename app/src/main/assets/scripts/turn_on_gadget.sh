@@ -72,8 +72,8 @@ fi
 # ---------- 组装 LUN ----------
 gadget_locate || exit 1
 
-# 预装与链接在短暂停用的 vendor USB HAL 窗口内一次完成，保持 sys.usb.config 不变，
-# adbd 与既有调试链路持续运行；完成后重新启动 HAL。
+# 预装在绑定前一次完成；链接优先交给 init 原生规则 sys.usb.config=mass_storage,adb 处理，
+# init 未处理时回退到有界的手动链接与单次重试。
 #
 # 内核启用 ro.boot.ramdump=enable 时，init 会在 mtp 类配置下自动装载 ramdump 分区。
 # 有 resetprop 时临时关闭该运行时规则（只改内存属性，重启后恢复原值）。
