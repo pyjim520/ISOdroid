@@ -244,15 +244,19 @@ check "链接已建立在 f2" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] 
 check "结束后重新绑定 UDC" "fake-udc" "$(cat "$R/usb_gadget/g1/UDC")"
 
 echo
-echo "=== 启用：链接失败只做单次有界重试（不得循环轰炸 UDC） ==="
+echo "=== 启用：原生属性规则未生效时回退手动建链接，单次失败可在重试中恢复 ==="
 R="$WORK/relink-retry"; make_tree "$R" no
 printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
-mkdir -p "$WORK/lnretry"
+mkdir -p "$WORK/lnretry" "$WORK/emptybin"
+cat > "$WORK/emptybin/setprop" <<'SETPROP_SHIM'
+#!/bin/sh
+exit 0
+SETPROP_SHIM
+chmod +x "$WORK/emptybin/setprop"
 cat > "$WORK/lnretry/ln" <<SHIM
 #!/bin/sh
-# 只对 mass_storage 的链接尝试计数并让它首次失败（跳过 ADB 链接的 ln），模拟抢窗口失败一次。
 case "\$*" in
-    *mass_storage.0*)
+    */configs/b.1/f2)
         printf 'x\n' >> "\${FAKE_LN_COUNT:?}"
         if [ "\$(wc -l < "\$FAKE_LN_COUNT" | tr -d ' ')" -eq 1 ]; then exit 1; fi
         ;;
@@ -263,7 +267,7 @@ chmod +x "$WORK/lnretry/ln"
 mk_on "$R" "$WORK/on-retry.sh"
 RT=$(mkbacking retry.img)
 CNT="$WORK/ln-count"; rm -f "$CNT"
-OUT=$(cd "$WORK" && PATH="$WORK/lnretry:$PATH" FAKE_LN_COUNT="$CNT" \
+OUT=$(cd "$WORK" && PATH="$WORK/lnretry:$WORK/emptybin:$PATH" FAKE_LN_COUNT="$CNT" \
       sh "$WORK/on-retry.sh" 1 mfr prod ser 1 "$(tuple "$RT" retry.img 0 0)" 2>&1)
 contains "一次失败后重试成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "重试后链接已建立在 f2" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
@@ -322,7 +326,7 @@ check "别名根路径关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1
 check "别名根路径受管链接已移除" "no" "$([ -L "$REAL/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
 
 echo
-echo "=== 启停保持 sys.usb.config 不变，并关闭 ramdump 自动装载规则 ==="
+echo "=== 启停使用原生属性规则切换，绝不使用 none，并关闭 ramdump 自动装载规则 ==="
 mkdir -p "$WORK/propsbin"
 cat > "$WORK/propsbin/getprop" <<'SHIM'
 #!/bin/sh
@@ -349,7 +353,7 @@ F_PROP=$(mkbacking prop.iso)
 export FAKE_PROP_LOG="$WORK/prop-on.log"; : > "$FAKE_PROP_LOG"
 OUT=$(PATH="$WORK/propsbin:$PATH" sh "$WORK/on-prop.sh" 1 mfr prod ser 1 "$(tuple "$F_PROP" prop.iso 1 1)" 2>&1)
 contains "启用成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "启用保持 sys.usb.config 不变" "0" "$(grep -c '^setprop' "$FAKE_PROP_LOG" || true)"
+check "启用绝不使用 sys.usb.config none" "0" "$(grep -c '^setprop sys.usb.config none$' "$FAKE_PROP_LOG" || true)"
 contains "ramdump=enable 时通过 resetprop 临时关闭" "resetprop ro.boot.ramdump disable" "$(cat "$FAKE_PROP_LOG")"
 
 R="$WORK/prop-off"; make_tree "$R" yes
@@ -359,7 +363,7 @@ mk_off "$R" "$WORK/off-prop.sh"
 export FAKE_PROP_LOG="$WORK/prop-off.log"; : > "$FAKE_PROP_LOG"
 OUT=$(PATH="$WORK/propsbin:$PATH" sh "$WORK/off-prop.sh" 2>&1)
 contains "关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "关闭保持 sys.usb.config 不变" "0" "$(grep -c '^setprop' "$FAKE_PROP_LOG" || true)"
+check "关闭绝不使用 sys.usb.config none" "0" "$(grep -c '^setprop sys.usb.config none$' "$FAKE_PROP_LOG" || true)"
 
 echo
 echo "=== 启停：开启时切换到专用 MSC PID 0x9015（保留原厂商 VID），关闭时恢复原 VID/PID 与链接快照 ==="
@@ -420,6 +424,43 @@ OUT=$(sh "$WORK/off-udc-none.sh" 2>&1)
 contains "UDC 为字面量 none 时允许正常关闭（不被误判为仍绑定且介质残留）" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 unset FAKE_PROP_LOG
 rm -rf "$WORK/propsbin"
+
+echo
+echo "=== 关闭共享恢复开启前的 sys.usb.config 模式（非写死 mtp,adb） ==="
+mkdir -p "$WORK/cfgbin"
+cat > "$WORK/cfgbin/getprop" <<'CFG_SHIM'
+#!/bin/sh
+if [ "$1" = "sys.usb.config" ]; then
+    cat "$FAKE_SYS_USB_CFG_FILE" 2>/dev/null
+    exit 0
+fi
+exit 0
+CFG_SHIM
+cat > "$WORK/cfgbin/setprop" <<'CFG_SHIM'
+#!/bin/sh
+if [ "$1" = "sys.usb.config" ]; then
+    printf '%s' "$2" > "$FAKE_SYS_USB_CFG_FILE"
+fi
+CFG_SHIM
+chmod +x "$WORK/cfgbin/getprop" "$WORK/cfgbin/setprop"
+R="$WORK/restore-cfg"; make_tree "$R" yes
+add_lun "$R" 0 ""
+printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+mkdir -p "$R/usb_gadget/g1/functions/ffs.adb"
+export FAKE_SYS_USB_CFG_FILE="$R/usb_cfg"
+printf 'ptp,adb' > "$FAKE_SYS_USB_CFG_FILE"
+mk_on "$R" "$WORK/on-restore-cfg.sh"
+mk_off "$R" "$WORK/off-restore-cfg.sh"
+F_RC=$(mkbacking rc.iso)
+OUT=$(PATH="$WORK/cfgbin:$PATH" sh "$WORK/on-restore-cfg.sh" 1 mfr prod ser 1 "$(tuple "$F_RC" rc.iso 1 1)" 2>&1)
+contains "开启成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "开启期间 sys.usb.config 为 mass_storage,adb" "mass_storage,adb" "$(cat "$FAKE_SYS_USB_CFG_FILE")"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/cfgbin:$PATH" sh "$WORK/off-restore-cfg.sh" 2>&1)
+contains "关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "关闭后 sys.usb.config 恢复为开启前的 ptp,adb" "ptp,adb" "$(cat "$FAKE_SYS_USB_CFG_FILE")"
+unset FAKE_SYS_USB_CFG_FILE
+rm -rf "$WORK/cfgbin"
 
 echo
 echo "=== 弹出：未绑定状态下同样支持清空 LUN 介质 ==="

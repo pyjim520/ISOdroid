@@ -19,31 +19,54 @@ for f in "$FUNC_PATH"/lun*/file; do
     fi
 done
 
-quiesce_usb_hal
-unbind_gadget
-
-# Remove links pointing to this mass_storage function; restore_usb_state recreates the
-# pre-sharing link set that did not point at this mass_storage function.
-for l in "$CONFIG_PATH"/*; do
-    [ -L "$l" ] || continue
-    T=$(readlink "$l" 2>/dev/null || true)
-    case "$T" in
-        */functions/"$FUNC_BASENAME") rm -f "$l" 2>/dev/null || true ;;
-    esac
-done
-
 # 清掉共享时写入的自定义 inquiry_string，避免下次共享或切回 MTP 时沿用旧型号缓存。
 for ld in "$FUNC_PATH"/lun "$FUNC_PATH"/lun.*; do
     [ -d "$ld" ] || continue
     echo "" > "$ld/inquiry_string" 2>/dev/null || true
 done
 
-# 在 USB HAL 仍处于停止状态时恢复开启前的链接与 VID/PID，并完成一次绑定，
-# 保证主机端读到的是最终链接组合（避免 HAL 启动后再改已绑定 gadget 的链接）。
-restore_usb_state
-resume_usb_hal
+# 清理 init 属性规则管理的 f1..f9 槽位（部分 init 的 mtp,adb 规则只 symlink 不先 rm，旧链接占位会导致失败）。
+for l in "$CONFIG_PATH"/*; do
+    [ -L "$l" ] || continue
+    case "$(basename "$l")" in
+        f[1-9]) rm -f "$l" 2>/dev/null || true ;;
+    esac
+done
 
-if gadget_is_unbound; then
-    bind_gadget || true
+# 恢复开启前用户所处的 USB 模式（如 mtp,adb / ptp,adb / adb），ro.boot.ramdump 已在开启时设为 disable。
+# 若原值缺失或为 none（停用 adbd 的模式），退回通用 mtp,adb 让 init 规则接管链接。
+PREV_CFG=$(saved_usb_config | tr -d '\r\n')
+case "$PREV_CFG" in
+    ""|none|*mass_storage*) PREV_CFG=mtp,adb ;;
+esac
+CUR_CFG=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+if [ "$CUR_CFG" != "$PREV_CFG" ]; then
+    setprop sys.usb.config "$PREV_CFG" 2>/dev/null || true
+else
+    setprop sys.usb.config adb 2>/dev/null || true
+    sleep 0.2 2>/dev/null || sleep 1
+    setprop sys.usb.config "$PREV_CFG" 2>/dev/null || true
+fi
+sleep 0.3 2>/dev/null || sleep 1
+
+# 若 ROM 没有处理目标配置的属性规则（链接未恢复，或仍残留本 mass_storage 链接），
+# 清理本 mass_storage 链接并回退到快照恢复链接与手动绑定。
+HAS_MS_LINK=0
+for l in "$CONFIG_PATH"/*; do
+    [ -L "$l" ] || continue
+    T=$(readlink "$l" 2>/dev/null || true)
+    case "$T" in
+        */functions/"$FUNC_BASENAME") HAS_MS_LINK=1; rm -f "$l" 2>/dev/null || true ;;
+    esac
+done
+
+HAS_ANY_LINK=0
+for l in "$CONFIG_PATH"/*; do [ -L "$l" ] && HAS_ANY_LINK=1; done
+if [ "$HAS_MS_LINK" -eq 1 ] || [ "$HAS_ANY_LINK" -eq 0 ]; then
+    echo "" > "$UDC_FILE" 2>/dev/null || true
+    restore_usb_state
+    if gadget_is_unbound; then
+        bind_gadget || true
+    fi
 fi
 echo "Success"

@@ -17,34 +17,6 @@ gadget_log() {
     echo "[isodroid] $1" >&2
 }
 
-# Find the running vendor USB HAL init service name (e.g. vendor.usb-hal-1-2).
-detect_usb_hal_service() {
-    USB_HAL_SERVICE=$(getprop 2>/dev/null | grep '^\[init\.svc\.vendor\.usb-hal' | grep '\]: \[running\]' | head -n1 | sed 's/^\[init\.svc\.//' | sed 's/\].*//')
-    if [ -z "$USB_HAL_SERVICE" ]; then
-        USB_HAL_SERVICE=$(getprop 2>/dev/null | grep '^\[init\.svc\.android\.hardware\.usb' | grep '\]: \[running\]' | head -n1 | sed 's/^\[init\.svc\.//' | sed 's/\].*//')
-    fi
-}
-
-# Temporarily quiesce the vendor USB HAL so configfs links stay deterministic.
-quiesce_usb_hal() {
-    HAL_QUIESCED=0
-    detect_usb_hal_service
-    if [ -n "$USB_HAL_SERVICE" ]; then
-        stop "$USB_HAL_SERVICE" >/dev/null 2>&1 || true
-        sleep 0.3 2>/dev/null || sleep 1
-        HAL_QUIESCED=1
-    fi
-}
-
-# Restart the vendor USB HAL after gadget configuration settles.
-resume_usb_hal() {
-    if [ "${HAL_QUIESCED:-0}" = "1" ] && [ -n "${USB_HAL_SERVICE:-}" ]; then
-        start "$USB_HAL_SERVICE" >/dev/null 2>&1 || true
-        sleep 0.5 2>/dev/null || sleep 1
-    fi
-    HAL_QUIESCED=0
-}
-
 # Save the pre-sharing USB descriptor state (VID/PID and config symlinks) so
 # turn_off_gadget.sh can restore it verbatim without relying on init re-runs.
 # Stored in a regular filesystem directory: configfs forbids creating arbitrary files.
@@ -62,8 +34,10 @@ save_usb_state() {
     CUR_VID=$(cat "$G_DIR/idVendor" 2>/dev/null | tr -d '\r\n')
     CUR_PID=$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n')
     CUR_OSDESC=$(cat "$G_DIR/os_desc/use" 2>/dev/null | tr -d '\r\n')
+    CUR_SYS_USB_CFG=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
     printf 'VID\t%s\nPID\t%s\n' "$CUR_VID" "$CUR_PID" > "$BF" 2>/dev/null || true
     case "$CUR_OSDESC" in 0|1) printf 'OSDESC\t%s\n' "$CUR_OSDESC" >> "$BF" 2>/dev/null || true ;; esac
+    case "$CUR_SYS_USB_CFG" in *[!A-Za-z0-9,._-]*|"") ;; *) printf 'CFG\t%s\n' "$CUR_SYS_USB_CFG" >> "$BF" 2>/dev/null || true ;; esac
     for FIELD in manufacturer product serialnumber; do
         VAL=$(cat "$G_DIR/strings/0x409/$FIELD" 2>/dev/null || true)
         case "$VAL" in *"$(printf '\t')"*) continue ;; esac
@@ -104,6 +78,19 @@ restore_usb_state() {
         done < "$BF"
         rm -f "$BF" 2>/dev/null || true
     fi
+}
+
+# Return the sys.usb.config saved at start of sharing (empty if unavailable).
+saved_usb_config() {
+    local BF
+    BF=$(usb_state_backup_file)
+    [ -f "$BF" ] || return 0
+    while IFS="$(printf '\t')" read -r KIND A; do
+        if [ "$KIND" = "CFG" ]; then
+            printf '%s\n' "$A"
+            return 0
+        fi
+    done < "$BF"
 }
 
 # Select a PID distinct from the everyday MTP pair so host drivers do not

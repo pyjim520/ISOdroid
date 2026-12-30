@@ -22,3 +22,4 @@ local.properties
 
 # ---- 本地构建产物 ----
 /dist/
+/memory/

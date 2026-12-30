@@ -196,8 +196,10 @@ setup_rom_model() {
 G="$FAKE_ROOT/usb_gadget/g1"
 CFG="$G/configs/b.1"
 CFG_NAME="$1"
-# Clear old non-adb links
-for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+# mass_storage,adb rule removes f1..f9 itself; mtp,adb rule only adds symlinks (does not rm existing ones).
+case "$CFG_NAME" in
+    mass_storage,adb) for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done ;;
+esac
 case "$CFG_NAME" in
     mtp)
         if [ "$(cat "$FAKE_ROOT/prop_ro.boot.ramdump" 2>/dev/null)" = "enable" ]; then
@@ -218,6 +220,12 @@ case "$CFG_NAME" in
             ln -s "$G/functions/mtp.gs0" "$CFG/f1" 2>/dev/null
             ln -s "$G/functions/ffs.adb" "$CFG/f2" 2>/dev/null
         fi
+        ;;
+    mass_storage,adb)
+        printf '0x05C6' > "$G/idVendor"
+        printf '0x9015' > "$G/idProduct"
+        ln -s "$G/functions/ffs.adb" "$CFG/f1" 2>/dev/null
+        ln -s "$G/functions/mass_storage.0" "$CFG/f2" 2>/dev/null
         ;;
     adb)
         ln -s "$G/functions/ffs.adb" "$CFG/f1" 2>/dev/null
@@ -370,7 +378,7 @@ run_cycle() {
     check "[$model] 关闭后受管链接已消失" "0" "$(printf '%s\n' "$SNAP" | sed -n '3p')"
     check "[$model] 关闭后 LUN0 无残留介质（含 ramdump）" "" "$(printf '%s\n' "$SNAP" | sed -n '8p')"
     check "[$model] 关闭后 adbd 仍在运行" "1" "$(cat "$R/adbd_running")"
-    check "[$model] 关闭恢复原 idVendor" "0x2717" "$(cat "$R/usb_gadget/g1/idVendor")"
+    check "[$model] 关闭恢复原厂 idVendor" "0x2717" "$(cat "$R/usb_gadget/g1/idVendor")"
     check "[$model] 关闭恢复原 idProduct" "0xff48" "$(cat "$R/usb_gadget/g1/idProduct")"
 }
 

@@ -229,51 +229,6 @@ for tuple in "$@"; do
     INSTALLED=$((INSTALLED + 1))
 done
 
-# 在停用 vendor USB HAL 的窗口内完成解绑、重链和绑定，链接组合保持为
-# ADB 在前、mass_storage 在后。
-relink_mass_storage() {
-    quiesce_usb_hal
-    echo "" > "$UDC_FILE" 2>/dev/null || true
-    # UDC 清空后内核同步释放 gadget_driver；轮询只是兜底，通常一次就通过。
-    poll_until_success 5 gadget_is_unbound || return 1
-    # 首次启用时 function 实例还不存在，创建同样必须在 unbound 下完成。
-    mkdir -p "$FUNC_PATH" 2>/dev/null || true
-    [ -d "$FUNC_PATH" ] || return 1
-    # 清理全部旧链接（含 mtp/ptp），保证接口顺序固定且唯一。
-    for l in "$CONFIG_PATH"/*; do
-        if [ -L "$l" ]; then
-            rm -f "$l" 2>/dev/null || true
-        fi
-    done
-    rm -f "$CONFIG_PATH/$FUNC_NAME" 2>/dev/null || true
-    # ADB function 链接放在第一个槽位，让主机端 ADB 驱动稳定绑定第一个接口。
-    for adb_func in "$G_DIR/functions/ffs.adb" "$G_DIR/functions/adb"; do
-        if [ -d "$adb_func" ]; then
-            ln -s "$adb_func" "$CONFIG_PATH/f1" 2>/dev/null || true
-            break
-        fi
-    done
-    # 链接名固定为 f1（ADB）和 f2（mass_storage）：内核按链接名顺序分配 bInterfaceNumber，
-    # 保证 ADB 为 MI_00、mass_storage 为 MI_01，与原厂复合驱动接口映射一致。
-    ln -s "$FUNC_PATH" "$CONFIG_PATH/f2" 2>/dev/null || return 1
-    our_link_present || return 1
-    apply_sharing_usb_ids
-    return 0
-}
-
-if ! relink_mass_storage; then
-    resume_usb_hal
-    sleep 0.2 2>/dev/null || sleep 1
-    if ! relink_mass_storage; then
-        resume_usb_hal
-        restore_usb_state
-        cleanup_all_luns "$MAX_DEVICES"
-        gadget_dump_state
-        echo "Error: Could not link mass_storage into $CONFIG_PATH (toggle off and retry)"
-        exit 1
-    fi
-fi
-
 # Drop stale LUNs beyond the new limit; only empty ones are removed and the bare lun dir is never touched.
 i=$MAX_DEVICES
 while [ $i -le 31 ]; do
@@ -287,19 +242,66 @@ while [ $i -le 31 ]; do
     i=$((i + 1))
 done
 
-if ! bind_gadget; then
-    resume_usb_hal
-    restore_usb_state
-    cleanup_all_luns "$MAX_DEVICES"
-    gadget_dump_state
-    echo "Error: Could not bind USB controller (toggle off and retry)"
-    exit 1
+# 优先走系统原生 init 属性规则 sys.usb.config=mass_storage,adb：由 init 在受管上下文里
+# 一次性清理旧链接、按 f1=ADB / f2=mass_storage 建链接、写 MSC+ADB VID/PID 并绑定 UDC，
+# 不会停掉 adbd。仅在 init 未处理该配置时回退到手动链接方式。
+switch_usb_config() {
+    TARGET=$1
+    CUR=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+    if [ "$CUR" = "$TARGET" ]; then
+        # Android init 仅在属性值变化时触发规则；切到 adb 再切回同样保持 adbd 运行。
+        setprop sys.usb.config adb 2>/dev/null || true
+        sleep 0.2 2>/dev/null || sleep 1
+    fi
+    setprop sys.usb.config "$TARGET" 2>/dev/null || true
+}
+
+switch_usb_config mass_storage,adb
+sleep 0.3 2>/dev/null || sleep 1
+
+manual_relink() {
+    echo "" > "$UDC_FILE" 2>/dev/null || true
+    poll_until_success 5 gadget_is_unbound || return 1
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] && rm -f "$l" 2>/dev/null || true
+    done
+    for adb_func in "$G_DIR/functions/ffs.adb" "$G_DIR/functions/adb"; do
+        if [ -d "$adb_func" ]; then
+            ln -s "$adb_func" "$CONFIG_PATH/f1" 2>/dev/null || true
+            break
+        fi
+    done
+    ln -s "$FUNC_PATH" "$CONFIG_PATH/f2" 2>/dev/null || return 1
+    our_link_present || return 1
+    apply_sharing_usb_ids
+    return 0
+}
+
+if our_link_present && gadget_is_bound; then
+    :
+else
+    # Fallback for ROMs without a native mass_storage,adb init rule: link manually in an unbound window.
+    if ! manual_relink; then
+        sleep 0.2 2>/dev/null || sleep 1
+        if ! manual_relink; then
+            restore_usb_state
+            cleanup_all_luns "$MAX_DEVICES"
+            gadget_dump_state
+            echo "Error: Could not link mass_storage into $CONFIG_PATH (toggle off and retry)"
+            exit 1
+        fi
+    fi
+    if ! bind_gadget; then
+        restore_usb_state
+        cleanup_all_luns "$MAX_DEVICES"
+        gadget_dump_state
+        echo "Error: Could not bind USB controller (toggle off and retry)"
+        exit 1
+    fi
 fi
 
-resume_usb_hal
-
-# 短暂等待主机配置完成；未插线时约 0.5s 返回 waiting-host，不阻塞开关。
-await_live_gadget 5
+# Wait briefly for host configuration; an unplugged cable must not block the toggle.
+await_live_gadget 10
 RC=$?
 if [ "$RC" -eq 0 ]; then
     echo "Success"
