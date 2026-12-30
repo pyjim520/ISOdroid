@@ -48,22 +48,30 @@ detect_base_function_mode() {
     echo "charging"
 }
 
-# Fire an official USB service call in a detached session so an adbd restart does not
-# kill this caller's process group. The request is dispatched to system_server (UsbDeviceManager),
-# which completes the switch even if the short-lived svc process is terminated mid-call.
+# Run an official USB service call serially in a detached session and wait for completion.
+# Switching to pure ADB or charging can restart USB/adbd and terminate the svc process itself
+# after the binder call has already been delivered; waiting for the marker (bounded) avoids
+# overlapping svc invocations while keeping the caller script alive in its own session.
 hal_svc_usb() {
     local TARGET="$1"
+    local MARK="/data/local/tmp/.isodroid_svc_done_$$"
     local SCRIPT="/data/local/tmp/.isodroid_svc_$$.sh"
-    rm -f "$SCRIPT" 2>/dev/null || true
+    rm -f "$MARK" "$SCRIPT" 2>/dev/null || true
     if [ -n "$TARGET" ]; then
-        printf '#!/system/bin/sh\nsvc usb setFunctions %s\n' "$TARGET" > "$SCRIPT"
+        printf '#!/system/bin/sh\nsvc usb setFunctions %s >/dev/null 2>&1\ntouch "%s"\n' "$TARGET" "$MARK" > "$SCRIPT"
     else
-        printf '#!/system/bin/sh\nsvc usb setFunctions\n' > "$SCRIPT"
+        printf '#!/system/bin/sh\nsvc usb setFunctions >/dev/null 2>&1\ntouch "%s"\n' "$MARK" > "$SCRIPT"
     fi
     chmod 755 "$SCRIPT" 2>/dev/null || true
-    setsid sh -c 'sh "$1"; rm -f "$1"' _ "$SCRIPT" </dev/null >/dev/null 2>&1 &
-    # Allow app_process time to start and dispatch the binder call before cleanup removes the script.
-    sleep 1 2>/dev/null || sleep 1
+    setsid sh "$SCRIPT" </dev/null >/dev/null 2>&1 &
+    local TENTHS=80
+    while [ "$TENTHS" -gt 0 ]; do
+        [ -f "$MARK" ] && break
+        sleep 0.1 2>/dev/null || sleep 1
+        TENTHS=$((TENTHS - 1))
+    done
+    sleep 0.3 2>/dev/null || true
+    rm -f "$MARK" "$SCRIPT" 2>/dev/null || true
     return 0
 }
 
@@ -83,8 +91,18 @@ restore_user_usb_mode() {
 
     local N=0
     while [ "$N" -lt 2 ]; do
-        if [ "$(usb_hal_mode)" = "hal" ] && [ -n "$VEND" ] && [ "$N" -eq 0 ]; then
-            setprop vendor.usb.config "$VEND" 2>/dev/null || true
+        if [ "$(usb_hal_mode)" = "hal" ]; then
+            # Clear vendor composition override and let the HAL settle before calling svc.
+            # vendor.usb.config overrides the composition passed to the HAL independently of
+            # mCurrentFunctions, so a composition change must finish before svc targets it.
+            setprop vendor.usb.config '' 2>/dev/null || true
+            sleep 2 2>/dev/null || sleep 2
+            if [ "$TRY" != "charging" ]; then
+                # mCurrentFunctions still records the user's pre-sharing mode even though the
+                # vendor override changed the live links; UsbHandlerHal skips setEnabledFunctions
+                # when mCurrentFunctions == target. Reset it to charging (FUNCTION_NONE) first.
+                hal_svc_usb ""
+            fi
         else
             setprop vendor.usb.config '' 2>/dev/null || true
         fi
