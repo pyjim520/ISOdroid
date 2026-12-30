@@ -104,9 +104,11 @@ restore_user_usb_mode() {
     local N=0
     while [ "$N" -lt 2 ]; do
         if [ "$(usb_hal_mode)" = "hal" ]; then
-            # Clear vendor composition override and let the HAL settle before calling svc.
-            # vendor.usb.config overrides the composition passed to the HAL independently of
-            # mCurrentFunctions, so a composition change must finish before svc targets it.
+            # Clearing vendor.usb.config triggers init's usbd service to apply the charging
+            # composition through the USB Gadget HAL in a single re-enumeration. For the
+            # charging baseline that transition alone restores the charging topology; issuing
+            # an extra svc call on top of it re-enumerates the host a second time and breaks
+            # active host device sessions.
             setprop vendor.usb.config '' 2>/dev/null || true
             TENTHS=20
             while [ "$TENTHS" -gt 0 ]; do
@@ -114,24 +116,48 @@ restore_user_usb_mode() {
                 sleep 0.1 2>/dev/null || sleep 1
                 TENTHS=$((TENTHS - 1))
             done
-            sleep 2 2>/dev/null || sleep 2
-            if [ "$TRY" != "charging" ]; then
-                # mCurrentFunctions still records the user's pre-sharing mode even though the
-                # vendor override changed the live links; UsbHandlerHal skips setEnabledFunctions
-                # when mCurrentFunctions == target. Reset it to charging (FUNCTION_NONE) first.
-                hal_svc_usb "" || true
-                # Let the charging transition finish on USB before switching to MTP/PTP so
-                # the host sees a single clean transition instead of back-to-back resets.
-                TENTHS=30
+            if [ "$TRY" = "charging" ]; then
+                TENTHS=40
                 while [ "$TENTHS" -gt 0 ]; do
-                    if base_topology_ok "charging"; then
+                    if ! our_link_present && base_topology_ok "charging" && gadget_is_bound; then
                         sleep 1.5 2>/dev/null || sleep 1
                         break
                     fi
                     sleep 0.2 2>/dev/null || sleep 1
                     TENTHS=$((TENTHS - 1))
                 done
+                clear_managed_ms_links
+                TENTHS=20
+                while [ "$TENTHS" -gt 0 ]; do
+                    if ! our_link_present && base_topology_ok "charging" && { gadget_is_bound || bind_gadget; }; then
+                        restore_saved_vids_and_strings
+                        restore_saved_strings
+                        rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
+                        return 0
+                    fi
+                    sleep 0.2 2>/dev/null || sleep 1
+                    TENTHS=$((TENTHS - 1))
+                done
+                # Fallback for ROMs where clearing vendor.usb.config did not yield charging.
+                hal_svc_usb "" || true
+                clear_managed_ms_links
+                N=$((N + 1))
+                continue
             fi
+            # MTP/PTP baseline: UsbDeviceManager skips setEnabledFunctions when
+            # mCurrentFunctions already equals the target, so reset it to charging (0)
+            # first. Clearing vendor.usb.config above already moved the live links to
+            # charging, so this svc updates mCurrentFunctions without another switch.
+            hal_svc_usb "" || true
+            TENTHS=30
+            while [ "$TENTHS" -gt 0 ]; do
+                if base_topology_ok "charging" && ! our_link_present; then
+                    sleep 1.5 2>/dev/null || sleep 1
+                    break
+                fi
+                sleep 0.2 2>/dev/null || sleep 1
+                TENTHS=$((TENTHS - 1))
+            done
         else
             setprop vendor.usb.config '' 2>/dev/null || true
         fi

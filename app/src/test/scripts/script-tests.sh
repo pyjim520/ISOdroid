@@ -35,6 +35,10 @@ cat > "$WORK/test-bin/svc" <<'SHIM'
 #!/bin/sh
 [ "$1" = "usb" ] || exit 0
 ROOT="$FAKE_ROOT"
+if [ -n "${FAKE_SVC_COUNT_FILE:-}" ]; then
+    N=$(cat "$FAKE_SVC_COUNT_FILE" 2>/dev/null || echo 0)
+    printf '%s' "$((N + 1))" > "$FAKE_SVC_COUNT_FILE"
+fi
 G="$ROOT/usb_gadget/g1"
 CFG="$G/configs/b.1"
 MODE="${3:-charging}"
@@ -812,10 +816,14 @@ mk_off "$R" "$WORK/hal-off2.sh"
 OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-on2.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
 check "仅充电态开启共享成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 echo "" > "$(LUN_DIR "$R" 0)/file"
+export FAKE_SVC_COUNT_FILE="$R/svc_count"
+printf '0' > "$FAKE_SVC_COUNT_FILE"
 OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-off2.sh" 2>&1)
+unset FAKE_SVC_COUNT_FILE
 check "仅充电态关闭恢复成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "关闭后不擅自进入 MTP，保持仅充电 PID 0x4e11" "0x4e11" "$(cat "$R/usb_gadget/g1/idProduct")"
 check "关闭后不添加 mtp 链接" "0" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'ffs.mtp')"
+check "HAL 仅充电基线恢复未额外调用 svc（避免二次重枚举）" "0" "$(cat "$R/svc_count")"
 
 # Case H3: PTP baseline -> restored to PTP
 setup_hal_tree hal-ptp ""
