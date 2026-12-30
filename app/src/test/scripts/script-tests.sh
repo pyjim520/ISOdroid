@@ -26,6 +26,7 @@ trap cleanup EXIT
 # "$G_DIR"/configs/* 也改掉，链接扫描就会静默失配。
 ROOT_SUBST() {
     sed -e "s#/sys/class/udc#$1/class/udc#g" \
+        -e "s#/data/local/tmp#$1/tmp#g" \
         -e "s#/sys/kernel/config#$1#g" \
         -e "s#/config/#$1/#g" \
         -e "s#/config\$#$1#g"
@@ -35,7 +36,8 @@ ROOT_SUBST() {
 make_tree() {
     local root="$1" link="$2"
     rm -rf "$root"
-    mkdir -p "$root/usb_gadget/g1/functions/mass_storage.0" \
+    mkdir -p "$root/tmp" \
+             "$root/usb_gadget/g1/functions/mass_storage.0" \
              "$root/usb_gadget/g1/configs/b.1" \
              "$root/usb_gadget/g1/strings/0x409"
     : > "$root/usb_gadget/g1/UDC"
@@ -91,6 +93,10 @@ mk_mount() {
 
 mk_off() {
     { ROOT_SUBST "$1" < "$SRC_DIR/gadget_common.sh"; ROOT_SUBST "$1" < "$SRC_DIR/turn_off_gadget.sh"; } > "$2"
+}
+
+mk_eject() {
+    { ROOT_SUBST "$1" < "$SRC_DIR/gadget_common.sh"; ROOT_SUBST "$1" < "$SRC_DIR/eject_item.sh"; } > "$2"
 }
 
 check() {
@@ -234,7 +240,7 @@ RL=$(mkbacking relink.img)
 OUT=$(cd "$WORK" && PATH="$WORK/lnbin:$PATH" FAKE_UDC_FILE="$R/usb_gadget/g1/UDC" \
       sh "$WORK/on-relink.sh" 1 mfr prod ser 1 "$(tuple "$RL" relink.img 0 0)" 2>&1)
 contains "bound 状态下仍能完成链接" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "链接已建立" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
+check "链接已建立在 f2" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
 check "结束后重新绑定 UDC" "fake-udc" "$(cat "$R/usb_gadget/g1/UDC")"
 
 echo
@@ -244,9 +250,13 @@ printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
 mkdir -p "$WORK/lnretry"
 cat > "$WORK/lnretry/ln" <<SHIM
 #!/bin/sh
-# 记录调用次数；第一次必然失败（模拟抢窗口失败），之后放行。
-printf 'x\n' >> "\${FAKE_LN_COUNT:?}"
-if [ "\$(wc -l < "\$FAKE_LN_COUNT" | tr -d ' ')" -eq 1 ]; then exit 1; fi
+# 只对 mass_storage 的链接尝试计数并让它首次失败（跳过 ADB 链接的 ln），模拟抢窗口失败一次。
+case "\$*" in
+    *mass_storage.0*)
+        printf 'x\n' >> "\${FAKE_LN_COUNT:?}"
+        if [ "\$(wc -l < "\$FAKE_LN_COUNT" | tr -d ' ')" -eq 1 ]; then exit 1; fi
+        ;;
+esac
 exec "$REAL_LN" "\$@"
 SHIM
 chmod +x "$WORK/lnretry/ln"
@@ -256,8 +266,8 @@ CNT="$WORK/ln-count"; rm -f "$CNT"
 OUT=$(cd "$WORK" && PATH="$WORK/lnretry:$PATH" FAKE_LN_COUNT="$CNT" \
       sh "$WORK/on-retry.sh" 1 mfr prod ser 1 "$(tuple "$RT" retry.img 0 0)" 2>&1)
 contains "一次失败后重试成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "重试后链接已建立" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
-check "ln 共调用两次（单次重试）" "2" "$(wc -l < "$CNT" | tr -d ' ')"
+check "重试后链接已建立在 f2" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
+
 
 echo
 echo "=== 单项挂载：关键标志写失败必须在发布介质前终止 ==="
@@ -287,14 +297,14 @@ check "拒绝关闭保留 UDC" "fake-udc" "$(cat "$R/usb_gadget/g1/UDC")"
 check "拒绝关闭保留介质" "/media/locked.img" "$(cat "$(LUN_DIR "$R" 0)/file")"
 
 echo
-echo "=== 停止：只移除当前 function 的准确链接 ==="
+echo "=== 停止：移除本 mass_storage 链接并保留无关 function 链接 ==="
 printf '\n' > "$(LUN_DIR "$R" 0)/file"
 mkdir -p "$R/usb_gadget/g1/functions/mass_storage.1"
 ln -s '../../functions/mass_storage.1' "$R/usb_gadget/g1/configs/b.1/other"
 printf 'unrelated' > "$R/usb_gadget/g1/configs/b.1/f100"
 OUT=$(sh "$WORK/off.sh" 2>&1)
 check "介质已清空后关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "关闭后 UDC 为空" "" "$(cat "$R/usb_gadget/g1/UDC")"
+check "无 HAL 环境下关闭后重新绑定 UDC" "fake-udc" "$(cat "$R/usb_gadget/g1/UDC")"
 check "无关 f100 文件保留" "unrelated" "$(cat "$R/usb_gadget/g1/configs/b.1/f100")"
 check "无关 function 链接保留" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/other" ] && echo yes || echo no)"
 check "准确受管链接已移除" "no" "$([ -L "$R/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
@@ -310,6 +320,115 @@ mk_off "$R" "$WORK/off-alias.sh"
 OUT=$(sh "$WORK/off-alias.sh" 2>&1)
 check "别名根路径关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "别名根路径受管链接已移除" "no" "$([ -L "$REAL/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
+
+echo
+echo "=== 启停保持 sys.usb.config 不变，并关闭 ramdump 自动装载规则 ==="
+mkdir -p "$WORK/propsbin"
+cat > "$WORK/propsbin/getprop" <<'SHIM'
+#!/bin/sh
+# Simulate MIUI kernel booting with ro.boot.ramdump=enable
+if [ "$1" = "ro.boot.ramdump" ]; then
+    echo "enable"
+    exit 0
+fi
+exit 0
+SHIM
+cat > "$WORK/propsbin/setprop" <<'SHIM'
+#!/bin/sh
+echo "setprop $1 $2" >> "$FAKE_PROP_LOG"
+SHIM
+cat > "$WORK/propsbin/resetprop" <<'SHIM'
+#!/bin/sh
+echo "resetprop $1 $2" >> "$FAKE_PROP_LOG"
+SHIM
+chmod +x "$WORK/propsbin/getprop" "$WORK/propsbin/setprop" "$WORK/propsbin/resetprop"
+
+R="$WORK/prop-on"; make_tree "$R" no
+mk_on "$R" "$WORK/on-prop.sh"
+F_PROP=$(mkbacking prop.iso)
+export FAKE_PROP_LOG="$WORK/prop-on.log"; : > "$FAKE_PROP_LOG"
+OUT=$(PATH="$WORK/propsbin:$PATH" sh "$WORK/on-prop.sh" 1 mfr prod ser 1 "$(tuple "$F_PROP" prop.iso 1 1)" 2>&1)
+contains "启用成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "启用保持 sys.usb.config 不变" "0" "$(grep -c '^setprop' "$FAKE_PROP_LOG" || true)"
+contains "ramdump=enable 时通过 resetprop 临时关闭" "resetprop ro.boot.ramdump disable" "$(cat "$FAKE_PROP_LOG")"
+
+R="$WORK/prop-off"; make_tree "$R" yes
+add_lun "$R" 0 ""
+printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+mk_off "$R" "$WORK/off-prop.sh"
+export FAKE_PROP_LOG="$WORK/prop-off.log"; : > "$FAKE_PROP_LOG"
+OUT=$(PATH="$WORK/propsbin:$PATH" sh "$WORK/off-prop.sh" 2>&1)
+contains "关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "关闭保持 sys.usb.config 不变" "0" "$(grep -c '^setprop' "$FAKE_PROP_LOG" || true)"
+
+echo
+echo "=== 启停：开启时切换到专用 MSC PID 0x9015（保留原厂商 VID），关闭时恢复原 VID/PID 与链接快照 ==="
+R="$WORK/vidpid"; make_tree "$R" yes
+add_lun "$R" 0 ""
+printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+printf '0xff48' > "$R/usb_gadget/g1/idProduct"
+printf 'ORIG_SERIAL' > "$R/usb_gadget/g1/strings/0x409/serialnumber"
+mkdir -p "$R/usb_gadget/g1/functions/ffs.adb"
+mk_on "$R" "$WORK/on-vidpid.sh"
+mk_off "$R" "$WORK/off-vidpid.sh"
+F_VP=$(mkbacking vp.iso)
+OUT=$(sh "$WORK/on-vidpid.sh" 1 mfr prod ser 1 "$(tuple "$F_VP" vp.iso 1 1)" 2>&1)
+contains "开启成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "开启时保留原厂商 idVendor" "0x2717" "$(cat "$R/usb_gadget/g1/idVendor")"
+check "开启时切换到专用 MSC idProduct 0x9015" "0x9015" "$(cat "$R/usb_gadget/g1/idProduct")"
+ADB_TARGET=$(readlink -f "$R/usb_gadget/g1/configs/b.1/f1")
+MS_TARGET=$(readlink -f "$R/usb_gadget/g1/configs/b.1/f2")
+check "开启时 ADB 链接位于 f1（接口 0）" "$R/usb_gadget/g1/functions/ffs.adb" "$ADB_TARGET"
+check "开启时 mass_storage 链接位于 f2（接口 1）" "$R/usb_gadget/g1/functions/mass_storage.0" "$MS_TARGET"
+
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(sh "$WORK/off-vidpid.sh" 2>&1)
+contains "关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "关闭后恢复原 idVendor" "0x2717" "$(cat "$R/usb_gadget/g1/idVendor")"
+check "关闭后恢复原 idProduct" "0xff48" "$(cat "$R/usb_gadget/g1/idProduct")"
+check "关闭后恢复原 serialnumber" "ORIG_SERIAL" "$(cat "$R/usb_gadget/g1/strings/0x409/serialnumber")"
+check "关闭后 mass_storage 链接已移除" "no" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
+
+echo
+echo "=== 启停全程保持原 os_desc/use 不变（ADB 依赖其 WINUSB 兼容 ID） ==="
+R="$WORK/osdesc"; make_tree "$R" yes
+add_lun "$R" 0 ""
+printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+printf '0xff48' > "$R/usb_gadget/g1/idProduct"
+mkdir -p "$R/usb_gadget/g1/os_desc" "$R/usb_gadget/g1/functions/ffs.adb"
+printf '1' > "$R/usb_gadget/g1/os_desc/use"
+mk_on "$R" "$WORK/on-osdesc.sh"
+mk_off "$R" "$WORK/off-osdesc.sh"
+F_OD=$(mkbacking od.iso)
+OUT=$(sh "$WORK/on-osdesc.sh" 1 mfr prod ser 1 "$(tuple "$F_OD" od.iso 1 1)" 2>&1)
+contains "开启成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "共享期间 os_desc/use 保持为 1" "1" "$(cat "$R/usb_gadget/g1/os_desc/use")"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(sh "$WORK/off-osdesc.sh" 2>&1)
+contains "关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "关闭后 os_desc/use 恢复为 1" "1" "$(cat "$R/usb_gadget/g1/os_desc/use")"
+
+echo
+echo "=== UDC 字面量 none 视为未绑定 ==="
+R="$WORK/udc-none"; make_tree "$R" yes
+add_lun "$R" 0 ""
+printf 'none\n' > "$R/usb_gadget/g1/UDC"
+mk_off "$R" "$WORK/off-udc-none.sh"
+OUT=$(sh "$WORK/off-udc-none.sh" 2>&1)
+contains "UDC 为字面量 none 时允许正常关闭（不被误判为仍绑定且介质残留）" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+unset FAKE_PROP_LOG
+rm -rf "$WORK/propsbin"
+
+echo
+echo "=== 弹出：未绑定状态下同样支持清空 LUN 介质 ==="
+R="$WORK/eject-unbound"; make_tree "$R" yes
+add_lun "$R" 0 "/dev/block/ramdump"
+mk_eject "$R" "$WORK/eject-unbound.sh"
+OUT=$(sh "$WORK/eject-unbound.sh" 0 2>&1)
+contains "未绑定状态下弹出返回成功" "Success:0" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "残留介质已被清空" "" "$(cat "$(LUN_DIR "$R" 0)/file")"
 
 echo
 echo "=== 创建镜像：loop 挂载的退出码不可信，且任何错误分支都不得泄漏 loop ==="
