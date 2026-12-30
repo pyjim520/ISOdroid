@@ -230,17 +230,22 @@ fi
 
 # Switch topology according to who manages USB on this ROM.
 if [ "$HAL_MODE" = "hal" ]; then
-    # USB Gadget HAL V2 (sys.usb.configfs=2): set vendor.usb.config=mass_storage and issue
-    # an official no-arg svc request (FUNCTION_NONE). With USB debugging enabled,
-    # UsbDeviceManager's getChargingFunctions() resolves FUNCTION_NONE to FUNCTION_ADB
-    # and calls the HAL with ADB, which composes vendor.usb.config (mass_storage) + ADB.
-    # (Passing "adb" to svc is rejected by UsbManager.areSettableFunctions.)
+    # USB Gadget HAL V2 (sys.usb.configfs=2): setting vendor.usb.config=mass_storage triggers
+    # init's usbd service to compose mass_storage+ADB through the USB Gadget HAL in one switch.
+    # Fall back to an official no-arg svc request (resolved to ADB by getChargingFunctions)
+    # only if usbd does not apply it in time, avoiding double USB re-enumeration.
     hal_request_sharing() {
         if [ "$(getprop vendor.usb.config 2>/dev/null | tr -d '\r\n')" = "mass_storage" ]; then
             setprop vendor.usb.config '' 2>/dev/null || true
             sleep 0.5 2>/dev/null || sleep 1
         fi
         setprop vendor.usb.config mass_storage 2>/dev/null || true
+        TENTHS=20
+        while [ "$TENTHS" -gt 0 ]; do
+            hal_sharing_ok && return 0
+            sleep 0.2 2>/dev/null || sleep 1
+            TENTHS=$((TENTHS - 1))
+        done
         hal_svc_usb "" || true
     }
     hal_sharing_ok() {

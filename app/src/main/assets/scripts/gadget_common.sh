@@ -120,6 +120,17 @@ restore_user_usb_mode() {
                 # vendor override changed the live links; UsbHandlerHal skips setEnabledFunctions
                 # when mCurrentFunctions == target. Reset it to charging (FUNCTION_NONE) first.
                 hal_svc_usb "" || true
+                # Let the charging transition finish on USB before switching to MTP/PTP so
+                # the host sees a single clean transition instead of back-to-back resets.
+                TENTHS=30
+                while [ "$TENTHS" -gt 0 ]; do
+                    if base_topology_ok "charging"; then
+                        sleep 1.5 2>/dev/null || sleep 1
+                        break
+                    fi
+                    sleep 0.2 2>/dev/null || sleep 1
+                    TENTHS=$((TENTHS - 1))
+                done
             fi
         else
             setprop vendor.usb.config '' 2>/dev/null || true
