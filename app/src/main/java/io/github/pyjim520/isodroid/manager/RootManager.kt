@@ -41,6 +41,21 @@ internal fun backingTuple(item: DiskItem): String = listOf(
 class RootManager(context: Context) {
     private val appContext = context.applicationContext
 
+    /** 首次执行脚本时惰性读取并缓存共享 shell 辅助库；读取失败不缓存空值以便下次重试。 */
+    @Volatile
+    private var cachedGadgetCommonScript: String? = null
+
+    private fun gadgetCommonScript(): String {
+        cachedGadgetCommonScript?.let { return it }
+        return try {
+            val content = appContext.assets.open("scripts/gadget_common.sh").bufferedReader().use { it.readText() }
+            cachedGadgetCommonScript = content
+            content
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     // Tracks whether the device has root access
     var isRooted: Boolean = false
         private set
@@ -534,12 +549,7 @@ class RootManager(context: Context) {
             val scriptContent = appContext.assets.open("scripts/$scriptName").bufferedReader().use { it.readText() }
 
             // Inject shared gadget helpers to avoid duplicated shell logic.
-            val common = try {
-                appContext.assets.open("scripts/gadget_common.sh").bufferedReader().use { it.readText() }
-            } catch (_: Exception) {
-                ""
-            }
-            val fullContent = common + "\n" + scriptContent
+            val fullContent = gadgetCommonScript() + "\n" + scriptContent
 
             // Create a temporary file for the script
             val file = java.io.File.createTempFile("temp_script_", ".sh", appContext.cacheDir)

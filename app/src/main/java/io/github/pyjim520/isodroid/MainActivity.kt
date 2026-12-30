@@ -212,13 +212,23 @@ fun App() {
 
     // 回前台重新核验：设备状态可能被外部工具、主机或系统改变，
     // 只靠启动时那一次读取会让界面一直沿用过期状态。
+    // 首次注册 observer 时系统补发的 ON_RESUME 前没有 ON_PAUSE，直接跳过；
+    // 首次核验与首次扫描由上方 initialize 负责，避免冷启动重复读取。
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
+        var wasPaused = false
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                usbViewModel.refresh()
-                // 回前台是固定的扫描触发点之一：外部可能刚把文件复制进来。
-                usbViewModel.scanLibrary()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> wasPaused = true
+                Lifecycle.Event.ON_RESUME -> {
+                    if (wasPaused) {
+                        wasPaused = false
+                        usbViewModel.refresh()
+                        // 回前台是固定的扫描触发点之一：外部可能刚把文件复制进来。
+                        usbViewModel.scanLibrary()
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

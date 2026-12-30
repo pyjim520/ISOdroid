@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 
 /**
@@ -119,12 +118,12 @@ class SettingsRepository(private val context: Context) {
     }
 
     // Flow of the USB identity strings (empty fields keep Android defaults).
-    val usbIdentityFlow: Flow<UsbIdentity> = combine(
-        context.settingsDataStore.data.map { it[USB_MANUFACTURER_KEY] ?: "" },
-        context.settingsDataStore.data.map { it[USB_PRODUCT_KEY] ?: "" },
-        context.settingsDataStore.data.map { it[USB_SERIAL_KEY] ?: "" }
-    ) { manufacturer, product, serial ->
-        UsbIdentity(manufacturer, product, serial)
+    val usbIdentityFlow: Flow<UsbIdentity> = context.settingsDataStore.data.map { prefs ->
+        UsbIdentity(
+            manufacturer = prefs[USB_MANUFACTURER_KEY] ?: "",
+            product = prefs[USB_PRODUCT_KEY] ?: "",
+            serial = prefs[USB_SERIAL_KEY] ?: ""
+        )
     }
 
     /**
