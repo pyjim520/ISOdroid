@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.rodrig20.isodroid"
+    namespace = "io.github.pyjim520.isodroid"
     compileSdk = 34
 
     val baseVersion = providers.gradleProperty("baseVersion").orNull
@@ -42,7 +42,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.rodrig20.isodroid"
+        applicationId = "io.github.pyjim520.isodroid"
         minSdk = 24
         targetSdk = 34
         versionCode = resolvedVersionCode

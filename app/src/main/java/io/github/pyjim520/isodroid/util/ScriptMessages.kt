@@ -1,0 +1,127 @@
+package io.github.pyjim520.isodroid.util
+
+import android.content.Context
+import io.github.pyjim520.isodroid.R
+
+/**
+ * 仅在展示时翻译 root 操作的错误；原始状态仍供 RootManager 和界面判断。
+ * 成功状态由调用者处理，不在此显示；未知错误保留原文主体，便于诊断。
+ */
+object ScriptMessages {
+
+    private val selectionLimit = Regex("Error: Selection exceeds LUN limit \\(([0-9]+)\\)")
+    /** 脚本把配置路径拼进了消息，用正则取出路径再套本地化模板。 */
+    private val linkFailure = Regex("Error: Could not link mass_storage into (.+?) \\(toggle off and retry\\)")
+
+    /** A message that carries a value after a fixed prefix. */
+    private class Prefixed(val prefix: String, val res: Int)
+
+    /**
+     * 动态参数随调用变化；固定消息先按 [exact] 匹配，再检查这些前缀。
+     */
+    private val prefixed = listOf(
+        Prefixed("Error: Backing file not found: ", R.string.msg_err_backing_not_found),
+        Prefixed("Error: Could not execute script - ", R.string.msg_err_exec_failed)
+    )
+
+    /** Fixed messages produced verbatim by the scripts. */
+    private val exact: Map<String, Int> = mapOf(
+        // Generic / RootManager
+        "Error: Device is not rooted" to R.string.msg_err_not_rooted,
+        "Error: Folder path is empty" to R.string.msg_err_folder_empty,
+        "Error: Empty path" to R.string.msg_err_empty_path,
+        "Error: Could not delete file" to R.string.msg_err_delete_failed,
+        "Error: Could not enable USB gadget" to R.string.msg_err_enable_gadget_failed,
+        "Error: Could not set charging state" to R.string.msg_err_set_charging_failed,
+
+        // turn_on_gadget.sh
+        "Error: Could not set up mass_storage (toggle off and retry)" to R.string.msg_err_setup_mass_storage,
+        "Error: Could not bind USB controller (toggle off and retry)" to R.string.msg_err_bind_controller,
+        "Error: Bind did not stick (unplug cable, enable, replug)" to R.string.msg_err_bind_not_stick,
+
+        // gadget_common.sh
+        "Error: ConfigFS usb_gadget not found" to R.string.msg_err_no_configfs,
+        "Error: No USB gadget found" to R.string.msg_err_no_gadget,
+
+        // mount_item.sh / eject_item.sh / force_eject_item.sh
+        "Error: Gadget is not bound, toggle USB gadget off and on again" to R.string.msg_err_gadget_not_bound,
+        "Error: Gadget is off, enable USB gadget first" to R.string.msg_err_gadget_off,
+        "Error: No free slots" to R.string.msg_err_no_free_slots,
+        "Error: Host locked this LUN (eject/unmount on the PC first, then retry)" to R.string.msg_err_host_locked,
+        "Error: Host locked this LUN and this kernel has no forced_eject (eject/unmount on the PC first)" to R.string.msg_err_host_locked_no_force,
+        "Error: Invalid LUN id" to R.string.msg_err_invalid_lun,
+        "Error: LUN not found" to R.string.msg_err_lun_not_found,
+        "Error: Force eject failed" to R.string.msg_err_force_eject_failed,
+
+        // probe_max_luns.sh
+        "Error: Cannot probe (disable the USB gadget and retry)" to R.string.msg_err_probe_disable_first,
+        "Error: Could not probe LUN limit" to R.string.msg_err_probe_failed,
+
+        // create_disk_image.sh
+        "Error: Could not create disk image" to R.string.msg_err_create_failed,
+        "Error: Failed to create image with truncate" to R.string.msg_err_truncate_failed,
+        "Error: exFAT formatting needs a missing tool (mkfs.exfat)" to R.string.msg_err_no_mkfs_exfat,
+        "Error: mkfs.exfat failed" to R.string.msg_err_mkfs_exfat_failed,
+        "Error: FAT32 formatting needs a missing tool (newfs_msdos/mkfs.vfat)" to R.string.msg_err_no_mkfs_fat32,
+        "Error: FAT32 formatting needs a free loop device" to R.string.msg_err_fat32_no_loop,
+        "Error: FAT32 formatting failed" to R.string.msg_err_fat32_failed,
+        "Error: ext4 formatting needs a missing tool (mkfs.ext4)" to R.string.msg_err_no_mkfs_ext4,
+        "Error: mkfs.ext4 failed" to R.string.msg_err_mkfs_ext4_failed,
+        "Error: NTFS formatting needs a missing tool (mkfs.ntfs)" to R.string.msg_err_no_mkfs_ntfs,
+        "Error: mkfs.ntfs failed" to R.string.msg_err_mkfs_ntfs_failed,
+        "Error: F2FS formatting needs a missing tool (mkfs.f2fs)" to R.string.msg_err_no_mkfs_f2fs,
+        "Error: F2FS formatting needs a free loop device" to R.string.msg_err_f2fs_no_loop,
+        "Error: mkfs.f2fs failed" to R.string.msg_err_mkfs_f2fs_failed,
+        "Error: Could not detach loop device" to R.string.msg_err_loop_detach_failed,
+
+        // set_charging_state.sh
+        "Error: Charging control did not take effect (no usable input_suspend/charging_enabled node)" to R.string.msg_err_charging_failed,
+
+        // 镜像库：目录管理门禁（与设置页禁用态显示的原因共用同一条文案）
+        "Error: Wait for the current operation to finish" to R.string.library_block_busy,
+        "Error: Turn USB sharing off before changing the image library" to R.string.library_block_sharing,
+        "Error: Eject the mounted image before changing the image library" to R.string.library_block_media,
+
+        // 镜像库：创建与导入
+        "Error: Select an image folder first" to R.string.err_no_library,
+        "Error: Target already exists" to R.string.msg_err_target_exists,
+        "Error: Only .iso and .img files can be imported" to R.string.msg_err_import_only_images,
+        "Error: Could not import image" to R.string.msg_err_import_failed,
+        "Error: Could not publish disk image" to R.string.msg_err_create_failed
+    )
+
+    /**
+     * Localized text for a raw script/RootManager result.
+     *
+     * Only this display copy is translated: callers must keep matching on the
+     * original string (e.g. `startsWith("Error")`, `contains("FAT32_TOO_SMALL")`).
+     */
+    fun display(context: Context, raw: String): String {
+        val msg = raw.trim()
+        if (msg.isEmpty()) return msg
+
+        exact[msg]?.let { return context.getString(it) }
+
+        selectionLimit.matchEntire(msg)?.let {
+            return context.getString(R.string.msg_err_selection_limit, it.groupValues[1])
+        }
+
+        linkFailure.matchEntire(msg)?.let {
+            return context.getString(R.string.msg_err_link_mass_storage, it.groupValues[1])
+        }
+
+        for (rule in prefixed) {
+            if (msg.startsWith(rule.prefix)) {
+                return context.getString(rule.res, msg.removePrefix(rule.prefix))
+            }
+        }
+
+        // Fallbacks so an unmapped message still reads naturally.
+        return when {
+            msg.startsWith("Error: ") ->
+                context.getString(R.string.msg_error_prefix) + "：" + msg.removePrefix("Error: ")
+            msg == "Error" -> context.getString(R.string.msg_error_prefix)
+            else -> msg
+        }
+    }
+}
