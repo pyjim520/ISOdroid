@@ -114,8 +114,16 @@
 
     <!-- turn_on_gadget.sh -->
     <string name="msg_err_setup_mass_storage">无法建立 mass_storage（请关闭后重试）</string>
-    <string name="msg_err_bind_controller">无法绑定 USB 控制器（请关闭后重试）</string>
     <string name="msg_err_bind_not_stick">绑定未生效（请拔掉数据线，重新启用，再插回）</string>
+    <string name="msg_err_enable_usb_service">无法通过系统 USB 服务开启共享</string>
+    <string name="msg_err_enable_legacy_stack">当前设备的 USB 模式无法开启共享</string>
+    <string name="msg_err_install_failed">无法装载镜像：%1$s</string>
+    <string name="msg_err_lun_still_holds">槽位仍有介质占用（请关闭后重试）：LUN %1$s</string>
+    <string name="msg_err_ro_flag">无法设置 LUN %1$s 的只读标志</string>
+    <string name="msg_err_cdrom_flag">无法设置 LUN %1$s 的光驱标志</string>
+    <string name="msg_err_read_lun">关闭前读取介质状态失败</string>
+    <string name="msg_err_lun_eject_first">槽位仍装有介质（请先在电脑上安全弹出再停止）</string>
+    <string name="msg_err_usb_restore">USB 模式未能干净恢复</string>
 
     <!-- gadget_common.sh -->
     <string name="msg_err_no_configfs">找不到 ConfigFS 的 usb_gadget</string>
@@ -152,7 +160,6 @@
     <string name="msg_err_f2fs_no_loop">格式化 F2FS 需要空闲的 loop 设备</string>
     <string name="msg_err_mkfs_f2fs_failed">mkfs.f2fs 执行失败</string>
     <string name="msg_err_loop_detach_failed">无法确认 loop 设备已释放，临时文件可能残留</string>
-    <string name="msg_err_link_mass_storage">无法把 mass_storage 挂到 %1$s，请关闭再打开 USB 后重试</string>
 
     <!-- set_charging_state.sh -->
     <string name="msg_err_charging_failed">充电控制未生效（没有可用的 input_suspend/charging_enabled 节点）</string>

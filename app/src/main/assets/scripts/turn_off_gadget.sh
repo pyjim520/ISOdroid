@@ -3,7 +3,10 @@
 
 gadget_locate || exit 1
 
-FUNC_BASENAME=$(basename "$FUNC_PATH")
+# Prevent init's mtp/mtp,adb ramdump rules from re-mounting ramdump into LUN 0 during restore.
+if [ "$(getprop ro.boot.ramdump 2>/dev/null)" = "enable" ] && command -v resetprop >/dev/null 2>&1; then
+    resetprop ro.boot.ramdump disable 2>/dev/null || true
+fi
 
 # 控制器已逐 LUN 安全弹出；仍有介质或读取失败时拒绝解绑，不绕过主机锁定。
 # 手机端无法替电脑发送尚未提交的写缓存，停止前仍需在电脑安全弹出。

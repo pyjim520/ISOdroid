@@ -10,9 +10,6 @@ import io.github.pyjim520.isodroid.R
 object ScriptMessages {
 
     private val selectionLimit = Regex("Error: Selection exceeds LUN limit \\(([0-9]+)\\)")
-    /** 脚本把配置路径拼进了消息，用正则取出路径再套本地化模板。 */
-    private val linkFailure = Regex("Error: Could not link mass_storage into (.+?) \\(toggle off and retry\\)")
-
     /** A message that carries a value after a fixed prefix. */
     private class Prefixed(val prefix: String, val res: Int)
 
@@ -21,7 +18,11 @@ object ScriptMessages {
      */
     private val prefixed = listOf(
         Prefixed("Error: Backing file not found: ", R.string.msg_err_backing_not_found),
-        Prefixed("Error: Could not execute script - ", R.string.msg_err_exec_failed)
+        Prefixed("Error: Could not execute script - ", R.string.msg_err_exec_failed),
+        Prefixed("Error: Could not install ", R.string.msg_err_install_failed),
+        Prefixed("Error: LUN ", R.string.msg_err_lun_still_holds),
+        Prefixed("Error: Could not set read-only flag on LUN ", R.string.msg_err_ro_flag),
+        Prefixed("Error: Could not set cdrom flag on LUN ", R.string.msg_err_cdrom_flag)
     )
 
     /** Fixed messages produced verbatim by the scripts. */
@@ -35,8 +36,14 @@ object ScriptMessages {
 
         // turn_on_gadget.sh
         "Error: Could not set up mass_storage (toggle off and retry)" to R.string.msg_err_setup_mass_storage,
-        "Error: Could not bind USB controller (toggle off and retry)" to R.string.msg_err_bind_controller,
         "Error: Bind did not stick (unplug cable, enable, replug)" to R.string.msg_err_bind_not_stick,
+        "Error: Could not enable USB sharing through system USB service" to R.string.msg_err_enable_usb_service,
+        "Error: Could not enable USB sharing on legacy USB stack" to R.string.msg_err_enable_legacy_stack,
+
+        // turn_off_gadget.sh
+        "Error: Could not read LUN media before stopping" to R.string.msg_err_read_lun,
+        "Error: A LUN still holds media (eject it before stopping)" to R.string.msg_err_lun_eject_first,
+        "Error: USB config did not restore cleanly" to R.string.msg_err_usb_restore,
 
         // gadget_common.sh
         "Error: ConfigFS usb_gadget not found" to R.string.msg_err_no_configfs,
@@ -103,10 +110,6 @@ object ScriptMessages {
 
         selectionLimit.matchEntire(msg)?.let {
             return context.getString(R.string.msg_err_selection_limit, it.groupValues[1])
-        }
-
-        linkFailure.matchEntire(msg)?.let {
-            return context.getString(R.string.msg_err_link_mass_storage, it.groupValues[1])
         }
 
         for (rule in prefixed) {

@@ -114,8 +114,16 @@
 
     <!-- turn_on_gadget.sh -->
     <string name="msg_err_setup_mass_storage">Could not set up mass_storage (toggle off and retry)</string>
-    <string name="msg_err_bind_controller">Could not bind USB controller (toggle off and retry)</string>
     <string name="msg_err_bind_not_stick">Bind did not stick (unplug cable, enable, replug)</string>
+    <string name="msg_err_enable_usb_service">Could not enable USB sharing through system USB service</string>
+    <string name="msg_err_enable_legacy_stack">Could not enable USB sharing on this device’s USB stack</string>
+    <string name="msg_err_install_failed">Could not install image: %1$s</string>
+    <string name="msg_err_lun_still_holds">LUN media still in use (turn USB sharing off and retry): LUN %1$s</string>
+    <string name="msg_err_ro_flag">Could not set read-only flag on LUN %1$s</string>
+    <string name="msg_err_cdrom_flag">Could not set CD-ROM flag on LUN %1$s</string>
+    <string name="msg_err_read_lun">Could not read LUN media before stopping</string>
+    <string name="msg_err_lun_eject_first">A LUN still holds media (eject it before stopping)</string>
+    <string name="msg_err_usb_restore">USB mode could not be restored cleanly</string>
 
     <!-- gadget_common.sh -->
     <string name="msg_err_no_configfs">ConfigFS usb_gadget not found</string>
@@ -152,7 +160,6 @@
     <string name="msg_err_f2fs_no_loop">F2FS formatting needs a free loop device</string>
     <string name="msg_err_mkfs_f2fs_failed">mkfs.f2fs failed</string>
     <string name="msg_err_loop_detach_failed">Could not confirm loop device release. The temporary file may remain.</string>
-    <string name="msg_err_link_mass_storage">Could not link mass_storage into %1$s. Toggle USB off and on to retry.</string>
 
     <!-- set_charging_state.sh -->
     <string name="msg_err_charging_failed">Charging control did not take effect (no usable input_suspend/charging_enabled node)</string>

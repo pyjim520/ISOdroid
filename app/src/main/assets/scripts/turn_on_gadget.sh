@@ -34,8 +34,6 @@ if [ "$COUNT" -gt "$MAX_DEVICES" ]; then
     exit 1
 fi
 
-TAB=$(printf '\t')
-
 # ---------- 前置验证：全部镜像先检查一遍，任何一条不合法都不碰 configfs ----------
 VALIDATED=0
 for tuple in "$@"; do
@@ -72,70 +70,13 @@ fi
 # ---------- 组装 LUN ----------
 gadget_locate || exit 1
 
-# 预装在绑定前一次完成；链接优先交给 init 原生规则 sys.usb.config=mass_storage,adb 处理，
-# init 未处理时回退到有界的手动链接与单次重试。
-#
 # 内核启用 ro.boot.ramdump=enable 时，init 会在 mtp 类配置下自动装载 ramdump 分区。
 # 有 resetprop 时临时关闭该运行时规则（只改内存属性，重启后恢复原值）。
 if [ "$(getprop ro.boot.ramdump 2>/dev/null)" = "enable" ] && command -v resetprop >/dev/null 2>&1; then
     resetprop ro.boot.ramdump disable 2>/dev/null || true
 fi
 
-save_usb_state
 HAL_MODE=$(usb_hal_mode)
-
-# Remove only our mass_storage link (keep adb/ffs links intact).
-# Under USB Gadget HAL (sys.usb.configfs=2), HAL owns all config symlinks; never touch them manually.
-if [ "$HAL_MODE" != "hal" ]; then
-    for l in "$CONFIG_PATH"/*; do
-        if [ -L "$l" ]; then
-            T=$(readlink "$l" 2>/dev/null)
-            case "$T" in
-                *mass_storage*) rm "$l" 2>/dev/null || true ;;
-            esac
-        fi
-    done
-    rm -f "$CONFIG_PATH/f100" 2>/dev/null || true
-fi
-
-# USB identity: every enable writes all three values; blank fields restore Android defaults from ro.product.* / ro.serialno.
-# Under HAL mode string descriptors are owned by the HAL; keep them untouched to avoid desyncing HAL state.
-mkdir -p "$G_DIR/strings/0x409" 2>/dev/null || true
-if [ -n "$USB_MANUFACTURER" ]; then
-    ID_MANUFACTURER=$USB_MANUFACTURER
-else
-    ID_MANUFACTURER=$(getprop ro.product.manufacturer 2>/dev/null)
-    if [ -z "$ID_MANUFACTURER" ]; then
-        ID_MANUFACTURER=$(getprop ro.product.brand 2>/dev/null)
-    fi
-fi
-if [ -n "$USB_PRODUCT" ]; then
-    ID_PRODUCT=$USB_PRODUCT
-else
-    ID_PRODUCT=$(getprop ro.product.model 2>/dev/null)
-    if [ -z "$ID_PRODUCT" ]; then
-        ID_PRODUCT=$(getprop ro.product.device 2>/dev/null)
-    fi
-fi
-if [ -n "$USB_SERIAL" ]; then
-    ID_SERIAL=$USB_SERIAL
-else
-    ID_SERIAL=$(getprop ro.serialno 2>/dev/null)
-    if [ -z "$ID_SERIAL" ]; then
-        ID_SERIAL=$(getprop ro.boot.serialno 2>/dev/null)
-    fi
-fi
-if [ "$HAL_MODE" != "hal" ]; then
-    if [ -n "$ID_MANUFACTURER" ]; then
-        printf '%s' "$ID_MANUFACTURER" | cut -c1-64 > "$G_DIR/strings/0x409/manufacturer" 2>/dev/null || true
-    fi
-    if [ -n "$ID_PRODUCT" ]; then
-        printf '%s' "$ID_PRODUCT" | cut -c1-64 > "$G_DIR/strings/0x409/product" 2>/dev/null || true
-    fi
-    if [ -n "$ID_SERIAL" ]; then
-        printf '%s' "$ID_SERIAL" | cut -c1-64 > "$G_DIR/strings/0x409/serialnumber" 2>/dev/null || true
-    fi
-fi
 
 # Pre-create empty LUNs before bind to avoid EBUSY on stock kernels
 if ! gadget_ensure_function; then
@@ -248,12 +189,59 @@ while [ $i -le 31 ]; do
     i=$((i + 1))
 done
 
+# Pre-install LUN media and flags first; until this point no links, strings or topology
+# have been touched, so a validation/write failure exits cleanly without rollback.
+save_usb_state
+
+if [ "$HAL_MODE" != "hal" ]; then
+    clear_managed_ms_links
+    rm -f "$CONFIG_PATH/f100" 2>/dev/null || true
+
+    # USB identity: blank fields fall back to Android ro.product.* / ro.serialno defaults.
+    if [ -n "$USB_MANUFACTURER" ]; then
+        ID_MANUFACTURER=$USB_MANUFACTURER
+    else
+        ID_MANUFACTURER=$(getprop ro.product.manufacturer 2>/dev/null)
+        [ -z "$ID_MANUFACTURER" ] && ID_MANUFACTURER=$(getprop ro.product.brand 2>/dev/null)
+    fi
+    if [ -n "$USB_PRODUCT" ]; then
+        ID_PRODUCT=$USB_PRODUCT
+    else
+        ID_PRODUCT=$(getprop ro.product.model 2>/dev/null)
+        [ -z "$ID_PRODUCT" ] && ID_PRODUCT=$(getprop ro.product.device 2>/dev/null)
+    fi
+    if [ -n "$USB_SERIAL" ]; then
+        ID_SERIAL=$USB_SERIAL
+    else
+        ID_SERIAL=$(getprop ro.serialno 2>/dev/null)
+        [ -z "$ID_SERIAL" ] && ID_SERIAL=$(getprop ro.boot.serialno 2>/dev/null)
+    fi
+    mkdir -p "$G_DIR/strings/0x409" 2>/dev/null || true
+    if [ -n "$ID_MANUFACTURER" ]; then
+        printf '%s' "$ID_MANUFACTURER" | cut -c1-64 > "$G_DIR/strings/0x409/manufacturer" 2>/dev/null || true
+    fi
+    if [ -n "$ID_PRODUCT" ]; then
+        printf '%s' "$ID_PRODUCT" | cut -c1-64 > "$G_DIR/strings/0x409/product" 2>/dev/null || true
+    fi
+    if [ -n "$ID_SERIAL" ]; then
+        printf '%s' "$ID_SERIAL" | cut -c1-64 > "$G_DIR/strings/0x409/serialnumber" 2>/dev/null || true
+    fi
+fi
+
 # Switch topology according to who manages USB on this ROM.
 if [ "$HAL_MODE" = "hal" ]; then
-    # USB Gadget HAL V2 (sys.usb.configfs=2): delegate all topology to UsbDeviceManager + HAL.
+    # USB Gadget HAL V2 (sys.usb.configfs=2): set vendor.usb.config=mass_storage and issue
+    # an official no-arg svc request (FUNCTION_NONE). With USB debugging enabled,
+    # UsbDeviceManager's getChargingFunctions() resolves FUNCTION_NONE to FUNCTION_ADB
+    # and calls the HAL with ADB, which composes vendor.usb.config (mass_storage) + ADB.
+    # (Passing "adb" to svc is rejected by UsbManager.areSettableFunctions.)
     hal_request_sharing() {
+        if [ "$(getprop vendor.usb.config 2>/dev/null | tr -d '\r\n')" = "mass_storage" ]; then
+            setprop vendor.usb.config '' 2>/dev/null || true
+            sleep 0.5 2>/dev/null || sleep 1
+        fi
         setprop vendor.usb.config mass_storage 2>/dev/null || true
-        hal_svc_usb adb || true
+        hal_svc_usb "" || true
     }
     hal_sharing_ok() {
         gadget_is_bound && our_link_present
@@ -279,13 +267,15 @@ if [ "$HAL_MODE" = "hal" ]; then
 
     await_live_gadget 10
     RC=$?
-    if hal_sharing_ok; then
-        if [ "$RC" -eq 2 ]; then
-            echo "Success:waiting-host"
-        else
-            echo "Success"
+    if [ "$RC" -eq 0 ] || [ "$RC" -eq 2 ]; then
+        if hal_sharing_ok; then
+            if [ "$RC" -eq 2 ]; then
+                echo "Success:waiting-host"
+            else
+                echo "Success"
+            fi
+            exit 0
         fi
-        exit 0
     fi
 
     gadget_dump_state
@@ -339,7 +329,7 @@ manual_relink() {
     our_link_present || return 1
     apply_sharing_usb_ids
     B=0
-    while [ "$B" -lt 5 ]; do
+    while [ "$B" -lt 2 ]; do
         if bind_gadget; then
             # Hold briefly to confirm no queued init rule removes the mass_storage link.
             if poll_until_success 15 legacy_link_stable; then
@@ -360,7 +350,7 @@ legacy_link_stable() {
 
 ATTEMPT=0
 LEGACY_OK=0
-while [ "$ATTEMPT" -lt 3 ]; do
+while [ "$ATTEMPT" -lt 2 ]; do
     ATTEMPT=$((ATTEMPT + 1))
     if manual_relink && poll_until_success 15 legacy_link_stable; then
         LEGACY_OK=1
@@ -370,9 +360,11 @@ while [ "$ATTEMPT" -lt 3 ]; do
 done
 
 if [ "$LEGACY_OK" != "1" ]; then
-    # Keep composition consistent if manual composition failed: restore charging config via service.
+    # Roll back to the user's pre-sharing baseline so no empty mass_storage link or
+    # custom string descriptor is left behind without a UI recovery entry point.
     cleanup_all_luns "$MAX_DEVICES"
-    hal_svc_usb "" || true
+    clear_managed_ms_links
+    restore_user_usb_mode || true
     gadget_dump_state
     echo "Error: Could not enable USB sharing on legacy USB stack"
     exit 1
