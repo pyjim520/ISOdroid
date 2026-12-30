@@ -12,7 +12,7 @@
 ```
 scripts/
 ├── build-release.ps1                一键签名构建 release APK 并回读核验版本与证书
-└── tests/build-release.test.ps1     构建脚本 JDK 选择逻辑的单元测试
+└── tests/build-release.test.ps1     构建脚本 JDK 选择与版本兜底逻辑的测试
 ```
 
 ## 一键签名构建（Windows）

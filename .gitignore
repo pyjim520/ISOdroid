@@ -24,6 +24,7 @@ local.properties
 /dist/
 /memory/
 /docs/
+/.idea/
 
 # Release APKs are published via GitHub Releases, never committed.
 *.apk
