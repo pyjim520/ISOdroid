@@ -1,0 +1,93 @@
+name: Bug report / 问题反馈
+description: Report a USB sharing, mounting, or library issue with diagnostic logs / 提交 USB 共享、挂载或镜像库问题
+title: "[Bug]: "
+labels: [ "bug" ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请尽量在手机上通过 **设置 → 诊断日志** 获取 zip 日志包并附在下面。
+        Please attach a diagnostic zip exported from **Settings → Diagnostic log**.
+
+  - type: input
+    id: app-version
+    attributes:
+      label: App version / 应用版本
+      description: Found in Settings → About & feedback (e.g. 1.3.0, or 1.3.0-dev.xxxxxxx) / 在设置底部“版本”一栏查看
+      placeholder: "1.3.0"
+    validations:
+      required: true
+
+  - type: input
+    id: device-rom
+    attributes:
+      label: Device & ROM / 手机型号与系统版本
+      placeholder: "e.g. Xiaomi Mi 10 Ultra (cas), HyperOS / ColorOS 15 / Pixel OS ..."
+    validations:
+      required: true
+
+  - type: input
+    id: android-kernel
+    attributes:
+      label: Android & Kernel version / 安卓版本与内核版本
+      placeholder: "e.g. Android 15, kernel 4.19.113 / 5.10.x"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: root-method
+    attributes:
+      label: Root method / Root 方案
+      options:
+        - Magisk
+        - KernelSU
+        - APatch
+        - Other (please specify in details)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: When does it happen? / 问题发生在哪一步？
+      options:
+        - Turning ON USB sharing / 开启 USB 共享时
+        - Turning OFF USB sharing / 关闭 USB 共享时
+        - PC does not show the drive / 手机显示已开启，但电脑不识别或盘符异常
+        - Mounting / ejecting a single item / 单个镜像挂载或弹出时
+        - Image library / folder permission / 镜像库授权、导入或扫描
+        - App crash / UI issue / 应用闪退或界面问题
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: host-os
+    attributes:
+      label: Host computer OS / 电脑系统版本
+      placeholder: "e.g. Windows 11 23H2, Windows 10 22H2, Ubuntu 24.04"
+
+  - type: input
+    id: hardware-id
+    attributes:
+      label: USB Hardware ID (Windows only, optional) / USB 硬件 ID（Windows 用户选填）
+      description: |
+        设备管理器 → 问题设备 → 属性 → 详细信息 → 硬件 ID，粘贴形如 `USB\VID_xxxx&PID_xxxx&MI_xx` 的条目。
+        Helps identify driver binding issues immediately.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened / 问题描述与复现步骤
+      description: Steps to reproduce, expected behavior, and actual result. Include the report summary copied from the app. / 请写清复现步骤、预期结果和实际现象，并粘贴应用里“复制摘要”得到的文本。
+      placeholder: |
+        1. Selected 2 ISO files...
+        2. Turned on USB sharing...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & attachments / 日志与附件说明
+      description: Upload the exported zip by dragging it below, and paste any extra logcat lines if available. / 请直接把导出的 zip 文件拖拽到输入框上传；如有 logcat 也可粘贴。

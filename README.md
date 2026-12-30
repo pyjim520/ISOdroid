@@ -1,54 +1,102 @@
 # ISOdroid
 
-ISOdroid is an Android app that turns your device into a bootable USB drive. With root access, it can mount disk image files (like `.iso`) and present them to a computer as a USB storage device, just like a flash drive.
+> [简体中文说明](README.zh-CN.md)
 
-> [!IMPORTANT]
-> **Status:** This application is currently in its **testing phase**. You might encounter bugs or unexpected behavior depending on your kernel configuration. If you find any issues, please feel free to [open an issue](https://github.com/rodrig20/ISOdroid/issues) with your device logs and kernel version.
+Turn your rooted Android phone into a USB optical drive or flash drive for ISO / IMG images. Select images from an organized library, enable USB sharing, and the PC boots or reads them like physical media.
+
+This repository is an independently maintained fork of [rodrig20/ISOdroid](https://github.com/rodrig20/ISOdroid), released under the MIT License.
 
 ## Features
 
-- **Image Library**: Authorize one local folder, scan its ISO/IMG files, or import images from a document provider.
-- **USB Gadget Control**: Select images before starting USB sharing. Stopping sharing keeps your selections for next time.
-- **Modern Interface**: Built with Jetpack Compose and Material 3 for a clean, modern user experience.
-- **Manage Images**: Easily add or remove disk images from your mount list.
-- **Power Management**: Pause charging when the kernel provides a supported control node.
-- **Multiple Devices (LUNs)**: Supports multiple simulated storage devices. The maximum number of LUNs is set by the `FSG_MAX_LUNS` kernel macro.
+- **Managed Image Library**: Authorize one local folder, scan its `.iso` / `.img` files, import files safely without overwriting existing ones, or create new disk images formatted with the filesystem supported by your kernel (exFAT default, plus FAT32, NTFS, ext4, F2FS or raw).
+- **Preloaded Batch Sharing**: Pick the images you want while sharing is off, then enable USB sharing once. All selected images are loaded into LUNs and verified **before** the gadget enumerates on the PC, so drive letters stay stable and there are no empty drive prompts.
+- **Dual-language UI**: Simplified Chinese (`zh-CN`) and English follow the system locale.
+- **Per-image LUN options**: CD-ROM mode or read-only/read-write disk mode, custom USB manufacturer / product / serial strings, and LUN limit configuration with kernel probing.
+- **Native mode switching with ADB preserved**: On ROMs that provide an `sys.usb.config=mass_storage,adb` init rule, switching is delegated to Android's init rules so ADB (`adbd`) stays running. ROMs without that rule use a bounded manual fallback that keeps the `f1` (ADB) / `f2` (mass storage) interface order.
+- **Power management**: Pause charging when your kernel exposes a supported control node.
 
 ## Requirements
 
-- **Device & Kernel**: Most modern AOSP kernels have ConfigFS mass storage support (`CONFIG_USB_CONFIGFS_MASS_STORAGE`) and a writable `/config/usb_gadget` or `/sys/kernel/config/usb_gadget`. It ships enabled (`=y`) in Android's Generic Kernel Image baseline.
-- **Root Access Methods**: Works with the usual root solutions such as **Magisk**, **KernelSU**, or similar.
+- **Root access**: Magisk, KernelSU, APatch or compatible `su` with `resetprop` support.
+- **Kernel**: ConfigFS mass storage enabled (`CONFIG_USB_CONFIGFS_MASS_STORAGE`) and a writable `/config/usb_gadget` or `/sys/kernel/config/usb_gadget`. Most Android GKI kernels ship with this enabled.
+- **Real hardware**: Emulators such as MuMu or LDPlayer usually lack a USB controller (`UDC`) and cannot emulate USB gadget mass storage.
+
+## Installation & Package Identity
+
+- Release APKs are published on [GitHub Releases](https://github.com/pyjim520/ISOdroid/releases).
+- **Package ID**: `io.github.pyjim520.isodroid` (debug builds use `.debug` suffix, e.g. `io.github.pyjim520.isodroid.debug`).
+- Because the application ID and signing certificate differ from the upstream app, this build installs **side by side** with the upstream version. Each has its own library settings.
+- **Release signing certificate SHA-256 fingerprint**:
+  `1F:7B:3E:1D:F3:24:1A:AE:95:73:B5:1E:27:F7:B7:E5:95:D3:67:F3:29:1D:84:B8:71:98:80:16:8B:43:02:57`
 
 ## How to Use
 
-1.  **Root Access**: The app needs root to manage USB gadget functionality. Make sure your device is rooted.
-2.  **Grant Permissions**: Allow root access when prompted on first launch.
-3.  **Choose a Library**: Select a local folder in Settings, or follow the folder prompt the first time you tap add (+). Changing folders requires sharing to be stopped and all media to be ejected.
-4.  **Add Images**: Copy `.iso`/`.img` files into the library and refresh, use add (+) to import a file, or create a new disk image. Imports copy into the library without overwriting an existing file. Creating an image uses the configured library folder.
-5.  **Select and Share**: Select the images while sharing is off, connect to a PC, then enable USB sharing. The selected images are loaded together.
-6.  **Stop Sharing**: Stop sharing from the app. The selections stay checked; starting sharing again loads them again. You can also eject individual media while sharing.
+1. Install the APK, open it, and grant root access (`su`).
+2. Choose an **Image folder** in Settings (or via the prompt when tapping `+`). The folder holds your `.iso` and `.img` images.
+3. Add images: copy files into that folder and refresh, tap `+` to import from another folder, or create a new formatted disk image.
+4. Select the images you want on the home screen, connect the phone to your PC via USB, and turn on **USB sharing**.
+5. When finished, stop USB sharing from the app (eject on the PC first if you are using writable disk images). Your selection is kept for next time.
 
-## Note
+## Notes & Known Constraints
 
-New disk images are formatted in-app with the format from Settings (exFAT by default; FAT32, NTFS, ext4, F2FS or raw available, depending on your kernel's tools). FAT32 needs images of at least ~36MB.
+- **Stopping sharing**: Writable images must be ejected cleanly on the PC before stopping. If the host still holds media open, stopping is refused so cached writes are not lost.
+- **`ro.boot.ramdump` property**: On ROMs with `ro.boot.ramdump=enable`, enabling sharing sets this runtime property to `disable` via `resetprop` in memory only. A reboot restores the system default.
+- **More than 8 LUNs on Linux**: Linux's `usb-storage` driver scans LUNs 0–7 by default per SCSI device. If your kernel supports more LUNs (up to 16), rescan the SCSI host to see LUNs 8+ (replace `host0` with your host):
+  ```bash
+  for l in 8 9 10 11 12 13 14 15; do
+      echo "0 0 $l" | sudo tee /sys/class/scsi_host/host0/scan > /dev/null
+  done
+  ```
+- **Unassociated media after restart**: If the app restarts while media are still mounted, any LUN whose backing file cannot be matched to a verified association is treated as unassociated, and destructive file operations on it stay locked until it is ejected.
 
-USB ADB can disconnect during sharing and return after sharing stops. Use the phone UI to stop sharing, or prepare a trusted wireless debugging connection before device tests.
+Tested on Xiaomi Mi 10 Ultra (`cas`): 10 consecutive on/off cycles recognized the selected ISO optical drive on Windows each time, with ADB online throughout.
 
-After an app restart, mounted media whose kernel-reported paths cannot be matched to a confirmed association appear as unassociated media. The app keeps conservative file-operation restrictions until the media are ejected.
+## Reporting Bugs (No ADB Required)
 
-More than 8 LUNs need a host rescan: the kernel may support up to 16, but Linux's `usb-storage` only scans LUNs 0-7 per device. Reveal the rest with (replace `host0` with the phone's host):
+You can collect logs directly on the phone, even when USB debugging is off:
+
+1. Open **Settings → Diagnostic log**.
+2. Keep **Hide folder names** enabled to exclude folder names. USB serial numbers are redacted automatically in exported files.
+3. Tap **Share** to send the zip via another app, or **Save to Downloads** to store it locally. The zip contains `summary.txt`, recent `app.log`, and `device_snapshot.txt` (USB properties, configfs links, LUN states, and kernel log lines).
+4. Open a new issue on [pyjim520/ISOdroid/issues](https://github.com/pyjim520/ISOdroid/issues/new/choose), paste the summary (via **Copy summary**), and attach the zip.
+
+If you do have ADB available, logs also go to logcat under tag `ISOdroid`:
 ```bash
-for l in 8 9 10 11 12 13 14 15; do
-    echo "0 0 $l" | sudo tee /sys/class/scsi_host/host0/scan > /dev/null
-done
+adb logcat -v threadtime -s ISOdroid
 ```
 
-## Tests
+## Building from Source
 
-Run JVM tests with `./gradlew :app:testDebugUnitTest` and the script regression suite with `bash app/src/test/scripts/script-tests.sh`. The script suite uses a temporary fake ConfigFS tree and tool substitutes; it does not access a phone or format real devices.
+Requires JDK 21 and Android SDK 34.
 
-On Windows, run the script suite in Git Bash with `MSYS=winsymlinks:nativestrict` and enable Windows symbolic link support. Device acceptance remains a separate step.
+```bash
+./gradlew assembleDebug          # builds app-debug.apk (applicationId suffix .debug)
+./gradlew testDebugUnitTest      # JVM unit tests
+bash app/src/test/scripts/script-tests.sh
+bash app/src/test/scripts/rom-matrix-tests.sh
+```
 
-## Warning
+On Windows with Git Bash, enable native symlinks for shell test suites:
+```powershell
+$env:MSYS = "winsymlinks:nativestrict"
+bash app/src/test/scripts/script-tests.sh
+bash app/src/test/scripts/rom-matrix-tests.sh
+```
 
-ISOdroid performs low-level operations that require root. Misuse can cause system instability. Use at your own risk. The developers are not responsible for any damage to your device.
+### Versioning
+
+- `versionCode` is derived deterministically as `1000 + git commit count`, ensuring monotonic upgrades across machines and CI.
+- `versionName` defaults to `<baseVersion>-dev.<shortSha>` (with `-dirty` appended when the working tree has uncommitted changes), or an explicit `-PversionName` / `VERSION_NAME` override.
+- For signed release builds on Windows (reads credentials from untracked `keystore/signing.env` and verifies the APK certificate fingerprint):
+  ```powershell
+  .\scripts\build-release.ps1 -Mode Beta -VersionName 1.3.0-beta.1
+  .\scripts\build-release.ps1 -Mode Release -VersionName 1.3.0   # requires clean worktree and tag v1.3.0
+  ```
+
+## License & Attribution
+
+MIT License. Copyright (c) 2026 rodrig20, with modifications Copyright (c) 2026 pyjim520. See [LICENSE](LICENSE).
+
+## Disclaimer
+
+ISOdroid performs low-level USB gadget operations with root privileges. Compatibility varies by kernel and vendor ROM. Use at your own risk.
