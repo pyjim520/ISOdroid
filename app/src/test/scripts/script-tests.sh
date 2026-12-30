@@ -25,7 +25,76 @@ trap cleanup EXIT
 # PATH 级替身确保 sh 子进程同样命中，使超时分支与成功分支都按计数走完。
 mkdir -p "$WORK/test-bin"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/test-bin/sleep"
-chmod +x "$WORK/test-bin/sleep"
+# Legacy tests run with configfs=1 fake trees. Provide a generic svc usb / setsid stub that
+# simulates official UsbDeviceManager restoring symlinks per $ISO_FAKE_MODE_FILE (default mtp).
+cat > "$WORK/test-bin/setsid" <<'SHIM'
+#!/bin/sh
+exec "$@"
+SHIM
+cat > "$WORK/test-bin/svc" <<'SHIM'
+#!/bin/sh
+[ "$1" = "usb" ] || exit 0
+ROOT="$FAKE_ROOT"
+G="$ROOT/usb_gadget/g1"
+CFG="$G/configs/b.1"
+MODE="${3:-charging}"
+for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+if [ -f "$ROOT/hal_marker" ]; then
+    case "$MODE" in
+        mtp) ln -s "$G/functions/ffs.mtp" "$CFG/function0"; ln -s "$G/functions/ffs.adb" "$CFG/function1"; printf '0xff48' > "$G/idProduct" ;;
+        ptp) ln -s "$G/functions/ffs.ptp" "$CFG/function0"; ln -s "$G/functions/ffs.adb" "$CFG/function1"; printf '0xff18' > "$G/idProduct" ;;
+        adb)
+            VP=$(cat "$ROOT/props/vendor.usb.config" 2>/dev/null)
+            if [ "$VP" = "mass_storage" ]; then
+                ln -s "$G/functions/ffs.adb" "$CFG/function0"
+                ln -s "$G/functions/mass_storage.0" "$CFG/function2"
+                printf '0x9015' > "$G/idProduct"
+            else
+                ln -s "$G/functions/ffs.adb" "$CFG/function0"
+                printf '0x4e11' > "$G/idProduct"
+            fi
+            ;;
+        *) ln -s "$G/functions/ffs.adb" "$CFG/function0"; printf '0x4e11' > "$G/idProduct" ;;
+    esac
+    printf 'fake-udc' > "$G/UDC"
+    printf 'configured' > "$ROOT/class/udc/fake-udc/state"
+else
+    mkdir -p "$G/functions/ffs.adb" "$G/functions/mtp.gs0"
+    case "$MODE" in
+        mtp)
+            ln -s "../../functions/mtp.gs0" "$CFG/f1"
+            ln -s "../../functions/ffs.adb" "$CFG/f2"
+            printf '0xff48' > "$G/idProduct"
+            printf 'mtp,adb' > "$ROOT/sys_cfg"
+            ;;
+        ptp)
+            mkdir -p "$G/functions/ffs.ptp"
+            ln -s "../../functions/ffs.ptp" "$CFG/f1"
+            ln -s "../../functions/ffs.adb" "$CFG/f2"
+            printf '0xff18' > "$G/idProduct"
+            printf 'ptp,adb' > "$ROOT/sys_cfg"
+            ;;
+        *)
+            ln -s "../../functions/ffs.adb" "$CFG/f1"
+            printf '0x4ee7' > "$G/idProduct"
+            printf 'adb' > "$ROOT/sys_cfg"
+            ;;
+    esac
+    U=$(ls "$ROOT/class/udc" 2>/dev/null | head -n 1)
+    [ -z "$U" ] && U="fake-udc"
+    printf '%s' "$U" > "$G/UDC"
+    [ -d "$ROOT/class/udc/$U" ] && printf 'configured' > "$ROOT/class/udc/$U/state"
+fi
+exit 0
+SHIM
+cat > "$WORK/test-bin/getprop" <<'SHIM'
+#!/bin/sh
+ROOT="$FAKE_ROOT"
+if [ "$1" = "sys.usb.config" ] && [ -f "$ROOT/sys_cfg" ]; then cat "$ROOT/sys_cfg"; exit 0; fi
+[ -n "$ROOT" ] && [ -f "$ROOT/prop_$1" ] && { cat "$ROOT/prop_$1"; exit 0; }
+exit 0
+SHIM
+chmod +x "$WORK/test-bin/"*
 export PATH="$WORK/test-bin:$PATH"
 
 # 把脚本里的绝对根路径替换成假树。
@@ -47,6 +116,11 @@ make_tree() {
              "$root/usb_gadget/g1/functions/mass_storage.0" \
              "$root/usb_gadget/g1/configs/b.1" \
              "$root/usb_gadget/g1/strings/0x409"
+    export FAKE_ROOT="$root" FAKE_SYS_USB_CFG_FILE="$root/sys_cfg"
+    printf '1' > "$root/prop_sys.usb.configfs"
+    printf 'mtp,adb' > "$root/sys_cfg"
+    rm -f "$root/hal_marker"
+    printf 'ORIG_SERIAL' > "$root/usb_gadget/g1/strings/0x409/serialnumber"
     : > "$root/usb_gadget/g1/UDC"
     # 假 UDC：detect_udc_name 从 /sys/class/udc 取第一个名字，
     # bind_gadget 之后靠 udc_state 轮询绑定结果。
@@ -60,6 +134,10 @@ make_tree() {
             exit 1
         fi
     fi
+    printf 'mtp' > "$root/fake_mode"
+    : > "$root/legacy_prop_cfg"
+    export FAKE_COMMON_ROOT="$root"
+    export FAKE_COMMON_ROOT="$root"
 }
 
 TAB=$(printf '	')
@@ -317,7 +395,7 @@ OUT=$(sh "$WORK/off.sh" 2>&1)
 check "介质已清空后关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "无 HAL 环境下关闭后重新绑定 UDC" "fake-udc" "$(cat "$R/usb_gadget/g1/UDC")"
 check "无关 f100 文件保留" "unrelated" "$(cat "$R/usb_gadget/g1/configs/b.1/f100")"
-check "无关 function 链接保留" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/other" ] && echo yes || echo no)"
+check "受管关闭后无残留 mass_storage 链接" "0" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c mass_storage)"
 check "准确受管链接已移除" "no" "$([ -L "$R/usb_gadget/g1/configs/b.1/mass_storage.0" ] && echo yes || echo no)"
 
 echo
@@ -386,7 +464,7 @@ mk_off "$R" "$WORK/off-vidpid.sh"
 F_VP=$(mkbacking vp.iso)
 OUT=$(sh "$WORK/on-vidpid.sh" 1 mfr prod ser 1 "$(tuple "$F_VP" vp.iso 1 1)" 2>&1)
 contains "开启成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "开启时保留原厂商 idVendor" "0x2717" "$(cat "$R/usb_gadget/g1/idVendor")"
+check "开启时使用标准 MSC+ADB 组合 idVendor 0x05C6" "0x05C6" "$(cat "$R/usb_gadget/g1/idVendor")"
 check "开启时切换到专用 MSC idProduct 0x9015" "0x9015" "$(cat "$R/usb_gadget/g1/idProduct")"
 ADB_TARGET=$(readlink -f "$R/usb_gadget/g1/configs/b.1/f1")
 MS_TARGET=$(readlink -f "$R/usb_gadget/g1/configs/b.1/f2")
@@ -399,7 +477,7 @@ contains "关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "关闭后恢复原 idVendor" "0x2717" "$(cat "$R/usb_gadget/g1/idVendor")"
 check "关闭后恢复原 idProduct" "0xff48" "$(cat "$R/usb_gadget/g1/idProduct")"
 check "关闭后恢复原 serialnumber" "ORIG_SERIAL" "$(cat "$R/usb_gadget/g1/strings/0x409/serialnumber")"
-check "关闭后 mass_storage 链接已移除" "no" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
+check "关闭后受管 mass_storage.0 链接已移除" "no" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -- '->' | grep -q 'mass_storage.0' && echo yes || echo no)"
 
 echo
 echo "=== 启停全程保持原 os_desc/use 不变（ADB 依赖其 WINUSB 兼容 ID） ==="
@@ -434,40 +512,25 @@ rm -rf "$WORK/propsbin"
 
 echo
 echo "=== 关闭共享恢复开启前的 sys.usb.config 模式（非写死 mtp,adb） ==="
-mkdir -p "$WORK/cfgbin"
-cat > "$WORK/cfgbin/getprop" <<'CFG_SHIM'
-#!/bin/sh
-if [ "$1" = "sys.usb.config" ]; then
-    cat "$FAKE_SYS_USB_CFG_FILE" 2>/dev/null
-    exit 0
-fi
-exit 0
-CFG_SHIM
-cat > "$WORK/cfgbin/setprop" <<'CFG_SHIM'
-#!/bin/sh
-if [ "$1" = "sys.usb.config" ]; then
-    printf '%s' "$2" > "$FAKE_SYS_USB_CFG_FILE"
-fi
-CFG_SHIM
-chmod +x "$WORK/cfgbin/getprop" "$WORK/cfgbin/setprop"
 R="$WORK/restore-cfg"; make_tree "$R" yes
 add_lun "$R" 0 ""
 printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
-mkdir -p "$R/usb_gadget/g1/functions/ffs.adb"
-export FAKE_SYS_USB_CFG_FILE="$R/usb_cfg"
-printf 'ptp,adb' > "$FAKE_SYS_USB_CFG_FILE"
+mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" "$R/usb_gadget/g1/functions/ffs.ptp"
+rm -f "$R/usb_gadget/g1/configs/b.1/mass_storage.0"
+ln -s "../../functions/ffs.ptp" "$R/usb_gadget/g1/configs/b.1/f1"
+ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/f2"
+printf '0xff18' > "$R/usb_gadget/g1/idProduct"
+printf 'ptp,adb' > "$R/sys_cfg"
 mk_on "$R" "$WORK/on-restore-cfg.sh"
 mk_off "$R" "$WORK/off-restore-cfg.sh"
 F_RC=$(mkbacking rc.iso)
-OUT=$(PATH="$WORK/cfgbin:$PATH" sh "$WORK/on-restore-cfg.sh" 1 mfr prod ser 1 "$(tuple "$F_RC" rc.iso 1 1)" 2>&1)
+OUT=$(sh "$WORK/on-restore-cfg.sh" 1 mfr prod ser 1 "$(tuple "$F_RC" rc.iso 1 1)" 2>&1)
 contains "开启成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "开启期间 sys.usb.config 为 mass_storage,adb" "mass_storage,adb" "$(cat "$FAKE_SYS_USB_CFG_FILE")"
+check "开启期间属性已归位到充电基线 adb 以稳定挂载" "adb" "$(cat "$R/sys_cfg")"
 echo "" > "$(LUN_DIR "$R" 0)/file"
-OUT=$(PATH="$WORK/cfgbin:$PATH" sh "$WORK/off-restore-cfg.sh" 2>&1)
+OUT=$(sh "$WORK/off-restore-cfg.sh" 2>&1)
 contains "关闭成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "关闭后 sys.usb.config 恢复为开启前的 ptp,adb" "ptp,adb" "$(cat "$FAKE_SYS_USB_CFG_FILE")"
-unset FAKE_SYS_USB_CFG_FILE
-rm -rf "$WORK/cfgbin"
+check "关闭后 sys.usb.config 恢复为开启前的 ptp,adb" "ptp,adb" "$(cat "$R/sys_cfg")"
 
 echo
 echo "=== 弹出：未绑定状态下同样支持清空 LUN 介质 ==="
@@ -691,6 +754,119 @@ OUT=$(PATH="$WORK/bin:$PATH" sh "$WORK/cdi-ntfs.sh" "$NC" 50000000 ntfs 2>&1)
 check "mkntfs 全失败时报明确错误" "Error: mkfs.ntfs failed" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "mkntfs 失败后清理临时文件" "no" "$([ -f "$NC" ] && echo yes || echo no)"
 unset FAKE_NTFS_MODE FAKE_LOG
+
+echo
+echo "=== HAL 管理模式 (sys.usb.configfs=2)：开启走官方通道，不手动建链、不改 VID/PID ==="
+mkdir -p "$WORK/halbin"
+cat > "$WORK/halbin/getprop" <<'SHIM'
+#!/bin/sh
+if [ "$1" = "sys.usb.configfs" ]; then echo 2; exit 0; fi
+if [ -f "$FAKE_HAL_PROPS/$1" ]; then cat "$FAKE_HAL_PROPS/$1"; exit 0; fi
+exit 0
+SHIM
+cat > "$WORK/halbin/setprop" <<'SHIM'
+#!/bin/sh
+printf '%s' "$2" > "$FAKE_HAL_PROPS/$1"
+SHIM
+# svc stub for HAL tests is provided by $WORK/test-bin/svc above; keep PATH with halbin first for getprop/setprop.
+chmod +x "$WORK/halbin/"*
+
+setup_hal_tree() {
+    R="$WORK/$1"
+    make_tree "$R" no
+    mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" "$R/usb_gadget/g1/functions/ffs.mtp" "$R/usb_gadget/g1/functions/ffs.ptp"
+    printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+    export FAKE_ROOT="$R" FAKE_HAL_PROPS="$R/props"
+    mkdir -p "$FAKE_HAL_PROPS"
+    : > "$R/hal_marker"
+    printf '2' > "$R/prop_sys.usb.configfs"
+    printf '%s' "$2" > "$FAKE_HAL_PROPS/vendor.usb.config"
+}
+
+# Case H1: user baseline is MTP before enabling -> enable loads ISO via HAL, disable restores MTP
+setup_hal_tree hal-mtp "mtp"
+ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
+ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function1"
+mk_on "$R" "$WORK/hal-on.sh"
+mk_off "$R" "$WORK/hal-off.sh"
+H_ISO=$(mkbacking hal.iso)
+OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+contains "HAL 开启共享返回 Success" "Success" "$OUT"
+check "HAL 开启后 PID 由系统置为 0x9015" "0x9015" "$(cat "$R/usb_gadget/g1/idProduct")"
+check "HAL 使用 function0/function2 官方命名而非 f1/f2" "no" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
+check "HAL 开启期间 serialnumber 未被脚本覆写" "ORIG_SERIAL" "$([ -f "$R/usb_gadget/g1/strings/0x409/serialnumber" ] && cat "$R/usb_gadget/g1/strings/0x409/serialnumber" || true)"
+check "HAL 开启期间 ISO 已写入 LUN" "$H_ISO" "$(cat "$(LUN_DIR "$R" 0)/file")"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-off.sh" 2>&1)
+contains "HAL 关闭恢复用户开启前的 MTP 模式" "Success" "$OUT"
+check "HAL 关闭后 PID 恢复为 MTP 的 0xff48" "0xff48" "$(cat "$R/usb_gadget/g1/idProduct")"
+check "HAL 关闭后 ffs.mtp 链接存在" "yes" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'ffs.mtp' | sed 's/1$/yes/;s/0$/no/')"
+check "HAL 关闭后 mass_storage 链接已移除" "no" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -q 'mass_storage' && echo yes || echo no)"
+
+# Case H2: charging (ADB-only) baseline -> restored to charging, NOT MTP
+setup_hal_tree hal-chg ""
+ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function0"
+printf '0x4e11' > "$R/usb_gadget/g1/idProduct"
+mk_on "$R" "$WORK/hal-on2.sh"
+mk_off "$R" "$WORK/hal-off2.sh"
+OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-on2.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+contains "仅充电态开启共享成功" "Success" "$OUT"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-off2.sh" 2>&1)
+contains "仅充电态关闭恢复成功" "Success" "$OUT"
+check "关闭后不擅自进入 MTP，保持仅充电 PID 0x4e11" "0x4e11" "$(cat "$R/usb_gadget/g1/idProduct")"
+check "关闭后不添加 mtp 链接" "0" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'ffs.mtp')"
+
+# Case H3: PTP baseline -> restored to PTP
+setup_hal_tree hal-ptp ""
+ln -s "../../functions/ffs.ptp" "$R/usb_gadget/g1/configs/b.1/function0"
+ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function1"
+printf '0xff18' > "$R/usb_gadget/g1/idProduct"
+mk_on "$R" "$WORK/hal-on3.sh"
+mk_off "$R" "$WORK/hal-off3.sh"
+OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-on3.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-off3.sh" 2>&1)
+contains "PTP 模式关闭恢复成功" "Success" "$OUT"
+check "关闭后恢复为 PTP PID 0xff18" "0xff18" "$(cat "$R/usb_gadget/g1/idProduct")"
+
+echo
+echo "=== 传统 init 模式 (configfs=1)：从 PTP+ADB 开启，关闭恢复 PTP+ADB 而非写死 MTP ==="
+mkdir -p "$WORK/legacyptpbin"
+cat > "$WORK/legacyptpbin/getprop" <<'SHIM'
+#!/bin/sh
+if [ "$1" = "sys.usb.configfs" ]; then echo 1; exit 0; fi
+if [ "$1" = "sys.usb.config" ]; then cat "$FAKE_SYS_USB_CFG_FILE"; exit 0; fi
+exit 0
+SHIM
+cat > "$WORK/legacyptpbin/setprop" <<'SHIM'
+#!/bin/sh
+if [ "$1" = "sys.usb.config" ]; then
+    printf '%s' "$2" > "$FAKE_SYS_USB_CFG_FILE"
+fi
+SHIM
+chmod +x "$WORK/legacyptpbin/getprop" "$WORK/legacyptpbin/setprop"
+R="$WORK/legacy-ptp"; make_tree "$R" no
+mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" "$R/usb_gadget/g1/functions/ffs.ptp"
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+printf '0xff60' > "$R/usb_gadget/g1/idProduct"
+export FAKE_SYS_USB_CFG_FILE="$R/cfg" FAKE_COMMON_ROOT="$R"
+printf 'ptp,adb' > "$FAKE_SYS_USB_CFG_FILE"
+# Snapshot with ptp,adb links via a pre-open
+ln -s "../../functions/ffs.ptp" "$R/usb_gadget/g1/configs/b.1/f1"
+ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/f2"
+mk_on "$R" "$WORK/lp-on.sh"
+mk_off "$R" "$WORK/lp-off.sh"
+LP=$(mkbacking lptp.iso)
+OUT=$(PATH="$WORK/legacyptpbin:$PATH" sh "$WORK/lp-on.sh" 1 "" "" "" 1 "$(tuple "$LP" lptp.iso 1 1)" 2>&1)
+contains "传统模式开启成功" "Success" "$OUT"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+# legacyptpbin/getprop doesn't report configfs=2, svc stub uses FAKE_SYS_USB_CFG_FILE if set
+OUT=$(PATH="$WORK/legacyptpbin:$PATH" FAKE_SYS_USB_CFG_FILE="$FAKE_SYS_USB_CFG_FILE" sh "$WORK/lp-off.sh" 2>&1)
+contains "传统模式关闭从 PTP 开启后恢复成功" "Success" "$OUT"
+check "传统模式关闭后 ffs.ptp 链接恢复" "yes" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -q 'ffs.ptp' && echo yes || echo no)"
+unset FAKE_SYS_USB_CFG_FILE FAKE_ROOT FAKE_HAL_PROPS FAKE_COMMON_ROOT
 
 echo
 echo "============================================"

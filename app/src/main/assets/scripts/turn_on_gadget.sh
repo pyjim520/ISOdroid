@@ -82,20 +82,24 @@ if [ "$(getprop ro.boot.ramdump 2>/dev/null)" = "enable" ] && command -v resetpr
 fi
 
 save_usb_state
+HAL_MODE=$(usb_hal_mode)
 
 # Remove only our mass_storage link (keep adb/ffs links intact).
-for l in "$CONFIG_PATH"/*; do
-    if [ -L "$l" ]; then
-        T=$(readlink "$l" 2>/dev/null)
-        case "$T" in
-            *mass_storage*) rm "$l" 2>/dev/null || true ;;
-        esac
-    fi
-done
-rm -f "$CONFIG_PATH/f100" 2>/dev/null || true
+# Under USB Gadget HAL (sys.usb.configfs=2), HAL owns all config symlinks; never touch them manually.
+if [ "$HAL_MODE" != "hal" ]; then
+    for l in "$CONFIG_PATH"/*; do
+        if [ -L "$l" ]; then
+            T=$(readlink "$l" 2>/dev/null)
+            case "$T" in
+                *mass_storage*) rm "$l" 2>/dev/null || true ;;
+            esac
+        fi
+    done
+    rm -f "$CONFIG_PATH/f100" 2>/dev/null || true
+fi
 
 # USB identity: every enable writes all three values; blank fields restore Android defaults from ro.product.* / ro.serialno.
-# This avoids stale custom values and makes a new serial show up as a new host device.
+# Under HAL mode string descriptors are owned by the HAL; keep them untouched to avoid desyncing HAL state.
 mkdir -p "$G_DIR/strings/0x409" 2>/dev/null || true
 if [ -n "$USB_MANUFACTURER" ]; then
     ID_MANUFACTURER=$USB_MANUFACTURER
@@ -121,14 +125,16 @@ else
         ID_SERIAL=$(getprop ro.boot.serialno 2>/dev/null)
     fi
 fi
-if [ -n "$ID_MANUFACTURER" ]; then
-    printf '%s' "$ID_MANUFACTURER" | cut -c1-64 > "$G_DIR/strings/0x409/manufacturer" 2>/dev/null || true
-fi
-if [ -n "$ID_PRODUCT" ]; then
-    printf '%s' "$ID_PRODUCT" | cut -c1-64 > "$G_DIR/strings/0x409/product" 2>/dev/null || true
-fi
-if [ -n "$ID_SERIAL" ]; then
-    printf '%s' "$ID_SERIAL" | cut -c1-64 > "$G_DIR/strings/0x409/serialnumber" 2>/dev/null || true
+if [ "$HAL_MODE" != "hal" ]; then
+    if [ -n "$ID_MANUFACTURER" ]; then
+        printf '%s' "$ID_MANUFACTURER" | cut -c1-64 > "$G_DIR/strings/0x409/manufacturer" 2>/dev/null || true
+    fi
+    if [ -n "$ID_PRODUCT" ]; then
+        printf '%s' "$ID_PRODUCT" | cut -c1-64 > "$G_DIR/strings/0x409/product" 2>/dev/null || true
+    fi
+    if [ -n "$ID_SERIAL" ]; then
+        printf '%s' "$ID_SERIAL" | cut -c1-64 > "$G_DIR/strings/0x409/serialnumber" 2>/dev/null || true
+    fi
 fi
 
 # Pre-create empty LUNs before bind to avoid EBUSY on stock kernels
@@ -242,62 +248,134 @@ while [ $i -le 31 ]; do
     i=$((i + 1))
 done
 
-# 优先走系统原生 init 属性规则 sys.usb.config=mass_storage,adb：由 init 在受管上下文里
-# 一次性清理旧链接、按 f1=ADB / f2=mass_storage 建链接、写 MSC+ADB VID/PID 并绑定 UDC，
-# 不会停掉 adbd。仅在 init 未处理该配置时回退到手动链接方式。
-switch_usb_config() {
-    TARGET=$1
-    CUR=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
-    if [ "$CUR" = "$TARGET" ]; then
-        # Android init 仅在属性值变化时触发规则；切到 adb 再切回同样保持 adbd 运行。
-        setprop sys.usb.config adb 2>/dev/null || true
+# Switch topology according to who manages USB on this ROM.
+if [ "$HAL_MODE" = "hal" ]; then
+    # USB Gadget HAL V2 (sys.usb.configfs=2): delegate all topology to UsbDeviceManager + HAL.
+    hal_request_sharing() {
+        setprop vendor.usb.config mass_storage 2>/dev/null || true
+        hal_svc_usb adb || true
+    }
+    hal_sharing_ok() {
+        gadget_is_bound && our_link_present
+    }
+
+    hal_request_sharing
+    TENTHS=60
+    while [ "$TENTHS" -gt 0 ]; do
+        hal_sharing_ok && break
         sleep 0.2 2>/dev/null || sleep 1
+        TENTHS=$((TENTHS - 1))
+    done
+    if ! hal_sharing_ok; then
+        sleep 1 2>/dev/null || true
+        hal_request_sharing
+        TENTHS=40
+        while [ "$TENTHS" -gt 0 ]; do
+            hal_sharing_ok && break
+            sleep 0.2 2>/dev/null || sleep 1
+            TENTHS=$((TENTHS - 1))
+        done
     fi
-    setprop sys.usb.config "$TARGET" 2>/dev/null || true
+
+    await_live_gadget 10
+    RC=$?
+    if hal_sharing_ok; then
+        if [ "$RC" -eq 2 ]; then
+            echo "Success:waiting-host"
+        else
+            echo "Success"
+        fi
+        exit 0
+    fi
+
+    gadget_dump_state
+    cleanup_all_luns "$MAX_DEVICES"
+    # Restore user's previous base mode since enable failed.
+    restore_user_usb_mode || true
+    echo "Error: Could not enable USB sharing through system USB service"
+    exit 1
+fi
+
+# Legacy mode (sys.usb.configfs=1). UsbDeviceManager restores its last mCurrentFunctions
+# whenever USB disconnects (AOSP UsbHandlerLegacy MSG_UPDATE_STATE -> setEnabledFunctions).
+# If it is holding MTP/PTP, rewriting sys.usb.config or unbinding UDC triggers that restore
+# and overwrites mass_storage. Align UsbDeviceManager to the charging baseline first via the
+# official service, then compose f1=ADB + f2=mass_storage atomically while unbound.
+PRE_BASE=$(saved_hal_base_mode)
+charging_prop_settled() {
+    local C
+    C=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+    case "$C" in mtp|mtp,*|ptp|ptp,*|""|none) return 1 ;; esac
+    [ "$(getprop sys.usb.ffs.ready 2>/dev/null | tr -d '\r\n')" = "1" ]
 }
 
-switch_usb_config mass_storage,adb
-sleep 0.3 2>/dev/null || sleep 1
+if [ "$PRE_BASE" != "charging" ] || ! charging_prop_settled; then
+    hal_svc_usb ""
+    TENTHS=60
+    while [ "$TENTHS" -gt 0 ]; do
+        if charging_prop_settled; then
+            # Allow pending init property triggers from the adbd restart to finish.
+            sleep 1.5 2>/dev/null || sleep 1
+            charging_prop_settled && break
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+        TENTHS=$((TENTHS - 1))
+    done
+fi
 
 manual_relink() {
     echo "" > "$UDC_FILE" 2>/dev/null || true
-    poll_until_success 5 gadget_is_unbound || return 1
+    poll_until_success 15 gadget_is_unbound || return 1
     for l in "$CONFIG_PATH"/*; do
         [ -L "$l" ] && rm -f "$l" 2>/dev/null || true
     done
     for adb_func in "$G_DIR/functions/ffs.adb" "$G_DIR/functions/adb"; do
         if [ -d "$adb_func" ]; then
-            ln -s "$adb_func" "$CONFIG_PATH/f1" 2>/dev/null || true
+            ln -s "$adb_func" "$CONFIG_PATH/f1" 2>/dev/null || return 1
             break
         fi
     done
     ln -s "$FUNC_PATH" "$CONFIG_PATH/f2" 2>/dev/null || return 1
     our_link_present || return 1
     apply_sharing_usb_ids
-    return 0
+    B=0
+    while [ "$B" -lt 5 ]; do
+        if bind_gadget; then
+            # Hold briefly to confirm no queued init rule removes the mass_storage link.
+            if poll_until_success 15 legacy_link_stable; then
+                sleep 1.5 2>/dev/null || sleep 1
+                legacy_link_stable && return 0
+            fi
+        fi
+        B=$((B + 1))
+        echo "" > "$UDC_FILE" 2>/dev/null || true
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    return 1
 }
 
-if our_link_present && gadget_is_bound; then
-    :
-else
-    # Fallback for ROMs without a native mass_storage,adb init rule: link manually in an unbound window.
-    if ! manual_relink; then
-        sleep 0.2 2>/dev/null || sleep 1
-        if ! manual_relink; then
-            restore_usb_state
-            cleanup_all_luns "$MAX_DEVICES"
-            gadget_dump_state
-            echo "Error: Could not link mass_storage into $CONFIG_PATH (toggle off and retry)"
-            exit 1
-        fi
+legacy_link_stable() {
+    gadget_is_bound && our_link_present
+}
+
+ATTEMPT=0
+LEGACY_OK=0
+while [ "$ATTEMPT" -lt 3 ]; do
+    ATTEMPT=$((ATTEMPT + 1))
+    if manual_relink && poll_until_success 15 legacy_link_stable; then
+        LEGACY_OK=1
+        break
     fi
-    if ! bind_gadget; then
-        restore_usb_state
-        cleanup_all_luns "$MAX_DEVICES"
-        gadget_dump_state
-        echo "Error: Could not bind USB controller (toggle off and retry)"
-        exit 1
-    fi
+    sleep 0.3 2>/dev/null || sleep 1
+done
+
+if [ "$LEGACY_OK" != "1" ]; then
+    # Keep composition consistent if manual composition failed: restore charging config via service.
+    cleanup_all_luns "$MAX_DEVICES"
+    hal_svc_usb "" || true
+    gadget_dump_state
+    echo "Error: Could not enable USB sharing on legacy USB stack"
+    exit 1
 fi
 
 # Wait briefly for host configuration; an unplugged cable must not block the toggle.

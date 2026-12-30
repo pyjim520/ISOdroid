@@ -108,6 +108,48 @@ fi
 exit 0
 SHIM
 
+    cat > "$WORK/bin/setsid" <<'SHIM'
+#!/usr/bin/env bash
+exec "$@"
+SHIM
+
+    cat > "$WORK/bin/svc" <<'SHIM'
+#!/usr/bin/env bash
+# Simulate official UsbDeviceManager.setEnabledFunctions for legacy (configfs=1) models:
+# it tears down current symlinks and composes links for the requested mode, then binds UDC.
+[ "$1" = "usb" ] || exit 0
+G="$FAKE_ROOT/usb_gadget/g1"
+CFG="$G/configs/b.1"
+# Official HAL tears down UDC binding before recomposing symlinks (ln shim rejects symlink while UDC non-empty).
+: > "$G/UDC"
+for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+MODE="${3:-charging}"
+case "$MODE" in
+    mtp)
+        printf 'mtp,adb' > "$FAKE_ROOT/prop_sys.usb.config"
+        printf 'mtp,adb' > "$FAKE_ROOT/prop_sys.usb.state"
+        printf '1' > "$FAKE_ROOT/prop_sys.usb.ffs.ready"
+        printf '1' > "$FAKE_ROOT/adbd_running"
+        printf '0x2717' > "$G/idVendor"
+        printf '0xff48' > "$G/idProduct"
+        ;;
+    ptp)
+        printf 'ptp,adb' > "$FAKE_ROOT/prop_sys.usb.config"
+        printf 'ptp,adb' > "$FAKE_ROOT/prop_sys.usb.state"
+        printf '1' > "$FAKE_ROOT/adbd_running"
+        printf '0x2717' > "$G/idVendor"
+        printf '0xff18' > "$G/idProduct"
+        ;;
+    *)
+        printf 'adb' > "$FAKE_ROOT/prop_sys.usb.config"
+        printf 'adb' > "$FAKE_ROOT/prop_sys.usb.state"
+        ;;
+esac
+"$FAKE_ROOT/sim_config_links.sh" "$(cat "$FAKE_ROOT/prop_sys.usb.config")"
+printf 'configured' > "$FAKE_ROOT/class/udc/a600000.dwc3/state"
+exit 0
+SHIM
+
     chmod +x "$WORK/bin/"*
 }
 

@@ -12,6 +12,159 @@
 # - Protocol status is parsed from the LAST non-empty stdout line; RootManager
 #   captures stdout and stderr separately, and stderr is diagnostics only.
 
+# Detect who owns USB topology configuration on this device:
+#   "hal"    -> sys.usb.configfs=2 (USB Gadget HAL V2 manages links and VID/PID)
+#   "legacy" -> otherwise (init property rules in init.usb.configfs.rc)
+usb_hal_mode() {
+    case "$(getprop sys.usb.configfs 2>/dev/null | tr -d '\r\n')" in
+        2) echo "hal" ;;
+        *) echo "legacy" ;;
+    esac
+}
+
+# Detect the user's non-mass_storage function baseline. Prefer live non-mass_storage symlinks
+# (the topology currently applied to the gadget); fall back to sys.usb.config when no mtp/ptp
+# symlink is present.
+detect_base_function_mode() {
+    local CFG l L OUT
+    OUT=""
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        L=$(readlink "$l" 2>/dev/null || true)
+        case "$L" in
+            */functions/mtp.gs0|*/functions/ffs.mtp) echo "mtp"; return 0 ;;
+            */functions/ptp.gs1|*/functions/ffs.ptp) OUT="ptp" ;;
+        esac
+    done
+    if [ -n "$OUT" ]; then
+        echo "$OUT"
+        return 0
+    fi
+    CFG=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+    case "$CFG" in
+        mtp|mtp,adb) echo "mtp"; return 0 ;;
+        ptp|ptp,adb) echo "ptp"; return 0 ;;
+    esac
+    echo "charging"
+}
+
+# Fire an official USB service call in a detached session so an adbd restart does not
+# kill this caller's process group. The request is dispatched to system_server (UsbDeviceManager),
+# which completes the switch even if the short-lived svc process is terminated mid-call.
+hal_svc_usb() {
+    local TARGET="$1"
+    local SCRIPT="/data/local/tmp/.isodroid_svc_$$.sh"
+    rm -f "$SCRIPT" 2>/dev/null || true
+    if [ -n "$TARGET" ]; then
+        printf '#!/system/bin/sh\nsvc usb setFunctions %s\n' "$TARGET" > "$SCRIPT"
+    else
+        printf '#!/system/bin/sh\nsvc usb setFunctions\n' > "$SCRIPT"
+    fi
+    chmod 755 "$SCRIPT" 2>/dev/null || true
+    setsid sh -c 'sh "$1"; rm -f "$1"' _ "$SCRIPT" </dev/null >/dev/null 2>&1 &
+    # Allow app_process time to start and dispatch the binder call before cleanup removes the script.
+    sleep 1 2>/dev/null || sleep 1
+    return 0
+}
+
+# Restore the user's pre-sharing USB base mode through the official UsbDeviceManager service
+# (svc usb). Going through UsbDeviceManager updates its mCurrentFunctions state, which is the
+# ONLY trigger that starts MtpService and broadcasts USB_STATE to the system and the host.
+restore_user_usb_mode() {
+    local VEND PROP_MODE TRY
+    VEND=$(saved_vendor_usb_prop)
+    PROP_MODE=$(saved_hal_base_mode)
+
+    case "$PROP_MODE" in
+        mtp) TRY=mtp ;;
+        ptp) TRY=ptp ;;
+        *) TRY=charging ;;
+    esac
+
+    local N=0
+    while [ "$N" -lt 2 ]; do
+        if [ "$(usb_hal_mode)" = "hal" ] && [ -n "$VEND" ] && [ "$N" -eq 0 ]; then
+            setprop vendor.usb.config "$VEND" 2>/dev/null || true
+        else
+            setprop vendor.usb.config '' 2>/dev/null || true
+        fi
+        case "$TRY" in
+            mtp) hal_svc_usb mtp || true ;;
+            ptp) hal_svc_usb ptp || true ;;
+            *) hal_svc_usb "" || true ;;
+        esac
+
+        TENTHS=50
+        while [ "$TENTHS" -gt 0 ]; do
+            if gadget_is_bound && ! our_link_present && base_topology_ok "$PROP_MODE"; then
+                cleanup_stale_ms_links_for_charging
+                restore_saved_strings
+                rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
+                return 0
+            fi
+            sleep 0.2 2>/dev/null || sleep 1
+            TENTHS=$((TENTHS - 1))
+        done
+        N=$((N + 1))
+    done
+    return 1
+}
+
+# On legacy ROMs where charging maps to sys.usb.config=adb, init links ffs.adb without
+# removing other links. Once in the charging baseline, drop any stray mass_storage links.
+cleanup_stale_ms_links_for_charging() {
+    local l T BF A B KV KP
+    [ -n "${CONFIG_PATH:-}" ] || return 0
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        T=$(readlink "$l" 2>/dev/null || true)
+        case "$T" in
+            */functions/"$FUNC_NAME") rm -f "$l" 2>/dev/null || true ;;
+        esac
+    done
+    BF=$(usb_state_backup_file 2>/dev/null || true)
+    if [ -n "$BF" ] && [ -f "$BF" ]; then
+        KV=""; KP=""
+        while IFS="$(printf '\t')" read -r A B _; do
+            case "$A" in VID) KV="$B" ;; PID) KP="$B" ;; esac
+        done < "$BF"
+        [ -n "$KV" ] && echo "$KV" > "$G_DIR/idVendor" 2>/dev/null || true
+        [ -n "$KP" ] && echo "$KP" > "$G_DIR/idProduct" 2>/dev/null || true
+    fi
+}
+
+# Restore saved USB string descriptors (manufacturer / product / serialnumber) from snapshot.
+restore_saved_strings() {
+    local BF KIND A B
+    BF=$(usb_state_backup_file)
+    [ -f "$BF" ] || return 0
+    while IFS="$(printf '\t')" read -r KIND A B; do
+        [ "$KIND" = "STR" ] || continue
+        case "$A" in manufacturer|product|serialnumber)
+            printf '%s' "$B" > "$G_DIR/strings/0x409/$A" 2>/dev/null || true ;;
+        esac
+    done < "$BF"
+}
+
+# Check non-mass_storage topology matches the expected baseline mode (mtp / ptp / charging).
+base_topology_ok() {
+    local WANT="$1" l L HAS_MTP HAS_PTP
+    HAS_MTP=0; HAS_PTP=0
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        L=$(readlink "$l" 2>/dev/null || true)
+        case "$L" in
+            */functions/mtp.gs0|*/functions/ffs.mtp) HAS_MTP=1 ;;
+            */functions/ptp.gs1|*/functions/ffs.ptp) HAS_PTP=1 ;;
+        esac
+    done
+    case "$WANT" in
+        mtp) [ "$HAS_MTP" = "1" ] && [ "$HAS_PTP" = "0" ] ;;
+        ptp) [ "$HAS_PTP" = "1" ] && [ "$HAS_MTP" = "0" ] ;;
+        *) [ "$HAS_MTP" = "0" ] && [ "$HAS_PTP" = "0" ] ;;
+    esac
+}
+
 # Save the pre-sharing USB descriptor state (VID/PID and config symlinks) so
 # turn_off_gadget.sh can restore it verbatim without relying on init re-runs.
 # Stored in a regular filesystem directory: configfs forbids creating arbitrary files.
@@ -23,14 +176,24 @@ usb_state_backup_file() {
     fi
 }
 
+# Save the pre-sharing USB base mode; when vendor.usb.config is empty, also record the user's
+# pre-sharing non-mass_storage links so legacy mode restores exact topology.
 save_usb_state() {
-    local BF CUR_VID CUR_PID CUR_OSDESC FIELD VAL l L
+    local BF CUR_VID CUR_PID CUR_OSDESC FIELD VAL l L HM
     BF=$(usb_state_backup_file)
     CUR_VID=$(cat "$G_DIR/idVendor" 2>/dev/null | tr -d '\r\n')
     CUR_PID=$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n')
     CUR_OSDESC=$(cat "$G_DIR/os_desc/use" 2>/dev/null | tr -d '\r\n')
     CUR_SYS_USB_CFG=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+    HM=$(usb_hal_mode)
     printf 'VID\t%s\nPID\t%s\n' "$CUR_VID" "$CUR_PID" > "$BF" 2>/dev/null || true
+    printf 'HALMODE\t%s\n' "$HM" >> "$BF" 2>/dev/null || true
+    printf 'VMODE\t%s\n' "$(detect_base_function_mode)" >> "$BF" 2>/dev/null || true
+    if [ "$HM" = "hal" ]; then
+        CUR_VENDOR_PROP=$(getprop vendor.usb.config 2>/dev/null | tr -d '\r\n')
+        case "$CUR_VENDOR_PROP" in *[!A-Za-z0-9,._-]*|none) CUR_VENDOR_PROP="" ;; esac
+        printf 'VENDPROP\t%s\n' "$CUR_VENDOR_PROP" >> "$BF" 2>/dev/null || true
+    fi
     case "$CUR_OSDESC" in 0|1) printf 'OSDESC\t%s\n' "$CUR_OSDESC" >> "$BF" 2>/dev/null || true ;; esac
     case "$CUR_SYS_USB_CFG" in *[!A-Za-z0-9,._-]*|"") ;; *) printf 'CFG\t%s\n' "$CUR_SYS_USB_CFG" >> "$BF" 2>/dev/null || true ;; esac
     for FIELD in manufacturer product serialnumber; do
@@ -75,6 +238,29 @@ restore_usb_state() {
     fi
 }
 
+# Return the user baseline mode (mtp / ptp / charging) saved for HAL mode.
+saved_hal_base_mode() {
+    local BF
+    BF=$(usb_state_backup_file)
+    [ -f "$BF" ] || { echo "mtp"; return 0; }
+    while IFS="$(printf '\t')" read -r KIND A; do
+        if [ "$KIND" = "VMODE" ]; then
+            case "$A" in mtp|ptp|charging) echo "$A"; return 0 ;; esac
+        fi
+    done < "$BF"
+    echo "mtp"
+}
+
+# Return saved vendor.usb.config override (empty if unset).
+saved_vendor_usb_prop() {
+    local BF
+    BF=$(usb_state_backup_file)
+    [ -f "$BF" ] || return 0
+    while IFS="$(printf '\t')" read -r KIND A; do
+        [ "$KIND" = "VENDPROP" ] && { printf '%s\n' "$A"; return 0; }
+    done < "$BF"
+}
+
 # Return the sys.usb.config saved at start of sharing (empty if unavailable).
 saved_usb_config() {
     local BF
@@ -88,9 +274,10 @@ saved_usb_config() {
     done < "$BF"
 }
 
-# Select a PID distinct from the everyday MTP pair so host drivers do not
-# apply cached or PID-specific composite bindings (e.g. PID_ff48 MI_01 fixed to ADB).
+# Use Qualcomm's standard ADB+mass_storage pair (05C6:9015) so host composite drivers bind
+# ADB on interface 0 and mass storage on interface 1 without OEM MTP PID interface overrides.
 apply_sharing_usb_ids() {
+    echo "0x05C6" > "$G_DIR/idVendor" 2>/dev/null || true
     echo "0x9015" > "$G_DIR/idProduct" 2>/dev/null || true
 }
 
