@@ -15,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
@@ -117,6 +118,9 @@ fun SettingsScreen(
     val allItems by usbViewModel.diskItemRepository.diskItems.collectAsState(initial = emptyList())
     val hiddenItems = allItems.filter { it.isHidden }.sortedWith(DiskItemOrder)
     var showHiddenDialog by remember { mutableStateOf(false) }
+    var isExportingLog by remember { mutableStateOf(false) }
+    var showLogDialog by remember { mutableStateOf(false) }
+    var redactLogDirs by remember { mutableStateOf(true) }
 
     // Probe tool support whenever the format dialog opens (fast, read-only).
     LaunchedEffect(showFormatDialog) {
@@ -371,7 +375,130 @@ fun SettingsScreen(
                 }
             }
         )
-        
+        Divider()
+        PreferenceRow(
+            icon = Icons.Default.BugReport,
+            title = context.getString(R.string.title_diagnostic_log),
+            summary = context.getString(R.string.summary_diagnostic_log),
+            enabled = !isExportingLog,
+            onClick = { showLogDialog = true }
+        )
+        Divider()
+
+        if (showLogDialog) {
+            AlertDialog(
+                onDismissRequest = { if (!isExportingLog) showLogDialog = false },
+                title = { Text(context.getString(R.string.title_diagnostic_log)) },
+                text = {
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isExportingLog) { redactLogDirs = !redactLogDirs }
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = context.getString(R.string.label_redact_dirs),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = redactLogDirs,
+                                onCheckedChange = { redactLogDirs = it },
+                                enabled = !isExportingLog
+                            )
+                        }
+                        if (isExportingLog) {
+                            Text(
+                                text = context.getString(R.string.status_log_export_busy),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+                        TextButton(
+                            enabled = !isExportingLog,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                isExportingLog = true
+                                coroutineScope.launch {
+                                    try {
+                                        val rep = com.rodrig20.isodroid.util.BugReportGenerator.generate(
+                                            context, rootManager, redactLogDirs
+                                        )
+                                        com.rodrig20.isodroid.util.BugReportActions.shareZip(context, rep.zipFile)
+                                    } catch (e: Exception) {
+                                        snackbarHostState.showSnackbar(
+                                            context.getString(R.string.status_log_export_failed)
+                                        )
+                                    } finally {
+                                        isExportingLog = false
+                                    }
+                                }
+                            }
+                        ) { Text(context.getString(R.string.action_share_report)) }
+                        TextButton(
+                            enabled = !isExportingLog,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                isExportingLog = true
+                                coroutineScope.launch {
+                                    try {
+                                        val rep = com.rodrig20.isodroid.util.BugReportGenerator.generate(
+                                            context, rootManager, redactLogDirs
+                                        )
+                                        val ok = com.rodrig20.isodroid.util.BugReportActions.saveZipToDownloads(context, rep.zipFile)
+                                        if (!ok) throw IllegalStateException("save failed")
+                                        snackbarHostState.showSnackbar(
+                                            context.getString(R.string.status_log_saved_to_downloads)
+                                        )
+                                    } catch (e: Exception) {
+                                        snackbarHostState.showSnackbar(
+                                            context.getString(R.string.status_log_export_failed)
+                                        )
+                                    } finally {
+                                        isExportingLog = false
+                                    }
+                                }
+                            }
+                        ) { Text(context.getString(R.string.action_save_report)) }
+                        TextButton(
+                            enabled = !isExportingLog,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                isExportingLog = true
+                                coroutineScope.launch {
+                                    try {
+                                        val rep = com.rodrig20.isodroid.util.BugReportGenerator.generate(
+                                            context, rootManager, redactLogDirs
+                                        )
+                                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                            as android.content.ClipboardManager
+                                        cm.setPrimaryClip(android.content.ClipData.newPlainText("report", rep.summary))
+                                        snackbarHostState.showSnackbar(
+                                            context.getString(R.string.status_copied_to_clipboard)
+                                        )
+                                    } catch (e: Exception) {
+                                        snackbarHostState.showSnackbar(
+                                            context.getString(R.string.status_log_export_failed)
+                                        )
+                                    } finally {
+                                        isExportingLog = false
+                                    }
+                                }
+                            }
+                        ) { Text(context.getString(R.string.action_copy_summary)) }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isExportingLog,
+                        onClick = { showLogDialog = false }
+                    ) { Text(context.getString(R.string.action_close)) }
+                }
+            )
+        }
+        }
 
         // LUN limit editor dialog.
         if (showLunDialog) {
@@ -685,7 +812,6 @@ fun SettingsScreen(
                 }
             )
         }
-    }
 }
 
 /**

@@ -532,6 +532,20 @@ class RootManager(context: Context) {
     }
 
     /**
+     * Runs the read-only diagnostic snapshot script and returns its full stdout.
+     * Does not modify USB state, properties, or configfs entries.
+     */
+    suspend fun collectBugReportSnapshot(): String {
+        if (!isRooted) return "(root not available)"
+        return try {
+            val r = runScriptAsRoot("collect_bug_report.sh")
+            r.stdout.ifBlank { "Error: empty snapshot (exit=${r.exitCode})" }
+        } catch (e: Exception) {
+            "Error: snapshot threw ${e.message}"
+        }
+    }
+
+    /**
      * 以 root 执行 assets/scripts 下的脚本，返回结构化结果。
      *
      * 两个输出流必须并发消费：串行读取时，未被读取的那一路写满管道缓冲区后

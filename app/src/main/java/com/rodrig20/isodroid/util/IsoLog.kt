@@ -1,26 +1,22 @@
 package com.rodrig20.isodroid.util
 
+import android.content.Context
 import android.util.Log
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Single logging entry point for the whole app.
  *
  * Root operations shell out to scripts and throw away everything except the
- * trailing status line, so a bug report without logs says almost nothing: the
- * app can only say "Error: Could not bind UDC". Everything interesting happens
- * inside that discarded output. These logs are what a user attaches to a bug
- * report, so they are emitted unconditionally (including in release builds)
- * under one tag:
+ * trailing status line, so logs are the primary source for bug reports. Entries
+ * go both to logcat (tag ISOdroid) and to a bounded on-device log file inside
+ * the app-private directory so logs can be exported without a PC or ADB.
  *
- *     adb logcat -s ISOdroid
- *
- * Capture the whole session, which is what bug reports should include:
- *
- *     adb logcat -c && adb logcat -v threadtime -s ISOdroid > isodroid.log
- *
- * They must stay unconditional: gating on BuildConfig.DEBUG would leave release
- * users, the ones hitting kernel-specific problems, with nothing to send. The
- * volume is bounded instead (see [block]).
+ * Release builds emit unconditionally: kernel-specific failures only happen on
+ * user devices. Volume is bounded by [RollingLogStore] (two 1 MB files plus a
+ * 2000-line in-memory ring).
  */
 object IsoLog {
 
@@ -30,19 +26,59 @@ object IsoLog {
     /** Cap on lines emitted per [block] call, so a runaway script cannot flood logcat. */
     private const val MAX_BLOCK_LINES = 200
 
+    @Volatile
+    private var store: RollingLogStore? = null
+
+    private val timestampFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    }
+
+    /** Initializes on-device log storage. Safe to call repeatedly. */
+    fun init(context: Context) {
+        if (store == null) {
+            synchronized(this) {
+                if (store == null) {
+                    store = RollingLogStore(java.io.File(context.applicationContext.filesDir, "logs"))
+                }
+            }
+        }
+    }
+
+    /** Appends a preformatted or raw line to the on-device store. */
+    fun recordRaw(line: String) {
+        store?.append(line)
+    }
+
+    /** Returns merged persistent logs (or recent in-memory lines before init completes). */
+    fun readStoredLogs(): String = store?.readAll() ?: ""
+
+    /** Waits briefly for pending log writes so an immediately exported report is complete. */
+    fun flushPersisted() {
+        store?.flush(3000)
+    }
+
+    private fun emit(level: String, message: String) {
+        val ts = timestampFormat.get()?.format(Date()) ?: ""
+        store?.append("$ts $level: $message")
+    }
+
     fun d(message: String) {
+        emit("D", message)
         Log.d(TAG, message)
     }
 
     fun i(message: String) {
+        emit("I", message)
         Log.i(TAG, message)
     }
 
     fun w(message: String, error: Throwable? = null) {
+        emit("W", if (error != null) "$message (${error.javaClass.simpleName}: ${error.message})" else message)
         Log.w(TAG, message, error)
     }
 
     fun e(message: String, error: Throwable? = null) {
+        emit("E", if (error != null) "$message (${error.javaClass.simpleName}: ${error.message})" else message)
         Log.e(TAG, message, error)
     }
 
@@ -57,10 +93,17 @@ object IsoLog {
     fun block(prefix: String, text: String) {
         val lines = text.lines()
         if (lines.size > MAX_BLOCK_LINES) {
-            lines.take(MAX_BLOCK_LINES).forEach { line -> Log.d(TAG, "$prefix | $line") }
+            lines.take(MAX_BLOCK_LINES).forEach { line ->
+                emit("D", "$prefix | $line")
+                Log.d(TAG, "$prefix | $line")
+            }
+            emit("W", "$prefix | ... truncated, ${lines.size - MAX_BLOCK_LINES} more line(s)")
             Log.w(TAG, "$prefix | ... truncated, ${lines.size - MAX_BLOCK_LINES} more line(s)")
         } else {
-            lines.forEach { line -> Log.d(TAG, "$prefix | $line") }
+            lines.forEach { line ->
+                emit("D", "$prefix | $line")
+                Log.d(TAG, "$prefix | $line")
+            }
         }
     }
 }

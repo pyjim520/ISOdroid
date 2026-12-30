@@ -216,7 +216,18 @@
     <string name="dlg_library_unavailable_msg">请重试或更换文件夹。</string>
     <string name="action_retry">重试</string>
     <string name="action_choose_folder">选择文件夹</string>
-    <string name="action_change_folder">更换目录</string>    <string name="title_about">关于与反馈</string>
+    <string name="action_change_folder">更换目录</string>
+    <string name="title_about">关于与反馈</string>
     <string name="label_app_version">版本</string>
     <string name="status_copied_to_clipboard">已复制到剪贴板</string>
+    <string name="title_diagnostic_log">诊断日志</string>
+    <string name="summary_diagnostic_log">导出或复制</string>
+    <string name="action_share_report">分享</string>
+    <string name="action_save_report">保存到下载目录</string>
+    <string name="action_copy_summary">复制摘要</string>
+    <string name="status_log_export_busy">正在收集诊断日志…</string>
+    <string name="status_log_export_failed">诊断日志导出失败</string>
+    <string name="status_log_saved_to_downloads">已保存到下载目录</string>
+    <string name="label_redact_dirs">隐藏文件夹名称</string>
+    <string name="action_close">关闭</string>
 </resources>

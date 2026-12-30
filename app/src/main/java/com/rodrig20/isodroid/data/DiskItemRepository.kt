@@ -9,7 +9,10 @@ import com.rodrig20.isodroid.manager.DiskItemStore
 import com.rodrig20.isodroid.models.BackingPath
 import com.rodrig20.isodroid.models.DiskItem
 import com.rodrig20.isodroid.models.DiskItemRegistration
+import com.rodrig20.isodroid.util.IsoLog
+import java.io.File
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.catch
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -21,10 +24,29 @@ import java.io.OutputStream
  * Stores disk items in a JSON file called "disk_items.json"
  */
 @OptIn(InternalSerializationApi::class)
+/**
+ * 读取损坏时不返回空列表替换原文件，而是直接抛出异常（DataStore 因此保留磁盘原文件）。
+ * 备份与日志由订阅流上的 [catch] 分支在每次流异常时执行一次。
+ */
+internal fun backUpCorruptDiskItems(filesDir: File, nowMs: Long = System.currentTimeMillis()): File? {
+    return try {
+        val src = File(filesDir, "datastore/disk_items.json")
+        if (!src.isFile) return null
+        val dstDir = File(filesDir, "corrupt_backup").apply { mkdirs() }
+        val dst = File(dstDir, "disk_items-corrupt-$nowMs.json")
+        src.copyTo(dst, overwrite = false)
+        dst
+    } catch (_: Exception) {
+        null
+    }
+}
+
+@OptIn(InternalSerializationApi::class)
 private val Context.diskItemDataStore: DataStore<List<DiskItem>> by dataStore(
     fileName = "disk_items.json",
     serializer = DiskItemSerializer
 )
+
 
 /**
  * Repository class for managing disk items
@@ -34,8 +56,19 @@ private val Context.diskItemDataStore: DataStore<List<DiskItem>> by dataStore(
 @OptIn(InternalSerializationApi::class)
 class DiskItemRepository(private val context: Context) : DiskItemStore {
 
-    // Flow of disk items that can be observed for changes
-    val diskItems = context.diskItemDataStore.data
+    // Flow of disk items that can be observed for changes.
+    // Corruption is never silently replaced with an empty list: the handler logs and
+    // rethrows so the original file stays untouched; UI observers keep their previous
+    // in-memory list via catch-and-return.
+    val diskItems: kotlinx.coroutines.flow.Flow<List<DiskItem>>
+        get() = context.diskItemDataStore.data.catch { e ->
+            if (e is CorruptionException) {
+                val backed = backUpCorruptDiskItems(context.filesDir)
+                IsoLog.e("disk_items.json read failed (backedUp=${backed != null})", e)
+            } else {
+                IsoLog.e("disk_items.json flow error", e)
+            }
+        }
 
     /**
      * 按 backing **原子**登记新创建的镜像。

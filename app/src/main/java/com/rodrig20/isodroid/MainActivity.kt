@@ -98,6 +98,7 @@ import kotlinx.serialization.InternalSerializationApi
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        IsoLog.init(applicationContext)
 
         // Make content appear under the status bar
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
