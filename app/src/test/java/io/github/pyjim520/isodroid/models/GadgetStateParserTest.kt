@@ -198,4 +198,58 @@ class GadgetStateParserTest {
         assertEquals("/a/x.iso", snap.luns[0].backingPath)
         assertTrue(snap.luns[0].readOnly)
     }
+
+    @Test
+    fun parsesSixLineHalMetadataBlock() {
+        val raw = buildString {
+            appendLine("STATE")
+            appendLine("1")
+            appendLine("1")
+            appendLine("configured")
+            appendLine("1")
+            append(lun("0", "/storage/emulated/0/a.iso", ro = "1", cdrom = "1"))
+            appendLine("mass_storage")
+            appendLine("")
+            appendLine("1")
+            appendLine("1")
+            appendLine("0")
+            appendLine("0x05c6:0x9015")
+            appendLine("Success")
+        }
+        val snap = GadgetStateParser.parse(raw).getOrThrow()
+        assertEquals("mass_storage", snap.vendorUsbConfig)
+        assertEquals("", snap.persistVendorUsbConfig)
+        assertTrue(snap.halManaged)
+        assertTrue(snap.adbLinkPresent)
+        assertFalse(snap.transferLinkPresent)
+        assertEquals("0x05c6:0x9015", snap.vidPid)
+        assertEquals("9015", snap.idProduct)
+        assertEquals("mass_storage", snap.effectiveVendorConfig)
+    }
+
+    @Test
+    fun parsesEmptyBaseVendorConfigAndFallsBackToPersistVendor() {
+        val raw = "STATE\n1\n0\nconfigured\n0\n\npersist_diag\n1\n1\n0\n0x2717:0xff48\nSuccess\n"
+        val snap = GadgetStateParser.parse(raw).getOrThrow()
+        assertEquals("", snap.vendorUsbConfig)
+        assertEquals("persist_diag", snap.persistVendorUsbConfig)
+        assertEquals("persist_diag", snap.effectiveVendorConfig)
+        assertEquals("ff48", snap.idProduct)
+    }
+
+    @Test
+    fun additionalFunctionPreventsAdbOnlyAcceptance() {
+        val raw = "STATE\n1\n0\nconfigured\n0\n\n\n1\n1\n0\n0x18d1:0x4e11\n1\nSuccess\n"
+        val s = GadgetStateParser.parse(raw).getOrThrow()
+        assertTrue(s.systemModeActive)
+        assertFalse(s.halBaseTopologyOk)
+        assertTrue(GadgetStateParser.parse(raw.replace("1\nSuccess", "x\nSuccess")).isFailure)
+    }
+
+    @Test
+    fun rejectsInvalidMetadataFlags() {
+        val raw = "STATE\n1\n1\nconfigured\n0\n\n\nyes\n1\n0\n0x1:0x2\nSuccess\n"
+        val result = GadgetStateParser.parse(raw)
+        assertTrue(result.isFailure)
+    }
 }

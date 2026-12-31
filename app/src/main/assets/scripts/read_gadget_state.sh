@@ -19,6 +19,13 @@
 #   <ro 0|1>
 #   <cdrom 0|1>
 #   ...
+#   <vendorUsbConfig，允许空行>
+#   <persistVendorUsbConfig，允许空行>
+#   <halManaged 0|1>
+#   <adbLinkPresent 0|1>
+#   <transferLinkPresent 0|1>
+#   <vidPid，如 0x18d1:0x4e11，允许空行>
+#   <otherFunctionPresent 0|1>
 #   Success
 
 # 只在已挂载的位置查找，绝不尝试挂载。
@@ -72,15 +79,23 @@ fi
 LINK_PATH=""
 LINK_FUNC=""
 AMBIGUOUS=0
+ADB_LINK=0
+TRANSFER_LINK=0
+OTHER_LINK=0
 for cfg_dir in "$G_DIR"/configs/*; do
     [ -d "$cfg_dir" ] || continue
     for entry in "$cfg_dir"/*; do
         # -L 覆盖悬空链接；-e 会漏掉它们。
         [ -L "$entry" ] || continue
-        RESOLVED=$(iso_snapshot_link_target "$entry") || continue
+        RESOLVED=$(iso_snapshot_link_target "$entry") || { echo "Error: Could not verify USB state"; exit 1; }
         case "$RESOLVED" in
             */functions/mass_storage*) ;;
-            *) continue ;;
+            */functions/ffs.adb|*/functions/adb)
+                if [ -d "$RESOLVED" ] && [ "$ADB_LINK" -eq 0 ]; then ADB_LINK=1; else OTHER_LINK=1; fi
+                continue ;;
+            */functions/mtp.gs*|*/functions/ffs.mtp|*/functions/ptp.gs*|*/functions/ffs.ptp)
+                TRANSFER_LINK=1; continue ;;
+            *) OTHER_LINK=1; continue ;;
         esac
         if [ ! -d "$RESOLVED" ]; then
             echo "Error: Managed link points to a missing function"
@@ -102,9 +117,10 @@ fi
 
 # UDC 绑定与状态。
 UDC_FILE="$G_DIR/UDC"
-UDC_NAME=$(cat "$UDC_FILE" 2>/dev/null)
+UDC_NAME=$(cat "$UDC_FILE" 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
 # UDC 名不含空格；这里只去行尾 CR/LF，避免误删合法字符。
 UDC_NAME=$(printf '%s' "$UDC_NAME" | tr -d '\r\n')
+case "$UDC_NAME" in none|"(none)") UDC_NAME="" ;; esac
 if [ -n "$UDC_NAME" ]; then
     UDC_BOUND=1
     UDC_STATE=$(cat "/sys/class/udc/$UDC_NAME/state" 2>/dev/null)
@@ -229,4 +245,29 @@ while [ "$IDX" -lt "$LUN_COUNT" ]; do
     IDX=$((IDX + 1))
 done
 
+# 只读附加事实：供界面区分「不支持的系统 USB 模式」与「ISOdroid 留下的恢复异常」。
+# 不做任何属性写入、链接修改或拓扑切换。
+USB_CFGFS=$(getprop sys.usb.configfs 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+HAL_MANAGED=0
+VENDOR_USB_CFG=""
+PERSIST_VENDOR_USB_CFG=""
+if [ "$USB_CFGFS" = "2" ]; then
+    HAL_MANAGED=1
+    VENDOR_USB_CFG=$(getprop vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+    PERSIST_VENDOR_USB_CFG=$(getprop persist.vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+fi
+VID=$(cat "$G_DIR/idVendor" 2>/dev/null)
+PID=$(cat "$G_DIR/idProduct" 2>/dev/null)
+if [ "$HAL_MANAGED" = 1 ] && [ -z "$PID" ]; then
+    echo "Error: Could not verify USB state"
+    exit 1
+fi
+
+echo "$VENDOR_USB_CFG"
+echo "$PERSIST_VENDOR_USB_CFG"
+echo "$HAL_MANAGED"
+echo "$ADB_LINK"
+echo "$TRANSFER_LINK"
+echo "$VID:$PID"
+echo "$OTHER_LINK"
 echo "Success"

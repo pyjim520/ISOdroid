@@ -27,7 +27,17 @@ data class UsbGadgetSnapshot(
     val udcBound: Boolean,
     val managedLinkPresent: Boolean,
     val udcState: String,
-    val luns: List<LunFact>
+    val luns: List<LunFact>,
+    /** 厂商组合覆盖属性原文（HAL V2 下非空且非 "adb" 表示存在厂商组合覆盖）。 */
+    val vendorUsbConfig: String = "",
+    val persistVendorUsbConfig: String = "",
+    /** sys.usb.configfs == 2，由 USB Gadget HAL 管理链接和身份描述符。 */
+    val halManaged: Boolean = false,
+    val adbLinkPresent: Boolean = false,
+    val transferLinkPresent: Boolean = false,
+    /** 形如 0x18d1:4e11（或空串表示未读取到）。 */
+    val vidPid: String = "",
+    val otherFunctionPresent: Boolean = false
 ) {
     /**
      * 本应用是否正在共享。
@@ -36,6 +46,35 @@ data class UsbGadgetSnapshot(
      * 因此必须同时确认本应用自己的 mass_storage 链接存在。
      */
     val isSharing: Boolean get() = udcBound && managedLinkPresent
+
+    /**
+     * 当前 HAL 有效厂商组合：vendor.usb.config 非空优先，为空时回退到持久厂商属性。
+     * 基础充电组合对应 "" 或 "adb"。
+     */
+    val effectiveVendorConfig: String
+        get() = vendorUsbConfig.ifEmpty { persistVendorUsbConfig }
+
+    val systemModeActive: Boolean
+        get() = if (halManaged) {
+            transferLinkPresent || otherFunctionPresent || effectiveVendorConfig !in setOf("", "adb", "mass_storage")
+        } else {
+            !managedLinkPresent && transferLinkPresent
+        }
+
+    /** HAL 切换中同时出现系统功能与共享痕迹，不能拿这帧快照决定弹盘或重组。 */
+    val usbModeConflict: Boolean
+        get() = halManaged && systemModeActive && (managedLinkPresent || vendorUsbConfig == "mass_storage")
+
+    /** 与 Shell 的 hal_base_topology_ok 一致；介质占用由调用方另行核验。 */
+    val halBaseTopologyOk: Boolean
+        get() = udcBound && !managedLinkPresent && adbLinkPresent && !transferLinkPresent &&
+            !otherFunctionPresent && idProduct != null &&
+            (effectiveVendorConfig.isEmpty() || effectiveVendorConfig == "adb") &&
+            idProduct !in setOf("ff40", "ff48", "ff10", "ff18")
+
+    /** 小写 PID（不含 0x 前缀），解析不到时为空串。 */
+    val idProduct: String?
+        get() = vidPid.substringAfter(':', "").removePrefix("0x").lowercase().ifEmpty { null }
 }
 
 /**
@@ -53,6 +92,13 @@ data class UsbGadgetSnapshot(
  * <ro: 0|1>
  * <cdrom: 0|1>
  * ...其余 LUN...
+ * <vendorUsbConfig，允许空行>
+ * <persistVendorUsbConfig，允许空行>
+ * <halManaged: 0|1>
+ * <adbLinkPresent: 0|1>
+ * <transferLinkPresent: 0|1>
+ * <vidPid>
+ * <otherFunctionPresent: 0|1>
  * Success
  * ```
  *
@@ -127,13 +173,38 @@ object GadgetStateParser {
             cursor += LUN_BLOCK_LINES
         }
 
-        val trailer = body.getOrNull(cursor)?.trim()
-        if (trailer != TRAILER) {
-            // 脚本把失败原因写在结尾状态行；没有状态行同样属于结构不符。
-            val reason = trailer?.takeIf { it.startsWith("Error") }
-            return Result.failure(
-                IllegalArgumentException(reason ?: "Error: Snapshot trailer missing")
-            )
+        // 协议尾部按版本追加字段，0/5/6 行的旧数据仍可读取。
+        val end = cursor
+        val extraLines = listOf(7, 6, 5, 0).firstOrNull { body.getOrNull(end + it)?.trim() == TRAILER }
+            ?: return Result.failure(IllegalArgumentException(
+                body.drop(end).map { it.trim() }.firstOrNull { it.startsWith("Error") }
+                    ?: "Error: Snapshot trailer missing"
+            ))
+        var vendorCfg = ""
+        var persistVendorCfg = ""
+        var halManaged = false
+        var adbLink = false
+        var transferLink = false
+        var vidPid = ""
+        var otherLink = false
+        if (extraLines >= 5) {
+            val pVend = body[end + 1].trim()
+            val pHal = body[end + 2].trim().toFlag()
+            val pAdb = body[end + 3].trim().toFlag()
+            val pTransfer = body[end + 4].trim().toFlag()
+            if (pHal == null || pAdb == null || pTransfer == null) {
+                return Result.failure(IllegalArgumentException("Error: Invalid USB topology flags"))
+            }
+            vendorCfg = body[end]
+            persistVendorCfg = pVend
+            halManaged = pHal
+            adbLink = pAdb
+            transferLink = pTransfer
+            if (extraLines >= 6) vidPid = body[end + 5]
+            if (extraLines == 7) {
+                otherLink = body[end + 6].trim().toFlag()
+                    ?: return Result.failure(IllegalArgumentException("Error: Invalid USB topology flags"))
+            }
         }
 
         return Result.success(
@@ -141,7 +212,14 @@ object GadgetStateParser {
                 udcBound = udcBoundOk,
                 managedLinkPresent = linkPresentOk,
                 udcState = udcState.trim(),
-                luns = luns
+                luns = luns,
+                vendorUsbConfig = vendorCfg,
+                persistVendorUsbConfig = persistVendorCfg,
+                halManaged = halManaged,
+                adbLinkPresent = adbLink,
+                transferLinkPresent = transferLink,
+                vidPid = vidPid,
+                otherFunctionPresent = otherLink
             )
         )
     }
