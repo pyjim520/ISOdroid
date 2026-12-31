@@ -2122,6 +2122,148 @@ OUT=$(sh "$WORK/sk-on.sh" 1 "" "" "" 1 "$(tuple "$SK" sk.iso 1 1)" 2>&1 || true)
 VM_LINE2=$(grep '^VMODE' "$BF_SK")
 check "共享态中重复开启不覆盖原 VMODE 快照" "ptp" "$(printf '%s' "$VM_LINE2" | cut -f2)"
 
+# =====================================================================
+# 无 ADB 充电基线（persist.sys.usb.config != adb, adb_enabled=0）专项测试
+# =====================================================================
+echo
+echo "=== 无 ADB 充电基线：内存临时 persist + 原厂商组合开启与还原 ==="
+export FAKE_ROOT ISO_UPTIME_FILE
+
+setup_no_adb_tree() {
+    setup_hal_tree "$1"
+    R="$WORK/$1"
+    rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+    ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
+    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+    printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+    printf 'none' > "$R/props/persist.sys.usb.config"
+    printf '0' > "$R/adb_enabled"
+    printf '' > "$R/java_funcs"
+    printf '1' > "$R/java_applied"
+    install_no_adb_shims "$R"
+}
+
+install_no_adb_shims() {
+    R="$1"
+    mkdir -p "$R/nab_bin"
+    cat > "$R/nab_bin/setprop" <<'SHIM'
+#!/bin/sh
+R=$FAKE_ROOT
+if [ "$1" != "vendor.usb.config" ]; then
+    printf '%s' "$2" > "$R/props/$1"
+    exit 0
+fi
+printf 'setprop:%s=%s\n' "$1" "$2" >> "$R/setprop.log"
+printf '%s' "$2" > "$R/props/$1"
+P=$(cat "$R/props/persist.sys.usb.config" 2>/dev/null)
+DELAY=$(cat "$R/hal_delay" 2>/dev/null || echo 20)
+VT=$(cat "$R/vtime" 2>/dev/null || echo 0)
+N=$(cat "$R/req_seq" 2>/dev/null || echo 0); N=$((N + 1))
+echo "$N" > "$R/req_seq"; echo "$N" > "$R/latest_req"
+mkdir -p "$R/queue"
+if [ "$P" = "adb" ]; then
+    EFF_V=$(cat "$R/props/vendor.usb.config" 2>/dev/null)
+    [ -z "$EFF_V" ] && EFF_V=$(cat "$R/props/persist.vendor.usb.config" 2>/dev/null)
+    case "$EFF_V" in mass_storage) TGT=mass_storage ;; *) TGT=base_adb ;; esac
+else
+    TGT=no_adb_rom_charge
+fi
+echo "$((VT + DELAY)):$TGT:$N" > "$R/queue/$((VT + DELAY)).$N"
+hal_step "$R"
+exit 0
+SHIM
+    chmod +x "$R/nab_bin/setprop"
+    cat > "$R/nab_bin/hal_step" <<SHIM
+#!/bin/sh
+R="\$1"
+for q in "\$R"/queue/*; do
+    [ -f "\$q" ] || continue
+    case "\$(cat "\$q")" in
+        *:no_adb_rom_charge:*)
+            SPEC=\$(cat "\$q"); DUE=\${SPEC%%:*}
+            VT=\$(cat "\$R/vtime")
+            if [ "\$DUE" -le "\$VT" ]; then
+                rm -f "\$q"
+                G="\$R/usb_gadget/g1"; CFG="\$G/configs/b.1"
+                if [ -n "\$(cat "\$G/UDC")" ]; then echo "\$(( \$(cat "\$R/disconnects") + 1 ))" > "\$R/disconnects"; fi
+                echo "\$(( \$(cat "\$R/hal_calls") + 1 ))" > "\$R/hal_calls"
+                for l in "\$CFG"/*; do [ -L "\$l" ] && rm -f "\$l"; done
+                printf '0x2717' > "\$G/idVendor"; printf '0xff40' > "\$G/idProduct"
+                ln -s "../../functions/ffs.mtp" "\$CFG/function0"
+                printf 'fake-udc' > "\$G/UDC"
+                printf 'configured' > "\$R/class/udc/fake-udc/state"
+            fi ;;
+    esac
+done
+exec "$WORK/halbin/hal_step" "\$@"
+SHIM
+    chmod +x "$R/nab_bin/hal_step"
+    # In PATH, put halbin's sleep/getprop and our wrappers first (exclude original setprop by dir order: nab_bin first, halbin second)
+    ln -sf "$WORK/halbin/sleep" "$R/nab_bin/sleep"
+    ln -sf "$WORK/halbin/getprop" "$R/nab_bin/getprop"
+    ln -sf "$WORK/halbin/dumpsys" "$R/nab_bin/dumpsys"
+    ln -sf "$WORK/halbin/resetprop" "$R/nab_bin/resetprop"
+    ln -sf "$WORK/halbin/settings" "$R/nab_bin/settings"
+    ln -sf "$WORK/halbin/svc" "$R/nab_bin/svc"
+    ln -sf "$WORK/halbin/timeout" "$R/nab_bin/timeout" 2>/dev/null || true
+}
+
+setup_no_adb_tree no-adb-na01
+R="$WORK/no-adb-na01"
+mk_hal_on "$R" "$WORK/na01-on.sh"
+mk_hal_off "$R" "$WORK/na01-off.sh"
+NAB_ARGS="ISO_USB_ORIG_PERSIST=none ISO_USB_ORIG_MTP=1 ISO_USB_ORIG_VENDOR= ISO_USB_EXPECTED_VIDPID=0x2717:0xff40"
+NAB_PATH="$R/nab_bin:$PATH"
+
+OUT=$(env PATH="$NAB_PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_BASE_KIND=no_adb $NAB_ARGS \
+    sh "$WORK/na01-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "NA01 无 ADB 基线开启 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "NA01 开启内存 persist 为 adb（磁盘未持久写）、0 次 svc、1 次重枚举" \
+    "1/0/1/adb" "$(cat "$R/disconnects")/$(cat "$R/svc_count")/$(cat "$R/hal_calls")/$(cat "$R/props/persist.sys.usb.config")"
+check "NA01 开启后链接为 ffs.adb+mass_storage.0（无 ffs.mtp）" "1/0/1" \
+    "$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c mass_storage)/$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c ffs.mtp || true)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.adb)"
+
+echo "" > "$(LUN_DIR "$R" 0)/file"
+hal_reset_metrics
+OUT=$(env PATH="$NAB_PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_RESTORE_KIND=no_adb $NAB_ARGS \
+    sh "$WORK/na01-off.sh" normal 800 2>&1)
+check "NA02 无 ADB 关闭恢复 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "NA02 关闭后 persist 内存恢复 none、拓扑回到原 0xff40 ffs.mtp、无 mass_storage 链接" \
+    "none|0x2717:0xff40|0" \
+    "$(cat "$R/props/persist.sys.usb.config")|$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")|$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c mass_storage || true)"
+
+printf '0' > "$R/hal_calls"
+printf '0' > "$R/disconnects"
+printf '0' > "$R/svc_count"
+: > "$R/resetprop.log"
+: > "$R/setprop.log"
+OUT=$(env PATH="$NAB_PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_RESTORE_KIND=no_adb $NAB_ARGS \
+    sh "$WORK/na01-off.sh" normal 800 2>&1)
+check "NA03 无 ADB 重复关闭幂等 0 写入" "Success|0|0|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/hal_calls")|$(wc -l < "$R/setprop.log" | tr -d ' ')|$(grep -c '^-n ' "$R/resetprop.log" || true)"
+
+setup_no_adb_tree no-adb-reject
+R="$WORK/no-adb-reject"
+mk_hal_on "$R" "$WORK/na-rej-on.sh"
+printf '1' > "$R/adb_enabled"
+OUT=$(env PATH="$R/nab_bin:$PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_BASE_KIND=no_adb $NAB_ARGS sh "$WORK/na-rej-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "NA04 adb_enabled=1 时拒绝 no_adb 准入且零副作用" "Error: Switch USB mode to charging in system settings before enabling sharing|0|no" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(grep -c '^-n ' "$R/resetprop.log" || true)|$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
+
+# NA05: 开启超时回滚：让 mass_storage 目标在开启窗口内永不生效
+setup_no_adb_tree no-adb-rb
+R="$WORK/no-adb-rb"
+mk_hal_on "$R" "$WORK/na-rb-on.sh"
+printf '1' > "$R/sim_comp_fail"
+printf '150' > "$R/hal_delay"
+OUT=$(env PATH="$R/nab_bin:$PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_BASE_KIND=no_adb $NAB_ARGS ISO_USB_BUDGET_CS=1400 \
+    sh "$WORK/na-rb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "NA05 无 ADB 开启失败回滚后 persist 恢复原值、回到原拓扑且 LUN 清空" "none|0x2717:0xff40|empty" \
+    "$(cat "$R/props/persist.sys.usb.config")|$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")|$([ -z "$(cat "$(LUN_DIR "$R" 0)/file")" ] && echo empty || echo nonempty)"
+
+unset FAKE_ROOT ISO_UPTIME_FILE
+export PATH="$WORK/test-bin:$PATH"
+
 echo
 echo "============================================"
 echo "  通过 $PASS, 失败 $FAIL"

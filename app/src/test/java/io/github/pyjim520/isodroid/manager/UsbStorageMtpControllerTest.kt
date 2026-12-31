@@ -369,6 +369,91 @@ class UsbStorageMtpControllerTest {
         assertTrue("turnOff" !in b.log)
     }
 
+    private fun noAdbBaseline(fakeMtpLink: Boolean = true) = UsbGadgetSnapshot(
+        udcBound = true,
+        managedLinkPresent = false,
+        udcState = "configured",
+        luns = listOf(LunFact("0", "", true, false)),
+        vendorUsbConfig = "",
+        persistVendorUsbConfig = "",
+        halManaged = true,
+        adbLinkPresent = !fakeMtpLink,
+        transferLinkPresent = fakeMtpLink,
+        vidPid = if (fakeMtpLink) "0x2717:0xff40" else "0x18d1:0x4e11",
+        otherFunctionPresent = false,
+        mtpLinkCount = if (fakeMtpLink) 1 else 0,
+        ptpLinkPresent = false,
+        persistSysUsbConfig = "none",
+        unlockedMode = UnlockedUsbMode.NONE,
+        fwCurrentFunctions = "CHARGING",
+        fwCurrentApplied = true,
+        fwScreenLocked = false,
+        fwAdbEnabled = false
+    )
+
+    @Test
+    fun noAdbChargingBaselineIncludingFakeMtpIsSupportedAndRestoresExactPriorState() = runBlocking {
+        val store = InMemoryMtpSessionStore()
+        val startSnap = noAdbBaseline(fakeMtpLink = true)
+        val b = FakeBackend(startSnap)
+        b.turnOnHandler = {
+            assertNotNull(store.read())
+            assertEquals(SessionBaseKind.NO_ADB.wire, store.read()!!.baseKind)
+            assertEquals("none", store.read()!!.origPersistSys)
+            assertTrue(store.read()!!.origMtpLink)
+            it.snap = sharingFromMtp()
+            "Success"
+        }
+        b.turnOffHandler = {
+            val spec = it.offMtpArgs.last()
+            assertNotNull(spec)
+            assertEquals(SessionBaseKind.NO_ADB.wire, spec!!.baseKind)
+            assertEquals("none", spec.origPersistSys)
+            assertTrue(spec.origMtpLink)
+            it.snap = noAdbBaseline(fakeMtpLink = true)
+            "Success"
+        }
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue("无 ADB 充电基线（含厂商 ff40 组合）应直接允许开启", c.state.value.isHalNoAdbBaseline)
+        assertFalse(c.state.value.unsupportedHalBaseline)
+        assertFalse(c.state.value.recoveryRequired)
+
+        assertEquals("Success", c.startSharing(listOf(diskItem())))
+        assertEquals("Success", c.stopSharing())
+        assertNull(store.read())
+        assertFalse(c.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun noAdbRestoreRejectsWrongPhysicalTopologyEvenWithSamePid() = runBlocking {
+        val session = StoredMtpSession(
+            bootId = boot, origVendorConfig = "", expectedVidPid = "0x2717:0xff40",
+            baseKind = SessionBaseKind.NO_ADB.wire, origPersistSys = "none", origMtpLink = true
+        )
+        val store = InMemoryMtpSessionStore().apply { write(session) }
+        // 残留 mass_storage 共享态，脚本返回 Error 且未恢复到原 ffs.mtp 拓扑（例如变成纯 ADB）
+        val b = FakeBackend(sharingFromMtp().copy(luns = listOf(LunFact("0", "", true, false))))
+        b.turnOffHandler = { it.snap = noAdbBaseline(fakeMtpLink = false); "Error: USB mode did not restore cleanly" }
+        val c = controller(b, store)
+        val r = c.stopSharing()
+        assertTrue(r.startsWith("Error"))
+        assertEquals(0, b.recoverCalls)
+        assertNotNull(store.read())
+        assertTrue(c.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun sessionStoreRoundTripsBothMtpAndNoAdbFormats() {
+        val mtp = StoredMtpSession("b1", "adb", "0x2717:0xff48")
+        assertEquals(mtp, AtomicFileMtpSessionStore.parse(AtomicFileMtpSessionStore.serialize(mtp)))
+        val na = StoredMtpSession("b1", "", "0x2717:0xff40", SessionBaseKind.NO_ADB.wire, "none", true)
+        assertEquals(na, AtomicFileMtpSessionStore.parse(AtomicFileMtpSessionStore.serialize(na)))
+        // 6 行但 BASE_KIND=no_adb 却缺 origPersistSys 应拒绝
+        val bad = AtomicFileMtpSessionStore.serialize(na).replace("ORIG_SYS_PERSIST=none", "ORIG_SYS_PERSIST=")
+        assertNull(AtomicFileMtpSessionStore.parse(bad))
+    }
+
     @Test
     fun mtpCapabilityDisabledWhenSilentPropUnsupported() = runBlocking {
         val b = FakeBackend(mtpBaseline())

@@ -206,12 +206,22 @@ data class UsbStorageState(
             return snapshotOk && s.isHalTemporaryMtpBaseline && mtpSilentPropSupported
         }
 
+    /**
+     * HAL V2 下未开启 USB 调试的「仅充电」基线（含厂商默认的 ff40 物理组合）。
+     * 开启共享只在内存临时写 persist.sys.usb.config，关闭精确还原开启前拓扑。
+     */
+    val isHalNoAdbBaseline: Boolean
+        get() {
+            val s = snapshot ?: return false
+            return snapshotOk && s.isHalNoAdbBaseline && mtpSilentPropSupported
+        }
+
     /** 正常但不属于本轮支持范围的 USB 模式（如持久 MTP/PTP/厂商特殊组合）。 */
     val unsupportedHalBaseline: Boolean
         get() {
             val s = snapshot ?: return false
             return snapshotOk && s.halManaged && !isSharing && !recoveryRequired &&
-                !isHalSupportedBaseline && !isHalTemporaryMtpBaseline
+                !isHalSupportedBaseline && !isHalTemporaryMtpBaseline && !isHalNoAdbBaseline
         }
 }
 

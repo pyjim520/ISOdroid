@@ -236,9 +236,12 @@ FW_APP=""
 FW_UNLOCKED="UNKNOWN"
 FW_LOCKED=""
 FW_ADB=""
-# 静默写完、svc 前中断时，vendor 已是 mass_storage，物理仍是 MTP。
-if [ "$HAL_MANAGED" = 1 ] && [ "$LINK_PRESENT" = 0 ] && [ "$FFS_ADB" = 1 ] &&
-    [ "$MTP_LINK_COUNT" = 1 ] && [ "$PTP_LINK" = 0 ] && [ "$OTHER_LINK" = 0 ]; then
+# 静默写完、svc 前中断时 vendor 已是 mass_storage 物理仍是 MTP；
+# 无 ADB 充电基线（含厂商默认的 ff40 组合）也读取一次 Framework 状态供精确准入与恢复比对。
+if [ "$HAL_MANAGED" = 1 ] && [ "$LINK_PRESENT" = 0 ] && [ "$PTP_LINK" = 0 ] && [ "$OTHER_LINK" = 0 ] && \
+   { { [ "$FFS_ADB" = 1 ] && [ "$MTP_LINK_COUNT" = 1 ]; } || \
+     { [ "$VENDOR_USB_CFG" != "mass_storage" ] && [ "$MTP_LINK_COUNT" -le 1 ] &&
+       [ "$PERSIST_SYS_USB_CFG" != "adb" ]; }; }; then
     if hal_read_framework && hal_read_adb; then
         FW_VALID=1
     else

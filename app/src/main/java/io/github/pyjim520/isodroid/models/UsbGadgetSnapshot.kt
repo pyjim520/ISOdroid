@@ -123,6 +123,44 @@ data class UsbGadgetSnapshot(
     fun halMtpBaselineRestored(expectedVidPid: String): Boolean =
         isHalTemporaryMtpBaseline && vidPid.equals(expectedVidPid, ignoreCase = true)
 
+    /**
+     * 无 ADB 充电基线候选（USB 调试关闭，persist.sys.usb.config 非 adb）：
+     * 用户在系统设置选了仅充电（Framework mCurrentFunctions=0，即未打印 current_functions），
+     * 物理上可能是纯 ADB 或厂商自己的默认组合（如小米的 ff40/ffs.mtp）。
+     */
+    val isHalNoAdbPhysicalCandidate: Boolean
+        get() = halManaged && udcBound && !managedLinkPresent && udcState == "configured" &&
+            persistSysUsbConfig.isNotEmpty() && persistSysUsbConfig != "adb" &&
+            persistVendorUsbConfig in setOf("", "adb") &&
+            vendorUsbConfig in setOf("", "adb") &&
+            luns.none { it.hasMedia } && otherFunctionPresent.not() && !ptpLinkPresent &&
+            idVendor != null && idProduct != null && idProduct !in SHARING_PIDS
+
+    val isHalNoAdbBaseline: Boolean
+        get() = isHalNoAdbPhysicalCandidate && unlockedMode == UnlockedUsbMode.NONE &&
+            fwCurrentFunctions == "CHARGING" && fwCurrentApplied == true &&
+            fwScreenLocked == false && fwAdbEnabled == false
+
+    /**
+     * 无 ADB 会话恢复验收：精确回到开启前的物理拓扑（链接类型集合与 VID/PID）及内存 persist.sys.usb.config，
+     * 且 LUN 无介质。注意：若开启前系统本身处于厂商的 ff40 组合，这里按原样比对，不要求也不尝试修复 ROM。
+     */
+    fun halNoAdbBaselineRestored(
+        expectedVidPid: String,
+        origVendorConfig: String,
+        origPersistSys: String,
+        origMtpLink: Boolean
+    ): Boolean =
+        halManaged && udcBound && udcState == "configured" &&
+            !managedLinkPresent && luns.none { it.hasMedia } &&
+            vendorUsbConfig == origVendorConfig &&
+            persistSysUsbConfig == origPersistSys &&
+            transferLinkPresent == origMtpLink &&
+            mtpLinkCount == (if (origMtpLink) 1 else 0) &&
+            adbLinkPresent == !origMtpLink && !ptpLinkPresent && !otherFunctionPresent &&
+            vidPid.equals(expectedVidPid, ignoreCase = true) &&
+            fwCurrentFunctions == "CHARGING" && fwCurrentApplied == true
+
     companion object {
         val SHARING_PIDS: Set<String> = setOf("9015")
     }

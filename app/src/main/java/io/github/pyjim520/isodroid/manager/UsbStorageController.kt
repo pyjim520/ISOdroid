@@ -59,7 +59,8 @@ enum class Occupancy {
 enum class UsbRestoreTarget {
     LEGACY,
     CHARGING,
-    MTP
+    MTP,
+    NO_ADB
 }
 
 /**
@@ -124,7 +125,7 @@ class UsbStorageController(
         verifiedMtpSession = session
         val valid = reconcileAssociations(snapshot)
         adoptSelectionLocked(valid)
-        val silentOk = if (snapshot.isHalTemporaryMtpBaseline && session == null) {
+        val silentOk = if ((snapshot.isHalTemporaryMtpBaseline || snapshot.isHalNoAdbBaseline) && session == null) {
             backend.supportsSilentProp()
         } else {
             _state.value.mtpSilentPropSupported
@@ -165,12 +166,20 @@ class UsbStorageController(
     /** 关闭或恢复操作的固定恢复目标：一旦选定，本次操作内不再改变。 */
     private fun resolveRestoreTarget(snapshot: UsbGadgetSnapshot, session: StoredMtpSession?): UsbRestoreTarget = when {
         !snapshot.halManaged -> UsbRestoreTarget.LEGACY
+        session?.baseKind == SessionBaseKind.NO_ADB.wire -> UsbRestoreTarget.NO_ADB
         session != null -> UsbRestoreTarget.MTP
         else -> UsbRestoreTarget.CHARGING
     }
 
     private fun mtpBaselineRestored(s: UsbGadgetSnapshot, session: StoredMtpSession): Boolean =
-        s.vendorUsbConfig == session.origVendorConfig && s.halMtpBaselineRestored(session.expectedVidPid)
+        if (session.baseKind == SessionBaseKind.NO_ADB.wire) {
+            s.halNoAdbBaselineRestored(
+                session.expectedVidPid, session.origVendorConfig,
+                session.origPersistSys, session.origMtpLink
+            )
+        } else {
+            s.vendorUsbConfig == session.origVendorConfig && s.halMtpBaselineRestored(session.expectedVidPid)
+        }
 
     /**
      * HAL 模式恢复完成判据：有效厂商组合为基础值、无受管链接、无残留介质、
@@ -369,6 +378,26 @@ class UsbStorageController(
                         }
                         sessionForStart = StoredMtpSession(curBoot, origVc, vidPid)
                     }
+                    _state.value.isHalNoAdbBaseline && verifiedMtpSession == null -> {
+                        val vidPid = preSnapshot.vidPid.takeIf {
+                            Regex("0x[0-9a-fA-F]{4}:0x[0-9a-fA-F]{4}").matches(it)
+                        }
+                        val curBoot = bootId()
+                        val origPersist = preSnapshot.persistSysUsbConfig
+                        if (vidPid == null || curBoot.isBlank() || origPersist.isEmpty() || origPersist == "adb") {
+                            val e = "Error: Switch USB mode to charging in system settings before enabling sharing"
+                            _state.value = _state.value.copy(lastError = e)
+                            return@withLock e
+                        }
+                        sessionForStart = StoredMtpSession(
+                            bootId = curBoot,
+                            origVendorConfig = preSnapshot.vendorUsbConfig,
+                            expectedVidPid = vidPid,
+                            baseKind = SessionBaseKind.NO_ADB.wire,
+                            origPersistSys = origPersist,
+                            origMtpLink = preSnapshot.mtpLinkCount > 0
+                        )
+                    }
                     else -> {
                         val e = "Error: Switch USB mode to charging in system settings before enabling sharing"
                         _state.value = _state.value.copy(lastError = e)
@@ -404,7 +433,12 @@ class UsbStorageController(
             val onBudgetCs = if (isHal) (onTimeoutMs - SCRIPT_EXIT_MARGIN_MS) / 10L else null
             val turnedOn = backend.turnOnGadget(
                 visible, timeoutMs = onTimeoutMs, budgetCs = onBudgetCs,
-                mtpBase = sessionForStart?.let { MtpBaseSpec(it.origVendorConfig, it.expectedVidPid) }
+                mtpBase = sessionForStart?.let {
+                    MtpBaseSpec(
+                        it.origVendorConfig, it.expectedVidPid, it.baseKind,
+                        it.origPersistSys, it.origMtpLink
+                    )
+                }
             )
             if (!turnedOn.startsWith("Success")) {
                 refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))
@@ -693,15 +727,16 @@ class UsbStorageController(
         val state = _state.value
         val s = state.snapshot
         if (s == null && !result.startsWith("Success")) unverifiedStopError = result
+        val sessionTarget = target == UsbRestoreTarget.MTP || target == UsbRestoreTarget.NO_ADB
         val error = when {
             s == null -> "Error: Could not verify USB state"
-            target != UsbRestoreTarget.MTP && s.usbModeConflict -> "Error: USB mode conflict"
-            target == UsbRestoreTarget.MTP && s.managedLinkPresent && s.mtpLinkPresentConflict() -> "Error: USB mode conflict"
+            !sessionTarget && s.usbModeConflict -> "Error: USB mode conflict"
+            sessionTarget && s.managedLinkPresent && s.mtpLinkPresentConflict() -> "Error: USB mode conflict"
             result.startsWith("Success") -> "Error: Could not confirm USB sharing has stopped"
             else -> result
         }
         val pending = if (s == null) state.recoveryPending else needsStopRecovery(s, result, mtpSession)
-        val mtpPending = target == UsbRestoreTarget.MTP && s != null && mtpSession != null &&
+        val mtpPending = sessionTarget && s != null && mtpSession != null &&
             !mtpBaselineRestored(s, mtpSession) && pending
         _state.value = state.copy(lastError = error, recoveryPending = pending, mtpSessionPending = mtpPending)
         return error
@@ -720,7 +755,8 @@ class UsbStorageController(
         scriptSucceeded: Boolean,
         mtpSession: StoredMtpSession?
     ): Boolean = when (target) {
-        UsbRestoreTarget.MTP -> s.halManaged && mtpSession != null && mtpBaselineRestored(s, mtpSession)
+        UsbRestoreTarget.MTP, UsbRestoreTarget.NO_ADB ->
+            s.halManaged && mtpSession != null && mtpBaselineRestored(s, mtpSession)
         UsbRestoreTarget.CHARGING -> s.halManaged && halBaselineRestored(s)
         UsbRestoreTarget.LEGACY -> {
             !s.halManaged && scriptSucceeded && !s.managedLinkPresent && s.luns.none { it.hasMedia }
@@ -770,7 +806,7 @@ class UsbStorageController(
                 }
                 // 旧按钮排队期间可能已经切到正常空共享或系统 MTP，不得强行关闭。
                 if (!_state.value.recoveryRequired) {
-                    if (isHal && target != UsbRestoreTarget.MTP && !pre.isSharing && !pre.systemModeActive && !halBaselineRestored(pre)) {
+                    if (isHal && target != UsbRestoreTarget.MTP && target != UsbRestoreTarget.NO_ADB && !pre.isSharing && !pre.systemModeActive && !halBaselineRestored(pre)) {
                         return@withLock "Error: Could not verify USB state"
                     }
                     return@withLock "Success"
@@ -838,8 +874,8 @@ class UsbStorageController(
                     )
                     return@withLock "Success"
                 }
-                if (target == UsbRestoreTarget.MTP) {
-                    // MTP 第一版策略：只自动只读复核，绝不自动二次派发 svc（用户可点显式恢复再试一次）。
+                if (target == UsbRestoreTarget.MTP || target == UsbRestoreTarget.NO_ADB) {
+                    // 会话目标第一版策略：只自动只读复核，绝不自动二次派发恢复（用户可点显式恢复再试一次）。
                     return@withLock recordStopFailure(turnedOff, target, fixedMtpSession)
                 }
                 val offCompleted = scriptSucceeded || turnedOff == "Error: USB mode did not restore cleanly"

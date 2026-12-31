@@ -149,7 +149,9 @@ class RootManager(context: Context) {
 
         // 最终状态只从 stdout 的最后非空行解析；stderr 是诊断，不参与状态。
         val mtpPrefix = if (mtpBase != null) {
-            "ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='${mtpBase.origVendorConfig}' ISO_USB_EXPECTED_VIDPID='${mtpBase.expectedVidPid}' "
+            "ISO_USB_BASE_KIND='${mtpBase.baseKind}' ISO_USB_ORIG_VENDOR='${mtpBase.origVendorConfig}' " +
+                "ISO_USB_EXPECTED_VIDPID='${mtpBase.expectedVidPid}' " +
+                "ISO_USB_ORIG_PERSIST='${mtpBase.origPersistSys}' ISO_USB_ORIG_MTP='${if (mtpBase.origMtpLink) "1" else "0"}' "
         } else {
             ""
         }
@@ -194,7 +196,9 @@ class RootManager(context: Context) {
         val args = mutableListOf(if (recover) "recover" else "normal")
         if (budgetCs != null) args.add(budgetCs.coerceAtLeast(0L).toString())
         val mtpPrefix = if (mtpRestore != null) {
-            "ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='${mtpRestore.origVendorConfig}' ISO_USB_EXPECTED_VIDPID='${mtpRestore.expectedVidPid}' "
+            "ISO_USB_RESTORE_KIND='${mtpRestore.baseKind}' ISO_USB_ORIG_VENDOR='${mtpRestore.origVendorConfig}' " +
+                "ISO_USB_EXPECTED_VIDPID='${mtpRestore.expectedVidPid}' " +
+                "ISO_USB_ORIG_PERSIST='${mtpRestore.origPersistSys}' ISO_USB_ORIG_MTP='${if (mtpRestore.origMtpLink) "1" else "0"}' "
         } else {
             ""
         }

@@ -82,11 +82,14 @@ case "${ISO_USB_BASE_KIND:-}" in
     mtp)
         hal_mtp_target_valid || { echo "Error: Could not verify USB state"; exit 1; }
         HAL_BASE_KIND="mtp" ;;
+    no_adb)
+        hal_mtp_target_valid || { echo "Error: Could not verify USB state"; exit 1; }
+        HAL_BASE_KIND="no_adb" ;;
     *) echo "Error: Unsupported USB baseline (use charging mode with USB debugging enabled)"; exit 1 ;;
 esac
 if [ "$HAL_MODE" = "hal" ]; then
     usb_deadline_init "${ISO_USB_BUDGET_CS:-1000}" || exit 1
-    if [ "$(getprop persist.sys.usb.config 2>/dev/null | tr -d '\r\n')" != "adb" ]; then
+    if [ "$HAL_BASE_KIND" != "no_adb" ] && [ "$(getprop persist.sys.usb.config 2>/dev/null | tr -d '\r\n')" != "adb" ]; then
         echo "Error: Unsupported USB baseline (use charging mode with USB debugging enabled)"
         exit 1
     fi
@@ -109,6 +112,12 @@ if [ "$HAL_MODE" = "hal" ]; then
         # 预检在预装任何介质之前完成，任何一项失败都是零 configfs 写入。
         gadget_locate readonly || exit 1
         if ! hal_silent_prop_supported || ! hal_mtp_baseline_supported; then
+            echo "Error: Switch USB mode to charging in system settings before enabling sharing"
+            exit 1
+        fi
+    elif [ "$HAL_BASE_KIND" = "no_adb" ]; then
+        gadget_locate readonly || exit 1
+        if ! hal_no_adb_baseline_supported || ! hal_all_luns_empty; then
             echo "Error: Switch USB mode to charging in system settings before enabling sharing"
             exit 1
         fi
@@ -210,6 +219,11 @@ if [ "$HAL_MODE" = "hal" ]; then
     # 未完成的上次请求不属于本次；只允许从已核验的空闲基线预装。
     if [ "$HAL_BASE_KIND" = "mtp" ]; then
         if ! hal_mtp_topology_ok || ! hal_all_luns_empty; then
+            echo "Error: Recover USB mode before enabling sharing"
+            exit 1
+        fi
+    elif [ "$HAL_BASE_KIND" = "no_adb" ]; then
+        if ! hal_no_adb_baseline_supported || ! hal_all_luns_empty; then
             echo "Error: Recover USB mode before enabling sharing"
             exit 1
         fi
@@ -432,6 +446,10 @@ if [ "$HAL_MODE" = "hal" ]; then
         if ! hal_mtp_baseline_supported; then
             fail_preinstall "Error: USB mode changed during preparation; aborted without overriding" "$@"
         fi
+    elif [ "$HAL_BASE_KIND" = "no_adb" ]; then
+        if ! hal_no_adb_baseline_supported; then
+            fail_preinstall "Error: USB mode changed during preparation; aborted without overriding" "$@"
+        fi
     elif ! hal_persist_supported || ! hal_base_topology_ok; then
         fail_preinstall "Error: USB mode changed during preparation; aborted without overriding" "$@"
     fi
@@ -450,6 +468,17 @@ if [ "$HAL_MODE" = "hal" ]; then
         SVC_LIMIT=$((LEFT - 550))
         [ "$SVC_LIMIT" -gt 250 ] && SVC_LIMIT=250
         hal_svc_usb_once "" "$SVC_LIMIT" || echo "[usb] phase=request svc_rc_nonzero_waiting_readback" >&2
+    elif [ "$HAL_BASE_KIND" = "no_adb" ]; then
+        # 仅在内存中临时写 persist.sys.usb.config=adb（不写持久存储、不改用户 USB 调试开关），
+        # 让官方 usbd 按 param_2=1 路径读取 vendor.usb.config 拼出 mass_storage 组合。
+        if ! hal_silent_persist_sys "$ISO_USB_ORIG_PERSIST" adb; then
+            fail_preinstall "Error: Could not set vendor USB composition" "$@"
+        fi
+        if ! setprop vendor.usb.config mass_storage 2>/dev/null; then
+            hal_silent_persist_sys adb "$ISO_USB_ORIG_PERSIST" || true
+            fail_preinstall "Error: Could not set vendor USB composition" "$@"
+        fi
+        echo "[usb] phase=request source=silent_persist_vendor target=mass_storage" >&2
     elif ! setprop vendor.usb.config mass_storage 2>/dev/null; then
         fail_preinstall "Error: Could not set vendor USB composition" "$@"
     else
@@ -552,6 +581,45 @@ if [ "$HAL_MODE" = "hal" ]; then
                 echo "[usb] phase=rollback kept_media=link_still_present" >&2
             else
                 echo "[usb] phase=rollback kept_media=mtp_topology_not_stable" >&2
+            fi
+        fi
+        gadget_dump_state
+        echo "Error: Could not enable USB sharing through vendor USB HAL"
+        exit 1
+    fi
+    if [ "$HAL_BASE_KIND" = "no_adb" ]; then
+        # 无 ADB 开启超时回滚：内存 persist 恢复原值 + 厂商属性恢复开启前原值，回到原拓扑后再清本次介质。
+        if gadget_is_bound && our_link_present && ! hal_published_luns_read_only; then
+            echo "[usb] phase=rollback kept_media=writable_or_unknown" >&2
+            echo "Error: A LUN still holds media (eject it before stopping)"
+            exit 1
+        fi
+        CUR_V=$(getprop vendor.usb.config 2>/dev/null || true)
+        case "$CUR_V" in ""|adb|mass_storage) ;; *) CUR_V="foreign" ;; esac
+        if [ "$CUR_V" = "foreign" ] || ! hal_silent_persist_sys adb "$ISO_USB_ORIG_PERSIST"; then
+            echo "[usb] phase=rollback skipped=persist_or_vendor_changed" >&2
+        elif ! setprop vendor.usb.config "$ISO_USB_ORIG_VENDOR" 2>/dev/null; then
+            echo "[usb] phase=rollback failed=setprop_restore" >&2
+        else
+            RB_STABLE=-1
+            RB_TOPO_OK=0
+            while true; do
+                NOW=$(usb_now_cs) || break
+                [ "$NOW" -ge "$HAL_ROLLBACK_END" ] && break
+                if hal_no_adb_topology_ok; then
+                    [ "$RB_STABLE" -lt 0 ] && RB_STABLE=$((NOW + 20))
+                    if [ "$NOW" -ge "$RB_STABLE" ]; then RB_TOPO_OK=1; break; fi
+                else
+                    RB_STABLE=-1
+                fi
+                STEP=20
+                LEFT_R=$((HAL_ROLLBACK_END - NOW))
+                [ "$STEP" -gt "$LEFT_R" ] && STEP=$LEFT_R
+                [ "$STEP" -gt 0 ] && usb_sleep_cs "$STEP" || break
+            done
+            if [ "$RB_TOPO_OK" = "1" ] && ! our_link_present; then
+                cleanup_installed_hal_luns "$@"
+                hal_no_adb_restored_ok && echo "[usb] phase=rollback kind=no_adb_clean" >&2
             fi
         fi
         gadget_dump_state

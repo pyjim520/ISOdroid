@@ -461,7 +461,145 @@ hal_links_mtp_ok() {
 
 hal_mtp_target_valid() {
     [ "$HAL_MODE" = hal ] && [ -n "${ISO_USB_EXPECTED_VIDPID:-}" ] || return 1
-    case "${ISO_USB_ORIG_VENDOR-unset}" in ""|adb) return 0 ;; *) return 1 ;; esac
+    case "${ISO_USB_ORIG_VENDOR-unset}" in ""|adb) ;; *) return 1 ;; esac
+    case "${ISO_USB_BASE_KIND:-}" in mtp|"") return 0 ;; no_adb) ;; *) return 1 ;; esac
+    case "${ISO_USB_RESTORE_KIND:-}" in ""|mtp) return 0 ;; no_adb) ;; *) return 1 ;; esac
+    # no_adb 会话必须携带原始的 persist.sys.usb.config（非空且非 adb）与原始 MTP 链接标记。
+    if [ "${ISO_USB_BASE_KIND:-}" = no_adb ] || [ "${ISO_USB_RESTORE_KIND:-}" = no_adb ]; then
+        case "${ISO_USB_ORIG_PERSIST-unset}" in ""|unset|adb|*[!A-Za-z0-9_,.-]*) return 1 ;; esac
+        case "${ISO_USB_ORIG_MTP:-}" in 0|1) return 0 ;; *) return 1 ;; esac
+    fi
+    return 0
+}
+
+# 内存静默写 persist.sys.usb.config（绝不加 -p，绝不写持久存储，重启自动回到磁盘值），并回读确认。
+hal_silent_persist_sys() {
+    local CUR
+    CUR=$(getprop persist.sys.usb.config 2>/dev/null) || return 1
+    [ "$CUR" = "$1" ] || return 1
+    [ "$CUR" = "$2" ] && return 0
+    hal_mtp_timed 100 resetprop -n persist.sys.usb.config "$2" >/dev/null 2>&1 || return 1
+    CUR=$(getprop persist.sys.usb.config 2>/dev/null) && [ "$CUR" = "$2" ]
+}
+
+# 无 ADB 充电基线的物理拓扑核验：不含 mass_storage，仅 1 个有效链接（ADB 或开启前的 MTP 链接）且 UDC 已配置。
+hal_no_adb_topology_ok() {
+    local COUNT=0 HAS_MTP=0 HAS_ADB=0 L TARGET V
+    for L in "$CONFIG_PATH"/*; do
+        [ -L "$L" ] || continue
+        TARGET=$(readlink "$L" 2>/dev/null) || return 1
+        [ -d "$L" ] || return 1
+        case "$TARGET" in
+            */functions/ffs.adb) COUNT=$((COUNT + 1)); HAS_ADB=$((HAS_ADB + 1)) ;;
+            */functions/ffs.mtp) COUNT=$((COUNT + 1)); HAS_MTP=$((HAS_MTP + 1)) ;;
+            *) return 1 ;;
+        esac
+    done
+    [ "$COUNT" -le 1 ] || return 1
+    [ "${ISO_USB_ORIG_MTP:-0}" = 1 ] && [ "$HAS_MTP" != 1 ] && return 1
+    [ "${ISO_USB_ORIG_MTP:-0}" = 0 ] && [ "$HAS_ADB" != 1 ] && return 1
+    V=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    [ "$V" = "${ISO_USB_ORIG_VENDOR:-}" ] || return 1
+    [ "$(getprop persist.sys.usb.config 2>/dev/null)" = "${ISO_USB_ORIG_PERSIST:-}" ] || return 1
+    gadget_is_bound && [ "$(udc_state)" = configured ]
+}
+
+# 无 ADB 基线开启准入（预装前 LUN 空、提交前允许已预装介质）：
+# USB 调试设置关闭（adb_enabled=0）、Framework 记录为充电（未打印 current_functions）且 applied=true、
+# 解锁默认偏好为 0、当前未锁屏、支持 resetprop -n。
+hal_no_adb_baseline_supported() {
+    local P
+    P=$(getprop persist.sys.usb.config 2>/dev/null) || return 1
+    [ -n "$P" ] && [ "$P" != adb ] || return 1
+    [ "$P" = "${ISO_USB_ORIG_PERSIST:-}" ] || return 1
+    local PV V
+    PV=$(getprop persist.vendor.usb.config 2>/dev/null) || return 1
+    [ -z "$PV" ] || [ "$PV" = adb ] || return 1
+    V=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    [ "$V" = "${ISO_USB_ORIG_VENDOR:-}" ] || return 1
+    hal_no_adb_topology_ok || return 1
+    hal_silent_prop_supported || return 1
+    hal_read_adb && [ "$FW_ADB" = 0 ] || return 1
+    hal_read_framework && [ "$FW_LOCKED" = false ] && [ "$FW_UNLOCKED" = NONE ] || return 1
+    [ "$FW_CUR" = CHARGING ] && [ "$FW_APP" = 1 ]
+}
+
+# 无 ADB 会话恢复完整判据：物理拓扑 + 内存属性回到原值 + LUN 空 + Framework 仍为充电(applied)。
+hal_no_adb_restored_ok() {
+    hal_no_adb_topology_ok && hal_all_luns_empty || return 1
+    hal_read_framework && [ "$FW_CUR" = CHARGING ] && [ "$FW_APP" = 1 ]
+}
+
+# 恢复到无 ADB 开启前的原始状态：先弹空 LUN（调用方已保证），恢复内存 persist 与 vendor 原值，
+# 若物理拓扑已是原样（如静默准备后中断）则 0 切换直接成功；否则单次恢复厂商属性触发官方重组回到原组合。
+restore_hal_no_adb_mode() {
+    local STABLE_CS=60 STABLE_END=-1 LEFT LIMIT_SVC VC
+    if hal_no_adb_restored_ok; then
+        echo "[usb] phase=complete kind=no_adb_idempotent" >&2
+        return 0
+    fi
+    hal_silent_prop_supported && hal_all_luns_empty || return 1
+    # 不覆盖外部新增的陌生功能（如 PTP/RNDIS）：只允许我们的 mass_storage 或原始拓扑链接。
+    local L TARGET SAFE=1
+    for L in "$CONFIG_PATH"/*; do
+        [ -L "$L" ] || continue
+        TARGET=$(readlink "$L" 2>/dev/null || echo bad)
+        case "$TARGET" in
+            */functions/ffs.adb|*/functions/"$FUNC_NAME") ;;
+            */functions/ffs.mtp) [ "${ISO_USB_ORIG_MTP:-0}" = 1 ] || SAFE=0 ;;
+            *) SAFE=0 ;;
+        esac
+    done
+    [ "$SAFE" = 1 ] || { echo "[usb] phase=request skipped=external_mode" >&2; return 1; }
+
+    LEFT=$(usb_deadline_left_cs) || return 1
+    [ "$LEFT" -gt $((STABLE_CS + 50)) ] || return 1
+
+    VC=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    case "$VC" in ""|adb|mass_storage) ;; *) return 1 ;; esac
+
+    # 先把内存 persist 恢复原值，再恢复 vendor 原值触发官方 usbd 按原 persist 值重组（回到原拓扑，包括 ff40 默认组合）。
+    local CUR_P
+    CUR_P=$(getprop persist.sys.usb.config 2>/dev/null) || return 1
+    if [ "$CUR_P" != "$ISO_USB_ORIG_PERSIST" ]; then
+        hal_silent_persist_sys "$CUR_P" "$ISO_USB_ORIG_PERSIST" || return 1
+    fi
+    if [ "$VC" = "$ISO_USB_ORIG_VENDOR" ]; then
+        # vendor 已等于原值但物理未恢复：做一次基础值切换触发官方 usbd 回到原组合（受统一预算约束）。
+        if [ -z "$VC" ]; then
+            setprop vendor.usb.config adb >/dev/null 2>&1 || return 1
+        else
+            setprop vendor.usb.config "" >/dev/null 2>&1 || return 1
+        fi
+        usb_sleep_cs 50 || true
+    fi
+    if ! setprop vendor.usb.config "$ISO_USB_ORIG_VENDOR" >/dev/null 2>&1; then
+        return 1
+    fi
+
+    while true; do
+        local NOW STEP LEFT_ALL
+        NOW=$(usb_now_cs) || return 1
+        [ "$NOW" -ge "$USB_DEADLINE_END" ] && break
+        if hal_no_adb_topology_ok; then
+            [ "$STABLE_END" -lt 0 ] && STABLE_END=$((NOW + STABLE_CS))
+            if [ "$NOW" -ge "$STABLE_END" ] && hal_no_adb_restored_ok; then
+                echo "[usb] phase=complete kind=no_adb_stable" >&2
+                return 0
+            fi
+            STEP=$((STABLE_END - NOW))
+            [ "$STEP" -gt 20 ] && STEP=20
+            [ "$STEP" -le 0 ] && STEP=20
+        else
+            STABLE_END=-1
+            STEP=20
+        fi
+        LEFT_ALL=$((USB_DEADLINE_END - NOW))
+        [ "$STEP" -gt "$LEFT_ALL" ] && STEP=$LEFT_ALL
+        [ "$STEP" -gt 0 ] && usb_sleep_cs "$STEP" || break
+    done
+    echo "[usb] phase=failed reason=no_adb_not_converged" >&2
+    return 1
 }
 
 hal_mtp_identity_ok() {
