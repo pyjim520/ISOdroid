@@ -17,6 +17,13 @@ data class LunFact(
     val hasMedia: Boolean get() = backingPath.isNotEmpty()
 }
 
+/** 解锁默认 USB 功能偏好的三态：确认 0、确认非 0（MTP/PTP 等）、未知（读取失败或未检查）。 */
+enum class UnlockedUsbMode {
+    NONE,
+    NON_ZERO,
+    UNKNOWN
+}
+
 /**
  * USB 共享的只读运行时快照。
  *
@@ -37,7 +44,18 @@ data class UsbGadgetSnapshot(
     val transferLinkPresent: Boolean = false,
     /** 形如 0x18d1:4e11（或空串表示未读取到）。 */
     val vidPid: String = "",
-    val otherFunctionPresent: Boolean = false
+    val otherFunctionPresent: Boolean = false,
+    /** 有效 ffs.mtp 链接数量（仅 HAL 物理候选基线统计）。 */
+    val mtpLinkCount: Int = 0,
+    val ptpLinkPresent: Boolean = false,
+    val persistSysUsbConfig: String = "",
+    /** 已确认解锁默认偏好为 0（NONE）才能用于临时 MTP 基线准入；未知一律 UNKNOWN。 */
+    val unlockedMode: UnlockedUsbMode = UnlockedUsbMode.UNKNOWN,
+    /** 限时 dumpsys 已完整解析时非空：Framework 当前功能字符串（如 MTP）。 */
+    val fwCurrentFunctions: String? = null,
+    val fwCurrentApplied: Boolean? = null,
+    val fwScreenLocked: Boolean? = null,
+    val fwAdbEnabled: Boolean? = null
 ) {
     /**
      * 本应用是否正在共享。
@@ -75,6 +93,42 @@ data class UsbGadgetSnapshot(
     /** 小写 PID（不含 0x 前缀），解析不到时为空串。 */
     val idProduct: String?
         get() = vidPid.substringAfter(':', "").removePrefix("0x").lowercase().ifEmpty { null }
+
+    val idVendor: String?
+        get() = vidPid.substringBefore(':', "").removePrefix("0x").lowercase().takeIf { it.isNotEmpty() && vidPid.contains(':') }
+
+    /**
+     * 物理与属性上属于「临时 MTP + ADB」基线（尚未包含解锁默认偏好与锁屏判定）。
+     * 用于快照读取后对这类候选做额外 Framework 只读复核，或在开启前刷新其扩展字段。
+     */
+    val isHalTemporaryMtpPhysicalCandidate: Boolean
+        get() = halManaged && udcBound && !managedLinkPresent && udcState == "configured" &&
+            persistSysUsbConfig == "adb" &&
+            persistVendorUsbConfig in setOf("", "adb") &&
+            effectiveVendorConfig in setOf("", "adb") &&
+            mtpLinkCount == 1 && transferLinkPresent && !ptpLinkPresent &&
+            adbLinkPresent && !otherFunctionPresent &&
+            luns.none { it.hasMedia } &&
+            idVendor != null && idProduct != null && idProduct !in SHARING_PIDS
+
+    /** 快照完整满足临时 MTP 基线准入（含已确认解锁偏好为 0）。 */
+    val isHalTemporaryMtpBaseline: Boolean
+        get() = isHalTemporaryMtpPhysicalCandidate && unlockedMode == UnlockedUsbMode.NONE
+
+    /** 恢复目标为 MTP 时的验收：只按已核验的原始 VID/PID 比对，绝不用于写回身份。 */
+    fun halMtpBaselineRestored(expectedVidPid: String? = null): Boolean {
+        val vidOk = expectedVidPid == null || vidPid.equals(expectedVidPid, ignoreCase = true)
+        return halManaged && udcBound && udcState == "configured" &&
+            !managedLinkPresent && mtpLinkCount == 1 && transferLinkPresent && !ptpLinkPresent &&
+            adbLinkPresent && !otherFunctionPresent &&
+            (vendorUsbConfig.isEmpty() || vendorUsbConfig == "adb") &&
+            idVendor != null && idProduct != null && idProduct !in SHARING_PIDS && vidOk &&
+            fwCurrentFunctions == "MTP" && fwCurrentApplied == true
+    }
+
+    companion object {
+        val SHARING_PIDS: Set<String> = setOf("9015")
+    }
 }
 
 /**
@@ -125,6 +179,68 @@ object GadgetStateParser {
      * 返回失败时携带可展示的原因：结构不符、布尔值非法、数量不匹配，或脚本自己
      * 报出的 `Error: ...`。
      */
+    /** 扩展块内容；解析失败或缺失时返回 null（绝不因此让整个快照失败）。 */
+    private data class ExtFacts(
+        val mtpLinkCount: Int = 0,
+        val ptpLinkPresent: Boolean = false,
+        val persistSysUsbConfig: String = "",
+        val unlockedMode: UnlockedUsbMode = UnlockedUsbMode.UNKNOWN,
+        val fwCurrentFunctions: String? = null,
+        val fwCurrentApplied: Boolean? = null,
+        val fwScreenLocked: Boolean? = null,
+        val fwAdbEnabled: Boolean? = null
+    )
+
+    private fun parseExtAfterSuccess(lines: List<String>, successIndex: Int): ExtFacts? {
+        // EXT 紧跟在 Success 之后一行（允许空行跳过）
+        var idx = successIndex + 1
+        while (idx < lines.size && lines[idx].isEmpty()) idx++
+        if (lines.getOrNull(idx)?.trim() != "EXT") return null
+        val extStart = idx
+        // EXT 与 EndEXT 之间固定 10 行（EndEXT 在 extStart + 11）
+        val m = extStart + 1
+        val mtpCount = lines[m].trim().toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        val ptpFlag = lines[m + 1].trim().toFlag() ?: return null
+        val persistSys = lines[m + 2]
+        val fwValid = lines[m + 3].trim().toFlag()
+        val unlocked = when (lines[m + 6].trim()) {
+            "NONE" -> UnlockedUsbMode.NONE
+            "NON_ZERO" -> UnlockedUsbMode.NON_ZERO
+            else -> UnlockedUsbMode.UNKNOWN
+        }
+        if (fwValid != true) {
+            // 即使 dumpsys 成功解析，ADB 设置读取失败也属于 UNKNOWN。
+            return ExtFacts(
+                mtpLinkCount = mtpCount,
+                ptpLinkPresent = ptpFlag,
+                persistSysUsbConfig = persistSys
+            )
+        }
+        val cur = lines[m + 4]
+        val app = lines[m + 5].trim().toFlag()
+        val locked = when (lines[m + 7].trim()) {
+            "true" -> true
+            "false" -> false
+            else -> return ExtFacts(mtpLinkCount = mtpCount, ptpLinkPresent = ptpFlag, persistSysUsbConfig = persistSys)
+        }
+        val adb = lines[m + 8].trim().toFlag() ?: return ExtFacts(
+            mtpLinkCount = mtpCount, ptpLinkPresent = ptpFlag, persistSysUsbConfig = persistSys
+        )
+        if (cur.isEmpty() || app == null) {
+            return ExtFacts(mtpLinkCount = mtpCount, ptpLinkPresent = ptpFlag, persistSysUsbConfig = persistSys)
+        }
+        return ExtFacts(
+            mtpLinkCount = mtpCount,
+            ptpLinkPresent = ptpFlag,
+            persistSysUsbConfig = persistSys,
+            unlockedMode = unlocked,
+            fwCurrentFunctions = cur,
+            fwCurrentApplied = app,
+            fwScreenLocked = locked,
+            fwAdbEnabled = adb
+        )
+    }
+
     fun parse(raw: String): Result<UsbGadgetSnapshot> {
         // 保留空行：路径与 udcState 都可能是空行，过滤空行会破坏定长结构。
         val lines = raw.split('\n').map { it.trimEnd('\r') }
@@ -206,6 +322,7 @@ object GadgetStateParser {
                     ?: return Result.failure(IllegalArgumentException("Error: Invalid USB topology flags"))
             }
         }
+        val ext = parseExtAfterSuccess(body, end + extraLines) ?: ExtFacts()
 
         return Result.success(
             UsbGadgetSnapshot(
@@ -219,7 +336,15 @@ object GadgetStateParser {
                 adbLinkPresent = adbLink,
                 transferLinkPresent = transferLink,
                 vidPid = vidPid,
-                otherFunctionPresent = otherLink
+                otherFunctionPresent = otherLink,
+                mtpLinkCount = ext.mtpLinkCount,
+                ptpLinkPresent = ext.ptpLinkPresent,
+                persistSysUsbConfig = ext.persistSysUsbConfig,
+                unlockedMode = ext.unlockedMode,
+                fwCurrentFunctions = ext.fwCurrentFunctions,
+                fwCurrentApplied = ext.fwCurrentApplied,
+                fwScreenLocked = ext.fwScreenLocked,
+                fwAdbEnabled = ext.fwAdbEnabled
             )
         )
     }

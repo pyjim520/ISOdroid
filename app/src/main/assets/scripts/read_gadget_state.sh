@@ -27,6 +27,23 @@
 #   <vidPid，如 0x18d1:0x4e11，允许空行>
 #   <otherFunctionPresent 0|1>
 #   Success
+#
+# 可选 EXT 事实块追加在第一个 Success 之后（共 12 行），最后再以一行 Success 收尾：
+# 既保持 STATE 行号与原 7 行尾部紧邻第一个 Success 的位置不变，
+# 又让 tail -n1 和 status() 读到的最后一行仍是 Success；新解析器从第一个 Success 之后读 EXT。
+#   EXT
+#   <mtpLinkCount>
+#   <ptpLinkPresent 0|1>
+#   <persistSysUsbConfig，允许空行>
+#   <fwValid 0|1>
+#   <fwCurrentFunctions，允许空行>
+#   <fwCurrentApplied 1|0，允许空行>
+#   <fwUnlockedMode NONE|NON_ZERO|UNKNOWN>
+#   <fwScreenLocked true|false，允许空行>
+#   <fwAdbEnabled 1|0，允许空行>
+#   EndEXT
+# 物理上像临时 MTP 基线时才执行一次限时 dumpsys；dumpsys 失败只令 fwValid=0，
+# 绝不影响普通 STATE 快照（充电 / Legacy / 残留清理完全不受 dumpsys 影响）。
 
 # 只在已挂载的位置查找，绝不尝试挂载。
 iso_snapshot_root() {
@@ -82,6 +99,8 @@ AMBIGUOUS=0
 ADB_LINK=0
 TRANSFER_LINK=0
 OTHER_LINK=0
+MTP_LINK_COUNT=0
+PTP_LINK=0
 for cfg_dir in "$G_DIR"/configs/*; do
     [ -d "$cfg_dir" ] || continue
     for entry in "$cfg_dir"/*; do
@@ -93,8 +112,12 @@ for cfg_dir in "$G_DIR"/configs/*; do
             */functions/ffs.adb|*/functions/adb)
                 if [ -d "$RESOLVED" ] && [ "$ADB_LINK" -eq 0 ]; then ADB_LINK=1; else OTHER_LINK=1; fi
                 continue ;;
-            */functions/mtp.gs*|*/functions/ffs.mtp|*/functions/ptp.gs*|*/functions/ffs.ptp)
-                TRANSFER_LINK=1; continue ;;
+            */functions/mtp.gs*|*/functions/ffs.mtp)
+                TRANSFER_LINK=1
+                if [ -d "$RESOLVED" ]; then MTP_LINK_COUNT=$((MTP_LINK_COUNT + 1)); else OTHER_LINK=1; fi
+                continue ;;
+            */functions/ptp.gs*|*/functions/ffs.ptp)
+                TRANSFER_LINK=1; PTP_LINK=1; continue ;;
             *) OTHER_LINK=1; continue ;;
         esac
         if [ ! -d "$RESOLVED" ]; then
@@ -189,6 +212,85 @@ if [ -n "$ISO_LUN_DIRS" ]; then
     LUN_COUNT=$(printf '%s' "$ISO_LUN_DIRS" | grep -c .)
 fi
 
+# 只读附加属性：HAL 模式下才读取 vendor / persist 属性。
+USB_CFGFS=$(getprop sys.usb.configfs 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+HAL_MANAGED=0
+VENDOR_USB_CFG=""
+PERSIST_VENDOR_USB_CFG=""
+PERSIST_SYS_USB_CFG=""
+if [ "$USB_CFGFS" = "2" ]; then
+    HAL_MANAGED=1
+    VENDOR_USB_CFG=$(getprop vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+    PERSIST_VENDOR_USB_CFG=$(getprop persist.vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+    PERSIST_SYS_USB_CFG=$(getprop persist.sys.usb.config 2>/dev/null || true)
+    PERSIST_SYS_USB_CFG=$(printf '%s' "$PERSIST_SYS_USB_CFG" | tr -d '\r\n')
+fi
+
+# 限时 Framework 状态读取：只在物理上像临时 MTP 基线时执行。
+FW_VALID=0
+FW_CUR=""
+FW_APP=""
+FW_UNLOCKED="UNKNOWN"
+FW_LOCKED=""
+FW_ADB=""
+if [ "$HAL_MANAGED" = "1" ] && [ "$LINK_PRESENT" = "0" ] && \
+   [ "$MTP_LINK_COUNT" -ge 1 ] && [ "$PTP_LINK" = "0" ] && [ "$OTHER_LINK" = "0" ] && \
+   [ "$VENDOR_USB_CFG" != "mass_storage" ]; then
+    if command -v dumpsys >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            DUMPSYS_OUT=$(timeout 2 dumpsys usb 2>/dev/null || true)
+        else
+            DUMPSYS_OUT=$(dumpsys usb 2>/dev/null || true)
+        fi
+        if [ -n "$DUMPSYS_OUT" ]; then
+            PARSED=$(printf '%s\n' "$DUMPSYS_OUT" | awk '
+                /^[[:space:]]*handler=\{/ { if (in_h) bad=1; in_h=1; found=1; next }
+                in_h && /^[[:space:]]*\}[[:space:]]*$/ { in_h=0; closed=1; next }
+                in_h {
+                    line=$0
+                    sub(/^[[:space:]]*/, "", line)
+                    eq=index(line, "=")
+                    if (eq == 0) next
+                    k=substr(line, 1, eq-1)
+                    v=substr(line, eq+1)
+                    if (k == "current_functions") { ncf++; cf=v }
+                    else if (k == "current_functions_applied") { nap++; app=v }
+                    else if (k == "screen_unlocked_functions") { nul++ }
+                    else if (k == "screen_locked") { nsl++; sl=v }
+                }
+                END {
+                    if (found && closed && !bad && ncf <= 1 && nap == 1 && nsl == 1 && nul <= 1 &&
+                        (app == "true" || app == "false") && (sl == "true" || sl == "false")) {
+                        printf "OK\n%s\n%s\n%d\n%s\n", (ncf == 0 ? "CHARGING" : cf), app, (nul == 0 ? 0 : 1), sl
+                    } else {
+                        printf "BAD\n"
+                    }
+                }
+            ')
+            if [ "$(printf '%s\n' "$PARSED" | sed -n '1p')" = "OK" ]; then
+                FW_CUR=$(printf '%s\n' "$PARSED" | sed -n '2p')
+                APP_RAW=$(printf '%s\n' "$PARSED" | sed -n '3p')
+                [ "$APP_RAW" = "true" ] && FW_APP=1 || FW_APP=0
+                UL_RAW=$(printf '%s\n' "$PARSED" | sed -n '4p')
+                [ "$UL_RAW" = "0" ] && FW_UNLOCKED="NONE" || FW_UNLOCKED="NON_ZERO"
+                FW_LOCKED=$(printf '%s\n' "$PARSED" | sed -n '5p')
+                if command -v settings >/dev/null 2>&1; then
+                    if command -v timeout >/dev/null 2>&1; then
+                        FW_ADB=$(timeout 2 settings get global adb_enabled 2>/dev/null | tr -d '\r\n' || true)
+                    else
+                        FW_ADB=$(settings get global adb_enabled 2>/dev/null | tr -d '\r\n' || true)
+                    fi
+                fi
+                if [ "$FW_ADB" = "0" ] || [ "$FW_ADB" = "1" ]; then
+                    FW_VALID=1
+                else
+                    FW_ADB=""
+                fi
+            fi
+        fi
+    fi
+fi
+
 echo "STATE"
 echo "$UDC_BOUND"
 echo "$LINK_PRESENT"
@@ -247,15 +349,6 @@ done
 
 # 只读附加事实：供界面区分「不支持的系统 USB 模式」与「ISOdroid 留下的恢复异常」。
 # 不做任何属性写入、链接修改或拓扑切换。
-USB_CFGFS=$(getprop sys.usb.configfs 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
-HAL_MANAGED=0
-VENDOR_USB_CFG=""
-PERSIST_VENDOR_USB_CFG=""
-if [ "$USB_CFGFS" = "2" ]; then
-    HAL_MANAGED=1
-    VENDOR_USB_CFG=$(getprop vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
-    PERSIST_VENDOR_USB_CFG=$(getprop persist.vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
-fi
 VID=$(cat "$G_DIR/idVendor" 2>/dev/null)
 PID=$(cat "$G_DIR/idProduct" 2>/dev/null)
 if [ "$HAL_MANAGED" = 1 ] && [ -z "$PID" ]; then
@@ -270,4 +363,16 @@ echo "$ADB_LINK"
 echo "$TRANSFER_LINK"
 echo "$VID:$PID"
 echo "$OTHER_LINK"
+echo "Success"
+echo "EXT"
+echo "$MTP_LINK_COUNT"
+echo "$PTP_LINK"
+echo "$PERSIST_SYS_USB_CFG"
+echo "$FW_VALID"
+echo "$FW_CUR"
+echo "$FW_APP"
+echo "$FW_UNLOCKED"
+echo "$FW_LOCKED"
+echo "$FW_ADB"
+echo "EndEXT"
 echo "Success"
