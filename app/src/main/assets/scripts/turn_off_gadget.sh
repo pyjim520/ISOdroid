@@ -19,10 +19,10 @@ trap 'exit 1' INT TERM
 
 HAL_MODE=$(usb_hal_mode) || { echo "Error: Could not verify USB state"; exit 1; }
 case "${ISO_USB_RESTORE_KIND:-}" in
-    ""|mtp|no_adb) ;;
+    ""|mtp) ;;
     *) echo "Error: Could not verify USB state"; exit 1 ;;
 esac
-if [ -n "${ISO_USB_RESTORE_KIND:-}" ] && ! hal_mtp_target_valid; then
+if [ -n "${ISO_USB_RESTORE_KIND:-}" ] && ! hal_mtp_target_valid "$ISO_USB_RESTORE_KIND"; then
     echo "Error: Could not verify USB state"
     exit 1
 fi
@@ -32,6 +32,7 @@ if [ "$HAL_MODE" = "hal" ]; then
     fi
     usb_deadline_init "$BUDGET_CS" || exit 1
 fi
+
 gadget_locate || exit 1
 
 # Prevent init's mtp/mtp,adb ramdump rules from re-mounting ramdump into LUN 0 during restore.
@@ -68,15 +69,11 @@ if [ "$HAL_MODE" = "hal" ]; then
             exit 0
         fi
         gadget_dump_state
-        echo "Error: USB mode did not restore cleanly"
-        exit 1
-    elif [ "${ISO_USB_RESTORE_KIND:-}" = "no_adb" ]; then
-        if restore_hal_no_adb_mode; then
-            echo "Success"
-            exit 0
+        if [ "${FW_LOCKED:-}" = true ]; then
+            echo "Error: USB screen locked"
+        else
+            echo "Error: USB mode did not restore cleanly"
         fi
-        gadget_dump_state
-        echo "Error: USB mode did not restore cleanly"
         exit 1
     fi
     if restore_hal_usb_mode "$STOP_MODE"; then

@@ -63,7 +63,9 @@ data class UsbGadgetSnapshot(
      * 只看 UDC 非空是不够的：关闭本应用后 Android 的 MTP/ADB 仍可能绑定 UDC，
      * 因此必须同时确认本应用自己的 mass_storage 链接存在。
      */
-    val isSharing: Boolean get() = udcBound && managedLinkPresent
+    val isSharing: Boolean
+        get() = udcBound && managedLinkPresent && mtpLinkCount == 0 &&
+            !transferLinkPresent && !ptpLinkPresent && !otherFunctionPresent
 
     /**
      * 当前 HAL 有效厂商组合：vendor.usb.config 非空优先，为空时回退到持久厂商属性。
@@ -101,8 +103,9 @@ data class UsbGadgetSnapshot(
      * 物理与属性上属于「临时 MTP + ADB」基线（尚未包含解锁默认偏好与锁屏判定）。
      * 用于快照读取后对这类候选做额外 Framework 只读复核，或在开启前刷新其扩展字段。
      */
+    // 支持先开启共享、后接入电脑：判据只要求 UDC 已绑定，未插主机时 udcState 尚未到 configured。
     private val mtpTopologyOk: Boolean
-        get() = halManaged && udcBound && !managedLinkPresent && udcState == "configured" &&
+        get() = halManaged && udcBound && !managedLinkPresent &&
             persistSysUsbConfig == "adb" && persistVendorUsbConfig in setOf("", "adb") &&
             mtpLinkCount == 1 && transferLinkPresent && !ptpLinkPresent &&
             adbLinkPresent && !otherFunctionPresent &&
@@ -123,43 +126,37 @@ data class UsbGadgetSnapshot(
     fun halMtpBaselineRestored(expectedVidPid: String): Boolean =
         isHalTemporaryMtpBaseline && vidPid.equals(expectedVidPid, ignoreCase = true)
 
-    /**
-     * 无 ADB 充电基线候选（USB 调试关闭，persist.sys.usb.config 非 adb）：
-     * 用户在系统设置选了仅充电（Framework mCurrentFunctions=0，即未打印 current_functions），
-     * 物理上可能是纯 ADB 或厂商自己的默认组合（如小米的 ff40/ffs.mtp）。
-     */
+    // houji 的充电和真 MTP 物理形态相同，必须保留 Framework 的原始目标。
+    private val singleMtpTopology: Boolean
+        get() = halManaged && udcBound && !managedLinkPresent &&
+            transferLinkPresent && mtpLinkCount == 1 && !adbLinkPresent && !ptpLinkPresent &&
+            !otherFunctionPresent && vidPid == "0x2717:0xff40" &&
+            persistVendorUsbConfig in setOf("", "adb")
+
     val isHalNoAdbPhysicalCandidate: Boolean
-        get() = halManaged && udcBound && !managedLinkPresent && udcState == "configured" &&
-            persistSysUsbConfig.isNotEmpty() && persistSysUsbConfig != "adb" &&
-            persistVendorUsbConfig in setOf("", "adb") &&
-            vendorUsbConfig in setOf("", "adb") &&
-            luns.none { it.hasMedia } && otherFunctionPresent.not() && !ptpLinkPresent &&
-            idVendor != null && idProduct != null && idProduct !in SHARING_PIDS
+        get() = singleMtpTopology && persistSysUsbConfig == "none" &&
+            vendorUsbConfig.isEmpty() && persistVendorUsbConfig.isEmpty() && luns.none { it.hasMedia }
 
     val isHalNoAdbBaseline: Boolean
         get() = isHalNoAdbPhysicalCandidate && unlockedMode == UnlockedUsbMode.NONE &&
-            fwCurrentFunctions == "CHARGING" && fwCurrentApplied == true &&
+            fwCurrentFunctions in setOf("CHARGING", "MTP") && fwCurrentApplied == true &&
             fwScreenLocked == false && fwAdbEnabled == false
 
-    /**
-     * 无 ADB 会话恢复验收：精确回到开启前的物理拓扑（链接类型集合与 VID/PID）及内存 persist.sys.usb.config，
-     * 且 LUN 无介质。注意：若开启前系统本身处于厂商的 ff40 组合，这里按原样比对，不要求也不尝试修复 ROM。
-     */
+    val hasPureStorageLink: Boolean
+        get() = halManaged && managedLinkPresent && vidPid == "0x05c6:0xf000" && !adbLinkPresent &&
+            !transferLinkPresent && !otherFunctionPresent && !ptpLinkPresent && mtpLinkCount == 0 &&
+            vendorUsbConfig.isEmpty() && persistVendorUsbConfig.isEmpty() && persistSysUsbConfig == "none"
+
+    val isPureStorage: Boolean get() = udcBound && hasPureStorageLink
+
     fun halNoAdbBaselineRestored(
         expectedVidPid: String,
         origVendorConfig: String,
         origPersistSys: String,
-        origMtpLink: Boolean
-    ): Boolean =
-        halManaged && udcBound && udcState == "configured" &&
-            !managedLinkPresent && luns.none { it.hasMedia } &&
-            vendorUsbConfig == origVendorConfig &&
-            persistSysUsbConfig == origPersistSys &&
-            transferLinkPresent == origMtpLink &&
-            mtpLinkCount == (if (origMtpLink) 1 else 0) &&
-            adbLinkPresent == !origMtpLink && !ptpLinkPresent && !otherFunctionPresent &&
-            vidPid.equals(expectedVidPid, ignoreCase = true) &&
-            fwCurrentFunctions == "CHARGING" && fwCurrentApplied == true
+        expectedFunction: String
+    ): Boolean = isHalNoAdbBaseline && vidPid == expectedVidPid &&
+        vendorUsbConfig == origVendorConfig && persistSysUsbConfig == origPersistSys &&
+        fwCurrentFunctions == expectedFunction
 
     companion object {
         val SHARING_PIDS: Set<String> = setOf("9015")

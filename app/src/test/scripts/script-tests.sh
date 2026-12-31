@@ -852,7 +852,9 @@ while [ "$CHANGED" = "1" ]; do
                     printf '0x2717' > "$G/idVendor"
                     printf '%s' "$MPID" > "$G/idProduct"
                     ln -s "../../functions/ffs.mtp" "$CFG/function0"
-                    ln -s "../../functions/ffs.adb" "$CFG/function1"
+                    if [ "$(cat "$R/adb_enabled" 2>/dev/null || echo 1)" = 1 ]; then
+                        ln -s "../../functions/ffs.adb" "$CFG/function1"
+                    fi
                     printf 'mtp' > "$R/java_funcs"
                     printf '1' > "$R/java_applied"
                     ;;
@@ -1336,14 +1338,14 @@ rm -f "$R/usb_gadget/g1/configs/b.1/function0"
 ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
 mk_hal_on "$R" "$WORK/hal-mtp-base-on.sh"
 OUT=$(sh "$WORK/hal-mtp-base-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "HAL 开启预检拒绝 MTP 运行基线" "Error: Switch USB mode to charging in system settings before enabling sharing" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "HAL 开启预检拒绝 MTP 运行基线" "Error: Unsupported USB baseline" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "HAL 拒绝 MTP 基线时零副作用（未调 HAL、未装 LUN）" "0/no" "$(cat "$R/hal_calls")/$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
 
 setup_hal_tree hal-no-adb-prop
 printf 'none' > "$R/props/persist.sys.usb.config"
 mk_hal_on "$R" "$WORK/hal-noadb-on.sh"
 OUT=$(sh "$WORK/hal-noadb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "HAL 拒绝 persist.sys.usb.config!=adb" "Error: Unsupported USB baseline (use charging mode with USB debugging enabled)" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "HAL 拒绝 persist.sys.usb.config!=adb" "Error: Unsupported USB baseline" "$(printf '%s\n' "$OUT" | tail -n1)"
 
 # ---------- H11/H12：关闭恢复态核验拒绝 FF48 只有 ADB、拒绝无 ADB 链接 / 未绑定 UDC ----------
 setup_hal_tree hal-bad-pid
@@ -1835,7 +1837,7 @@ printf 'MTP' > "$R/unlocked_funcs"
 mk_hal_on "$R" "$WORK/m03-on.sh"
 OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_BUDGET_CS=1000 \
     sh "$WORK/m03-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "M03 解锁默认偏好 MTP 拒绝开启且零写入" "Error: Switch USB mode to charging in system settings before enabling sharing|0|0|0|no" \
+check "M03 解锁默认偏好 MTP 拒绝开启且零写入" "Error: USB default functions enabled|0|0|0|no" \
     "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")|$(hal_rp_writes)|$(wc -l < "$R/setprop.log" | tr -d ' ')|$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
 
 # M03b: 解锁偏好为 PTP（非零非 MTP）同样拒绝
@@ -1851,7 +1853,7 @@ printf '1' > "$R/dumpsys_fail"
 mk_hal_on "$R" "$WORK/m04-on.sh"
 mk_read "$R" "$WORK/m04-read.sh"
 OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' sh "$WORK/m04-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "M04 dumpsys 截断时 MTP 准入拒绝" "Error: Switch USB mode to charging in system settings before enabling sharing" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "M04 dumpsys 截断时 MTP 准入拒绝" "Error: Could not verify USB state" "$(printf '%s\n' "$OUT" | tail -n1)"
 check "M04 dumpsys 失败不影响普通 STATE 快照" "Success" "$(sh "$WORK/m04-read.sh" 2>/dev/null | tail -n1)"
 
 setup_hal_tree hal-m04-charging
@@ -1865,7 +1867,7 @@ setup_hal_mtp_tree hal-m05-rpno
 printf '1' > "$R/rp_no_n"
 mk_hal_on "$R" "$WORK/m05-on.sh"
 OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' sh "$WORK/m05-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "M05 resetprop 不支持 -n 时拒绝开启且 0 属性写入 0 svc" "Error: Switch USB mode to charging in system settings before enabling sharing|0|0" \
+check "M05 resetprop 不支持 -n 时拒绝开启且 0 属性写入 0 svc" "Error: USB root capability unavailable|0|0" \
     "$(printf '%s\n' "$OUT" | tail -n1)|$(wc -l < "$R/setprop.log" | tr -d ' ')|$(cat "$R/svc_count")"
 
 # M06: resetprop -n 修改 vendor.usb.config 失败 -> 不派发 svc
@@ -1944,7 +1946,7 @@ printf 'true' > "$R/java_screen_locked"
 mk_hal_off "$R" "$WORK/m15-off.sh"
 OUT=$(ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
     sh "$WORK/m15-off.sh" normal 400 2>&1)
-check "M15 关闭前发现已锁屏时不派发恢复 svc" "Error: USB mode did not restore cleanly|0" \
+check "M15 关闭前发现已锁屏时不派发恢复 svc" "Error: USB screen locked|0" \
     "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")"
 
 # 中断在静默写入后，MTP 保持原样：快照要能识别，显式恢复不重枚举。
@@ -1968,7 +1970,10 @@ check "无 device_manager 的孤立 handler 不能令快照通过准入" "0" "$(
 rm -f "$R/custom_dump"
 printf 'addressed' > "$R/class/udc/fake-udc/state"
 OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/inconsistent-off.sh" normal 300 2>&1)
-check "未 configured 时不报 MTP 恢复成功、不重开文件传输" "1|0" "$?|$(cat "$R/svc_count")"
+check "UDC 已绑定未 configured 时物理基线达成可正常恢复" "0|1" "$?|$(printf '%s\n' "$OUT" | tail -n1 | grep -c '^Success$')"
+printf 'not attached' > "$R/class/udc/fake-udc/state"
+OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/inconsistent-off.sh" normal 300 2>&1)
+check "未接主机(not attached)时重复恢复幂等成功" "0|1" "$?|$(printf '%s\n' "$OUT" | tail -n1 | grep -c '^Success$')"
 printf 'configured' > "$R/class/udc/fake-udc/state"
 OUT=$(ISO_USB_BASE_KIND=mtp ISO_USB_EXPECTED_VIDPID=0x2717:0xff40 SVC_SYNC=1 sh "$WORK/inconsistent-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
 check "开启前 VID/PID 已变化，拒绝写入" "1|0|0" "$?|$(hal_rp_writes)|$(cat "$R/svc_count")"
@@ -2123,143 +2128,166 @@ VM_LINE2=$(grep '^VMODE' "$BF_SK")
 check "共享态中重复开启不覆盖原 VMODE 快照" "ptp" "$(printf '%s' "$VM_LINE2" | cut -f2)"
 
 # =====================================================================
-# 无 ADB 充电基线（persist.sys.usb.config != adb, adb_enabled=0）专项测试
-# =====================================================================
-echo
-echo "=== 无 ADB 充电基线：内存临时 persist + 原厂商组合开启与还原 ==="
+# Debug F000：模拟实测 HAL 回调与 mServerHolder。禁止触发 usbd 或写任何属性。
+echo "=== houji: HAL NONE -> F000 -> FF40 charge bridge -> optional MTP ==="
 export FAKE_ROOT ISO_UPTIME_FILE
-
-setup_no_adb_tree() {
-    setup_hal_tree "$1"
-    R="$WORK/$1"
-    rm -f "$R/usb_gadget/g1/configs/b.1/function0"
-    ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
-    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
-    printf '0xff40' > "$R/usb_gadget/g1/idProduct"
-    printf 'none' > "$R/props/persist.sys.usb.config"
-    printf '0' > "$R/adb_enabled"
-    printf '' > "$R/java_funcs"
-    printf '1' > "$R/java_applied"
-    install_no_adb_shims "$R"
-}
-
-install_no_adb_shims() {
-    R="$1"
-    mkdir -p "$R/nab_bin"
-    cat > "$R/nab_bin/setprop" <<'SHIM'
+PURE_SRC="$SRC_DIR/../../../debug/assets/scripts/pure_storage.sh"
+[ -f "$PURE_SRC" ] || exit 1
+PB="$WORK/purebin"
+mkdir -p "$PB"
+cat > "$PB/sha256sum" <<'SHIM'
+#!/bin/sh
+[ ! -f "$FAKE_ROOT/wrong_hal" ] || exit 1
+echo "5bbbe759f98daddd6f98bd6f13a89180d77009e0b73b4ad5a9e2798c0c6bd743  $1"
+SHIM
+cat > "$PB/app_process" <<'SHIM'
+#!/bin/sh
+[ "$CLASSPATH" = "/fake/debug app.apk" ] && [ "$1" = /system/bin ] &&
+    [ "$2" = io.github.pyjim520.isodroid.usb.GadgetClient ] || exit 1
+R=$FAKE_ROOT
+G=$R/usb_gadget/g1
+C=$G/configs/b.1
+case "$3" in
+    get) cat "$R/hal_state";;
+    none)
+        echo NONE >> "$R/actions"
+        [ ! -f "$R/refuse" ] || exit 1
+        [ ! -s "$R/java_funcs" ] && [ ! -s "$G/functions/mass_storage.0/lun.0/file" ] || exit 1
+        : > "$G/UDC"
+        rm -f "$C/function0" "$G/os_desc/b.1"
+        echo '0:3' > "$R/hal_state"
+        if [ -f "$R/takeover" ]; then ln -s ../../functions/ffs.ptp "$C/function0"; fi
+        if [ -f "$R/fail_lun" ]; then rm -f "$G/functions/mass_storage.0/lun.0/ro"; mkdir "$G/functions/mass_storage.0/lun.0/ro"; fi
+        echo '0:0';;
+    restore)
+        echo RESTORE >> "$R/actions"
+        [ ! -s "$G/functions/mass_storage.0/lun.0/file" ] || exit 1
+        [ ! -f "$R/hang" ] || { echo '4:0'; exit 0; }
+        rm -f "$C/function0"
+        ln -s ../../functions/ffs.mtp "$C/function0"
+        ln -s ../configs/b.1 "$G/os_desc/b.1"
+        echo 0x2717 > "$G/idVendor"; echo 0xff40 > "$G/idProduct"
+        echo mtp > "$C/strings/0x409/configuration"
+        echo a600000.dwc3 > "$G/UDC"
+        echo '4:2' > "$R/hal_state"
+        echo '4:0';;
+    *) exit 1;;
+esac
+SHIM
+cat > "$PB/svc" <<'SHIM'
 #!/bin/sh
 R=$FAKE_ROOT
-if [ "$1" != "vendor.usb.config" ]; then
-    printf '%s' "$2" > "$R/props/$1"
-    exit 0
-fi
-printf 'setprop:%s=%s\n' "$1" "$2" >> "$R/setprop.log"
-printf '%s' "$2" > "$R/props/$1"
-P=$(cat "$R/props/persist.sys.usb.config" 2>/dev/null)
-DELAY=$(cat "$R/hal_delay" 2>/dev/null || echo 20)
-VT=$(cat "$R/vtime" 2>/dev/null || echo 0)
-N=$(cat "$R/req_seq" 2>/dev/null || echo 0); N=$((N + 1))
-echo "$N" > "$R/req_seq"; echo "$N" > "$R/latest_req"
-mkdir -p "$R/queue"
-if [ "$P" = "adb" ]; then
-    EFF_V=$(cat "$R/props/vendor.usb.config" 2>/dev/null)
-    [ -z "$EFF_V" ] && EFF_V=$(cat "$R/props/persist.vendor.usb.config" 2>/dev/null)
-    case "$EFF_V" in mass_storage) TGT=mass_storage ;; *) TGT=base_adb ;; esac
-else
-    TGT=no_adb_rom_charge
-fi
-echo "$((VT + DELAY)):$TGT:$N" > "$R/queue/$((VT + DELAY)).$N"
-hal_step "$R"
-exit 0
+[ "$1 $2" = "usb setFunctions" ] || exit 1
+case "${3:-}" in
+    mtp)
+        echo MTP >> "$R/actions"
+        # 不经过已配置的 FF40，旧的未开放存储 server 会继续存活。
+        [ "$(cat "$R/hal_state")" = 4:2 ] && [ "$(cat "$R/usb_gadget/g1/idProduct")" = 0xff40 ] &&
+            [ "$(cat "$R/class/udc/a600000.dwc3/state")" = configured ] && echo unlocked > "$R/server"
+        printf mtp > "$R/java_funcs";;
+    "")
+        echo CHARGING >> "$R/actions"
+        : > "$R/java_funcs";;
+    *) exit 1;;
+esac
 SHIM
-    chmod +x "$R/nab_bin/setprop"
-    cat > "$R/nab_bin/hal_step" <<SHIM
+cat > "$PB/sleep" <<'SHIM'
 #!/bin/sh
-R="\$1"
-for q in "\$R"/queue/*; do
-    [ -f "\$q" ] || continue
-    case "\$(cat "\$q")" in
-        *:no_adb_rom_charge:*)
-            SPEC=\$(cat "\$q"); DUE=\${SPEC%%:*}
-            VT=\$(cat "\$R/vtime")
-            if [ "\$DUE" -le "\$VT" ]; then
-                rm -f "\$q"
-                G="\$R/usb_gadget/g1"; CFG="\$G/configs/b.1"
-                if [ -n "\$(cat "\$G/UDC")" ]; then echo "\$(( \$(cat "\$R/disconnects") + 1 ))" > "\$R/disconnects"; fi
-                echo "\$(( \$(cat "\$R/hal_calls") + 1 ))" > "\$R/hal_calls"
-                for l in "\$CFG"/*; do [ -L "\$l" ] && rm -f "\$l"; done
-                printf '0x2717' > "\$G/idVendor"; printf '0xff40' > "\$G/idProduct"
-                ln -s "../../functions/ffs.mtp" "\$CFG/function0"
-                printf 'fake-udc' > "\$G/UDC"
-                printf 'configured' > "\$R/class/udc/fake-udc/state"
-            fi ;;
-    esac
-done
-exec "$WORK/halbin/hal_step" "\$@"
+R=$FAKE_ROOT
+CS=$(awk -v d="$1" 'BEGIN{printf "%d", d*100}')
+NEXT=$(( $(cat "$R/vtime") + CS ))
+printf '%s' "$NEXT" > "$R/vtime"
+printf '%d.%02d 0.00\n' $((NEXT/100)) $((NEXT%100)) > "$R/uptime"
+if [ -f "$R/lock_bridge" ] && grep -q RESTORE "$R/actions"; then echo true > "$R/java_screen_locked"; fi
 SHIM
-    chmod +x "$R/nab_bin/hal_step"
-    # In PATH, put halbin's sleep/getprop and our wrappers first (exclude original setprop by dir order: nab_bin first, halbin second)
-    ln -sf "$WORK/halbin/sleep" "$R/nab_bin/sleep"
-    ln -sf "$WORK/halbin/getprop" "$R/nab_bin/getprop"
-    ln -sf "$WORK/halbin/dumpsys" "$R/nab_bin/dumpsys"
-    ln -sf "$WORK/halbin/resetprop" "$R/nab_bin/resetprop"
-    ln -sf "$WORK/halbin/settings" "$R/nab_bin/settings"
-    ln -sf "$WORK/halbin/svc" "$R/nab_bin/svc"
-    ln -sf "$WORK/halbin/timeout" "$R/nab_bin/timeout" 2>/dev/null || true
+chmod +x "$PB/"*
+setup_pure() {
+    setup_hal_tree "pure-$1"
+    G="$R/usb_gadget/g1";C="$G/configs/b.1";L="$(LUN_DIR "$R" 0)"
+    mkdir -p "$G/os_desc" "$C/strings/0x409"
+    mv "$R/class/udc/fake-udc" "$R/class/udc/a600000.dwc3"
+    echo a600000.dwc3 > "$G/UDC"
+    echo a600000.dwc3 > "$R/props/sys.usb.controller"
+    echo houji > "$R/props/ro.product.device"
+    echo stopped > "$R/props/init.svc.usbd"
+    echo running > "$R/props/init.svc.vendor.usbgadget-hal"
+    echo 0x2717 > "$G/idVendor";echo 0xff40 > "$G/idProduct"
+    echo none > "$R/props/persist.sys.usb.config";echo 0 > "$R/adb_enabled"
+    echo 1 > "$L/removable"
+    echo '4:2' > "$R/hal_state"
+    : > "$R/actions"
+    ln -s ../configs/b.1 "$G/os_desc/b.1"
+    ln -sfn ../../functions/ffs.mtp "$C/function0"
+    { ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh"; ROOT_SUBST "$R" < "$PURE_SRC"; } > "$R/pure.sh"
 }
+pure_run() {
+    OUT=$(env PATH="$PB:$WORK/halbin:$PATH" ISO_GADGET_APK="/fake/debug app.apk" sh "$R/pure.sh" "$@" 2>&1)
+    RC=$?
+    LAST=$(printf '%s\n' "$OUT" | tail -1)
+}
+actions() { paste -sd ',' "$R/actions"; }
+for target in f000_charge f000_mtp; do
+    setup_pure "$target"
+    if [ "$target" = f000_mtp ];then printf mtp > "$R/java_funcs"; fi
+    pure_run probe
+    check "$target 只读探测" '0|Success|' "$RC|$LAST|$(actions)"
+    pure_run on "$target" 1400 "$H_ISO"
+    check "$target 开启" '0|Success' "$RC|$LAST"
+    check "$target F000 唯一链接与只读光盘" "0x05c6|0xf000|1|1|1|$H_ISO" \
+        "$(cat "$G/idVendor")|$(cat "$G/idProduct")|$(find "$C" -type l | wc -l)|$(cat "$L/ro")|$(cat "$L/cdrom")|$(cat "$L/file")"
+    check "$target 只有 mass_storage.0" yes "$([ "$C/function0" -ef "$G/functions/mass_storage.0" ] && echo yes)"
+    mk_read "$R" "$R/read.sh"
+    SNAP=$(env PATH="$PB:$WORK/halbin:$PATH" sh "$R/read.sh")
+    check "$target 共享中也回读逻辑功能与调试设置" 'CHARGING|0' "$(printf '%s\n' "$SNAP"|awk '/^EXT$/{n=NR} n&&NR==n+5{f=$0} n&&NR==n+9{print f "|" $0}')"
+    pure_run off "$target" 1000
+    check "$target 有介质不能拆链" "1|$H_ISO" "$RC|$(cat "$L/file")"
+    : > "$L/file";echo 0 > "$L/ro";echo 0 > "$L/cdrom"
+    pure_run off "$target" 1000
+    check "$target 关闭" "0|Success|0xff40" "$RC|$LAST|$(cat "$G/idProduct")"
+    pure_run off "$target" 1000
+    expected=NONE,RESTORE
+    if [ "$target" = f000_mtp ];then
+        expected=CHARGING,NONE,RESTORE,MTP
+        check "$target 先还原充电再请求文件传输" unlocked "$(cat "$R/server")"
+    fi
+    check "$target 幂等，不多发请求" "0|$expected" "$RC|$(actions)"
+    check "$target 不写属性" "0|0|none" "$(wc -l < "$R/setprop.log")|$(wc -l < "$R/resetprop.log")|$(cat "$R/props/persist.sys.usb.config")"
+done
 
-setup_no_adb_tree no-adb-na01
-R="$WORK/no-adb-na01"
-mk_hal_on "$R" "$WORK/na01-on.sh"
-mk_hal_off "$R" "$WORK/na01-off.sh"
-NAB_ARGS="ISO_USB_ORIG_PERSIST=none ISO_USB_ORIG_MTP=1 ISO_USB_ORIG_VENDOR= ISO_USB_EXPECTED_VIDPID=0x2717:0xff40"
-NAB_PATH="$R/nab_bin:$PATH"
-
-OUT=$(env PATH="$NAB_PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_BASE_KIND=no_adb $NAB_ARGS \
-    sh "$WORK/na01-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "NA01 无 ADB 基线开启 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "NA01 开启内存 persist 为 adb（磁盘未持久写）、0 次 svc、1 次重枚举" \
-    "1/0/1/adb" "$(cat "$R/disconnects")/$(cat "$R/svc_count")/$(cat "$R/hal_calls")/$(cat "$R/props/persist.sys.usb.config")"
-check "NA01 开启后链接为 ffs.adb+mass_storage.0（无 ffs.mtp）" "1/0/1" \
-    "$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c mass_storage)/$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c ffs.mtp || true)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.adb)"
-
-echo "" > "$(LUN_DIR "$R" 0)/file"
-hal_reset_metrics
-OUT=$(env PATH="$NAB_PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_RESTORE_KIND=no_adb $NAB_ARGS \
-    sh "$WORK/na01-off.sh" normal 800 2>&1)
-check "NA02 无 ADB 关闭恢复 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "NA02 关闭后 persist 内存恢复 none、拓扑回到原 0xff40 ffs.mtp、无 mass_storage 链接" \
-    "none|0x2717:0xff40|0" \
-    "$(cat "$R/props/persist.sys.usb.config")|$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")|$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c mass_storage || true)"
-
-printf '0' > "$R/hal_calls"
-printf '0' > "$R/disconnects"
-printf '0' > "$R/svc_count"
-: > "$R/resetprop.log"
-: > "$R/setprop.log"
-OUT=$(env PATH="$NAB_PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_RESTORE_KIND=no_adb $NAB_ARGS \
-    sh "$WORK/na01-off.sh" normal 800 2>&1)
-check "NA03 无 ADB 重复关闭幂等 0 写入" "Success|0|0|0" \
-    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/hal_calls")|$(wc -l < "$R/setprop.log" | tr -d ' ')|$(grep -c '^-n ' "$R/resetprop.log" || true)"
-
-setup_no_adb_tree no-adb-reject
-R="$WORK/no-adb-reject"
-mk_hal_on "$R" "$WORK/na-rej-on.sh"
-printf '1' > "$R/adb_enabled"
-OUT=$(env PATH="$R/nab_bin:$PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_BASE_KIND=no_adb $NAB_ARGS sh "$WORK/na-rej-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "NA04 adb_enabled=1 时拒绝 no_adb 准入且零副作用" "Error: Switch USB mode to charging in system settings before enabling sharing|0|no" \
-    "$(printf '%s\n' "$OUT" | tail -n1)|$(grep -c '^-n ' "$R/resetprop.log" || true)|$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
-
-# NA05: 开启超时回滚：让 mass_storage 目标在开启窗口内永不生效
-setup_no_adb_tree no-adb-rb
-R="$WORK/no-adb-rb"
-mk_hal_on "$R" "$WORK/na-rb-on.sh"
-printf '1' > "$R/sim_comp_fail"
-printf '150' > "$R/hal_delay"
-OUT=$(env PATH="$R/nab_bin:$PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" ISO_USB_BASE_KIND=no_adb $NAB_ARGS ISO_USB_BUDGET_CS=1400 \
-    sh "$WORK/na-rb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "NA05 无 ADB 开启失败回滚后 persist 恢复原值、回到原拓扑且 LUN 清空" "none|0x2717:0xff40|empty" \
-    "$(cat "$R/props/persist.sys.usb.config")|$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")|$([ -z "$(cat "$(LUN_DIR "$R" 0)/file")" ] && echo empty || echo nonempty)"
+for x in locked preference wrong_hal debug_on pid foreign refuse takeover fail_lun missing; do
+    setup_pure "$x"
+    case "$x" in
+        locked) echo true > "$R/java_screen_locked";;
+        preference) echo MTP > "$R/unlocked_funcs";;
+        debug_on) echo 1 > "$R/adb_enabled";;
+        pid) echo 0xff48 > "$G/idProduct";;
+        foreign) echo rndis > "$R/props/vendor.usb.config";;
+        missing) echo '4:3' > "$R/hal_state";;
+        *) touch "$R/$x";;
+    esac
+    pure_run on f000_charge 1200 "$H_ISO"
+    expect=""
+    case "$x" in
+        refuse|takeover) expect=NONE;;
+        fail_lun) expect=NONE,RESTORE;;
+    esac
+    check "F000 $x：拒绝/安全收尾，不发布" "1|$expect|" "$RC|$(actions)|$(cat "$L/file")"
+    check "F000 $x：不遗留脚本锁" yes "$([ ! -e "$R/tmp/.isodroid_usb.lock" ] && echo yes)"
+done
+setup_pure lock-bridge
+printf mtp > "$R/java_funcs"
+pure_run on f000_mtp 1400 "$H_ISO"
+: > "$L/file"
+touch "$R/lock_bridge"
+pure_run off f000_mtp 1150
+check "桥接后锁屏：停在充电，不重新开放 MTP" "1|CHARGING,NONE,RESTORE|0xff40" "$RC|$(actions)|$(cat "$G/idProduct")"
+setup_pure timeout
+printf mtp > "$R/java_funcs"
+pure_run on f000_mtp 1400 "$H_ISO"
+: > "$L/file";touch "$R/hang"
+off_start=$(cat "$R/vtime")
+pure_run off f000_mtp 900
+check "HAL 回调成功但拓扑未恢复：限时失败不继续 MTP" "1|CHARGING,NONE,RESTORE|900" "$RC|$(actions)|$(( $(cat "$R/vtime") - off_start ))"
 
 unset FAKE_ROOT ISO_UPTIME_FILE
 export PATH="$WORK/test-bin:$PATH"

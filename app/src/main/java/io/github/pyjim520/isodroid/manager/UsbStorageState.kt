@@ -1,9 +1,11 @@
 package io.github.pyjim520.isodroid.manager
 
+import io.github.pyjim520.isodroid.BuildConfig
 import io.github.pyjim520.isodroid.models.DiskItem
 import io.github.pyjim520.isodroid.models.LunFact
 import io.github.pyjim520.isodroid.models.MountAssociation
 import io.github.pyjim520.isodroid.models.MountAssociationSet
+import io.github.pyjim520.isodroid.models.UnlockedUsbMode
 import io.github.pyjim520.isodroid.models.UsbGadgetSnapshot
 import kotlinx.serialization.InternalSerializationApi
 import java.util.UUID
@@ -142,7 +144,8 @@ data class UsbStorageState(
     val recoveryPending: Boolean = false,
     /** 只读检查 resetprop 是否声明支持 -n；实际写入由脚本在用户操作中核验。 */
     val mtpSilentPropSupported: Boolean = false,
-    /** 存在尚未核验完成的 MTP 恢复会话（用于驱动恢复按钮并阻止在异常态重新开启）。 */
+    val pureStorageSession: Boolean = false,
+    /** 存在尚未核验完成的会话恢复目标。 */
     val mtpSessionPending: Boolean = false,
     /** 经同一 boot 的会话与原始身份核实，静默准备后尚未发布共享。 */
     val interruptedMtpPreparation: Boolean = false
@@ -152,7 +155,17 @@ data class UsbStorageState(
         get() = snapshot?.isSharing == true
 
     val usbModeConflict: Boolean
-        get() = snapshotOk && snapshot?.usbModeConflict == true && !interruptedMtpPreparation
+        get() {
+            val s = snapshot ?: return false
+            if (!snapshotOk) return false
+            // 纯存储会话只处理本会话记录的 F000 链路；其他来源的 F000 或替换链接视为模式冲突。
+            if (s.halManaged && s.managedLinkPresent && (s.idProduct == "f000" || pureStorageSession)) {
+                return !pureStorageSession || !s.hasPureStorageLink ||
+                    s.fwAdbEnabled != false || s.fwCurrentFunctions != "CHARGING" || s.fwCurrentApplied != true ||
+                    s.luns.size != 1 || s.luns.any { it.hasMedia && (!it.readOnly || !it.cdrom) }
+            }
+            return s.usbModeConflict && !interruptedMtpPreparation
+        }
 
     /** 已绑定但主机尚未枚举（等待电脑）。 */
     val waitingForHost: Boolean
@@ -167,12 +180,8 @@ data class UsbStorageState(
         get() {
             val s = snapshot ?: return false
             if (!snapshotOk || anyLunHasMedia) return false
-            if (mtpSessionPending && !s.isSharing) {
-                // 外部已明确切到 RNDIS / PTP / 陌生厂商组合时尊重外部状态，不提示强切回 MTP。
-                val foreign = s.otherFunctionPresent || s.ptpLinkPresent ||
-                    s.effectiveVendorConfig !in setOf("", "adb", "mass_storage")
-                return !foreign
-            }
+            if (mtpSessionPending && !s.isSharing) return recoveryPending
+            if (pureStorageSession && s.isPureStorage) return false
             if (s.systemModeActive) return false
             if (recoveryPending) return true
             if (s.managedLinkPresent) {
@@ -193,7 +202,7 @@ data class UsbStorageState(
         get() {
             val s = snapshot ?: return false
             if (!s.halManaged) return true
-            return s.halBaseTopologyOk
+            return s.halBaseTopologyOk && s.persistSysUsbConfig == "adb"
         }
 
     /**
@@ -207,22 +216,39 @@ data class UsbStorageState(
         }
 
     /**
-     * HAL V2 下未开启 USB 调试的「仅充电」基线（含厂商默认的 ff40 物理组合）。
-     * 开启共享只在内存临时写 persist.sys.usb.config，关闭精确还原开启前拓扑。
+     * HAL V2 下未开启 USB 调试的充电或临时 MTP 基线。
+     * 仅 Debug 开放；HAL 能力在实际开启前由脚本自检。
      */
     val isHalNoAdbBaseline: Boolean
         get() {
             val s = snapshot ?: return false
-            return snapshotOk && s.isHalNoAdbBaseline && mtpSilentPropSupported
+            return BuildConfig.DEBUG && snapshotOk && s.isHalNoAdbBaseline
         }
 
-    /** 正常但不属于本轮支持范围的 USB 模式（如持久 MTP/PTP/厂商特殊组合）。 */
-    val unsupportedHalBaseline: Boolean
+    /** 点击开启时的准入原因码；界面常驻摘要不展示此字段，失败原因通过 Snackbar 一次性反馈。 */
+    val startBlockReason: String?
         get() {
-            val s = snapshot ?: return false
-            return snapshotOk && s.halManaged && !isSharing && !recoveryRequired &&
-                !isHalSupportedBaseline && !isHalTemporaryMtpBaseline && !isHalNoAdbBaseline
+            val s = snapshot ?: return null
+            if (!snapshotOk || !s.halManaged || isSharing || recoveryRequired) return null
+            if (!mtpSessionPending && (isHalSupportedBaseline || isHalTemporaryMtpBaseline || isHalNoAdbBaseline)) return null
+            val foreignMode = s.ptpLinkPresent || s.otherFunctionPresent ||
+                s.effectiveVendorConfig !in setOf("", "adb", "mass_storage") ||
+                (s.persistSysUsbConfig.isNotEmpty() && s.persistSysUsbConfig !in setOf("adb", "none"))
+            return when {
+                foreignMode && (s.ptpLinkPresent || s.otherFunctionPresent) -> "Error: Unsupported USB baseline"
+                s.fwScreenLocked == true -> "Error: USB screen locked"
+                s.unlockedMode == UnlockedUsbMode.NON_ZERO -> "Error: USB default functions enabled"
+                s.fwCurrentApplied != true || s.unlockedMode == UnlockedUsbMode.UNKNOWN ->
+                    "Error: Could not verify USB state"
+                s.isHalTemporaryMtpBaseline && !mtpSilentPropSupported ->
+                    "Error: USB root capability unavailable"
+                mtpSessionPending -> "Error: Recover USB mode before enabling sharing"
+                foreignMode -> "Error: Unsupported USB baseline"
+                else -> "Error: Could not verify USB state"
+            }
         }
+
+    val unsupportedHalBaseline: Boolean get() = startBlockReason != null
 }
 
 /**

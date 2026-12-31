@@ -11,6 +11,14 @@ import java.util.Locale
 @RunWith(AndroidJUnit4::class)
 class ScriptMessagesTest {
     @Test
+    fun usbAdmissionReasonsLocalizeScreenLockDefaultFunctionsAndRootCapability() {
+        val zh = localizedContext(Locale.SIMPLIFIED_CHINESE)
+        assertEquals("请解锁后重试 USB 切换", ScriptMessages.display(zh, "Error: USB screen locked"))
+        assertEquals("请将系统解锁后的默认 USB 模式设为「仅充电」", ScriptMessages.display(zh, "Error: USB default functions enabled"))
+        assertEquals("当前 Root 环境不支持此 USB 切换方式", ScriptMessages.display(zh, "Error: USB root capability unavailable"))
+    }
+
+    @Test
     fun selectionLimitIsDisplayedInChinese() {
         val context = localizedContext(Locale.SIMPLIFIED_CHINESE)
         for (limit in listOf(1, 12)) {

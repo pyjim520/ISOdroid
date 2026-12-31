@@ -1,6 +1,7 @@
 package io.github.pyjim520.isodroid.manager
 
 import android.content.Context
+import io.github.pyjim520.isodroid.BuildConfig
 import io.github.pyjim520.isodroid.data.SettingsRepository
 import io.github.pyjim520.isodroid.models.DiskItem
 import io.github.pyjim520.isodroid.models.BackingPath
@@ -60,6 +61,16 @@ class RootManager(context: Context) {
         }
         cachedSilentPropSupport = ok
         return ok
+    }
+
+    // The F000 script and app_process entry point are packaged only in Debug.
+    private suspend fun pureStorage(args: List<String>, timeoutMs: Long): String {
+        if (!BuildConfig.DEBUG || !isRooted) return "Error: Unsupported USB baseline"
+        val result = runScriptAsRoot(
+            "pure_storage.sh", args, timeoutMs,
+            commandPrefix = "ISO_GADGET_APK=${shellQuote(appContext.applicationInfo.sourceDir)} "
+        ).status()
+        return result.ifBlank { "Error: Could not verify USB state" }
     }
 
     private fun gadgetCommonScript(): String {
@@ -140,6 +151,14 @@ class RootManager(context: Context) {
         mtpBase: MtpBaseSpec? = null
     ): String {
         if (!isRooted) return "Error: Device is not rooted"
+        if (mtpBase != null && mtpBase.baseKind != SessionBaseKind.MTP.wire) {
+            val disc = selected.singleOrNull()?.takeIf { !it.isHidden && it.mode == "ISO" && it.cdrom }
+                ?: return "Error: Pure storage requires one ISO"
+            val path = BackingPath.of(disc) ?: return "Error: Missing backing path in selection"
+            val budget = budgetCs ?: return "Error: Invalid USB budget"
+            return pureStorage(listOf("on", mtpBase.baseKind, budget.toString(), path),
+                timeoutMs ?: USB_HAL_TURN_TIMEOUT_MS)
+        }
         val maxDevices = getMaxDevices()
         // USB identity shown to the host (empty fields keep Android defaults).
         val identity = SettingsRepository(appContext).usbIdentityFlow.first()
@@ -193,6 +212,11 @@ class RootManager(context: Context) {
         mtpRestore: MtpRestoreSpec? = null
     ): String {
         if (!isRooted) return "Error: Device is not rooted"
+        if (mtpRestore != null && mtpRestore.baseKind != SessionBaseKind.MTP.wire) {
+            val budget = budgetCs ?: return "Error: Invalid USB budget"
+            return pureStorage(listOf("off", mtpRestore.baseKind, budget.toString()),
+                timeoutMs ?: USB_HAL_TURN_TIMEOUT_MS)
+        }
         val args = mutableListOf(if (recover) "recover" else "normal")
         if (budgetCs != null) args.add(budgetCs.coerceAtLeast(0L).toString())
         val mtpPrefix = if (mtpRestore != null) {

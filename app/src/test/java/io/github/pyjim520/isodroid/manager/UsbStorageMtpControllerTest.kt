@@ -13,6 +13,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.util.UUID
 
@@ -129,6 +130,11 @@ class UsbStorageMtpControllerTest {
         id = UUID.randomUUID(), mode = "ISO", path = path, name = "a.iso",
         isSelected = true, isHidden = false, cdrom = true
     )
+
+    @org.junit.Before
+    fun debugVariantOnly() {
+        assumeTrue("F000 baselines are Debug-only", io.github.pyjim520.isodroid.BuildConfig.DEBUG)
+    }
 
     private fun controller(
         backend: FakeBackend,
@@ -299,11 +305,9 @@ class UsbStorageMtpControllerTest {
         assertFalse(c.state.value.usbModeConflict)
         assertTrue(c.state.value.hasResidualMediaNotSharing)
         assertTrue(b.log.isEmpty())
-        b.turnOffHandler = { it.snap = mtpBaseline(); "Success" }
-        assertEquals("Success", c.cleanupResidualAndRecover())
-        assertEquals(listOf("eject:0", "recoverOff"), b.log)
-        assertNotNull(b.offMtpArgs.single())
-        assertNull(store.read())
+        assertEquals("Success", c.clearResidualMedia())
+        assertEquals(listOf("eject:0"), b.log)
+        assertEquals(0, b.recoverCalls)
     }
 
     @Test
@@ -391,6 +395,11 @@ class UsbStorageMtpControllerTest {
         fwAdbEnabled = false
     )
 
+    private fun pureSharing() = sharingFromMtp().copy(
+        vidPid = "0x05c6:0xf000", adbLinkPresent = false, vendorUsbConfig = "",
+        fwAdbEnabled = false, persistSysUsbConfig = "none", unlockedMode = UnlockedUsbMode.NONE
+    )
+
     @Test
     fun noAdbChargingBaselineIncludingFakeMtpIsSupportedAndRestoresExactPriorState() = runBlocking {
         val store = InMemoryMtpSessionStore()
@@ -401,7 +410,7 @@ class UsbStorageMtpControllerTest {
             assertEquals(SessionBaseKind.NO_ADB.wire, store.read()!!.baseKind)
             assertEquals("none", store.read()!!.origPersistSys)
             assertTrue(store.read()!!.origMtpLink)
-            it.snap = sharingFromMtp()
+            it.snap = pureSharing()
             "Success"
         }
         b.turnOffHandler = {
@@ -420,6 +429,8 @@ class UsbStorageMtpControllerTest {
         assertFalse(c.state.value.recoveryRequired)
 
         assertEquals("Success", c.startSharing(listOf(diskItem())))
+        assertTrue(c.state.value.pureStorageSession)
+        assertFalse(c.state.value.recoveryRequired)
         assertEquals("Success", c.stopSharing())
         assertNull(store.read())
         assertFalse(c.state.value.recoveryRequired)
@@ -433,8 +444,8 @@ class UsbStorageMtpControllerTest {
         )
         val store = InMemoryMtpSessionStore().apply { write(session) }
         // 残留 mass_storage 共享态，脚本返回 Error 且未恢复到原 ffs.mtp 拓扑（例如变成纯 ADB）
-        val b = FakeBackend(sharingFromMtp().copy(luns = listOf(LunFact("0", "", true, false))))
-        b.turnOffHandler = { it.snap = noAdbBaseline(fakeMtpLink = false); "Error: USB mode did not restore cleanly" }
+        val b = FakeBackend(pureSharing().copy(luns = listOf(LunFact("0", "", true, false))))
+        b.turnOffHandler = { it.snap = noAdbBaseline(fakeMtpLink = false).copy(vidPid = "0x2717:0xff40"); "Error: USB mode did not restore cleanly" }
         val c = controller(b, store)
         val r = c.stopSharing()
         assertTrue(r.startsWith("Error"))
@@ -444,14 +455,213 @@ class UsbStorageMtpControllerTest {
     }
 
     @Test
+    fun trueMtpWithoutAdbRestoresItsLogicalTargetAcrossRestart() = runBlocking {
+        val store = InMemoryMtpSessionStore()
+        val original = noAdbBaseline().copy(fwCurrentFunctions = "MTP")
+        val b = FakeBackend(original)
+        b.turnOnHandler = { it.snap = pureSharing(); "Success" }
+        val c = controller(b, store)
+        c.refresh()
+        assertNull(c.state.value.startBlockReason)
+        assertEquals("Success", c.startSharing(listOf(diskItem())))
+        assertEquals("f000_mtp", b.onMtpArgs.single()?.baseKind)
+        val saved = store.read()!!
+        assertEquals(saved, AtomicFileMtpSessionStore.parse(AtomicFileMtpSessionStore.serialize(saved)))
+        // 第一次恢复返回充电桥接态（脚本未完整回 MTP），重启 App 后目标仍固定为 f000_mtp。
+        val restarted = controller(b, store)
+        b.turnOffHandler = { it.snap = noAdbBaseline(); "Success" }
+        restarted.refresh()
+        assertTrue(restarted.stopSharing().startsWith("Error"))
+        assertEquals(saved, store.read())
+        assertEquals(0, b.recoverCalls)
+        assertEquals("f000_mtp", b.offMtpArgs.single()?.baseKind)
+        b.turnOffHandler = { it.snap = original; "Success" }
+        assertEquals("Success", restarted.recoverUsbMode())
+        assertNull(store.read())
+        assertEquals(listOf("f000_mtp", "f000_mtp"), b.offMtpArgs.map { it?.baseKind })
+    }
+
+    @Test
+    fun pendingRecoveryFromPriorCloseCompletesAutomaticallyWhenUserEnablesSharing() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", "0x2717:0xff40", "f000_mtp", "none", true))
+        }
+        val original = noAdbBaseline().copy(fwCurrentFunctions = "MTP")
+        val b = FakeBackend(noAdbBaseline()) // 停在充电桥接态，无介质
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.recoveryRequired)
+        // 用户点开启：后端先自动恢复至 f000_mtp 原目标，再开启新共享
+        b.turnOffHandler = { it.snap = original; "Success" }
+        b.turnOnHandler = { it.snap = pureSharing(); "Success" }
+        assertEquals("Success", c.startSharing(listOf(diskItem())))
+        assertEquals(1, b.recoverCalls)
+        assertNotNull(b.onMtpArgs.single())
+        assertTrue(c.state.value.isSharing)
+    }
+
+    @Test
+    fun failedStopKeepsSessionTargetAndRetryRestoresOriginalMtpBaseline() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", "0x2717:0xff40", "f000_mtp", "none", true))
+        }
+        val b = FakeBackend(pureSharing()).apply { ejectFails = true }
+        assertTrue(controller(b, store).stopSharing().startsWith("Error"))
+        assertEquals("f000_mtp", store.read()!!.baseKind)
+        b.ejectFails = false
+        b.turnOffHandler = { it.snap = noAdbBaseline().copy(fwCurrentFunctions = "MTP"); "Success" }
+        assertEquals("Success", controller(b, store).stopSharing())
+        assertEquals("f000_mtp", b.offMtpArgs.single()?.baseKind)
+        assertNull(store.read())
+    }
+
+    @Test
+    fun externalSwitchToMtpClearsSupersededChargeTargetOnceMediaIsEmpty() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", "0x2717:0xff40", "f000_charge", "none", true))
+        }
+        val b = FakeBackend(pureSharing())
+        // 外部切到 MTP 且介质仍占用：会话保留，介质仍由用户处理。
+        b.snap = noAdbBaseline().copy(
+            fwCurrentFunctions = "MTP",
+            luns = listOf(LunFact("0", "/storage/emulated/0/iso.iso", true, false))
+        )
+        val c = controller(b, store)
+        c.refresh()
+        assertNotNull(store.read())
+        // 介质清空且外部 MTP 健康存在：会话目标被外部选择取代，自动清除并恢复可开启状态。
+        b.snap = noAdbBaseline().copy(fwCurrentFunctions = "MTP")
+        c.refresh()
+        assertNull(store.read())
+        assertFalse(c.state.value.mtpSessionPending)
+        assertFalse(c.state.value.usbModeConflict)
+        assertNull(c.state.value.startBlockReason)
+    }
+
+    @Test
+    fun f000WithoutOpenSessionReportsModeConflictAndLeavesMediaUntouched() = runBlocking {
+        val b = FakeBackend(pureSharing())
+        val c = controller(b)
+        c.refresh()
+        assertTrue(c.state.value.usbModeConflict)
+        assertEquals("Error: USB mode conflict", c.stopSharing())
+        assertTrue(b.log.isEmpty())
+    }
+
+    @Test
+    fun externalTakeoverKeepsPureStorageSessionInConflict() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", "0x2717:0xff40", "f000_charge", "none", true))
+        }
+        for (s in listOf(
+            pureSharing().copy(fwAdbEnabled = true),
+            pureSharing().copy(fwCurrentFunctions = "RNDIS"),
+            pureSharing().copy(luns = listOf(LunFact("0", "/else.img", false, false)))
+        )) {
+            val b = FakeBackend(s)
+            assertEquals("Error: USB mode conflict", controller(b, store).stopSharing())
+            assertTrue(b.log.isEmpty())
+        }
+    }
+
+    @Test
+    fun emptyOwnedF000RemainsSharingAndCannotMountWritableDisk() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", "0x2717:0xff40", "f000_charge", "none", true))
+        }
+        val b = FakeBackend(pureSharing().copy(luns = listOf(LunFact("0", "", false, false))))
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.isSharing)
+        assertFalse(c.state.value.recoveryRequired)
+        assertEquals("Error: Pure storage requires one ISO", c.mountSelected(diskItem().copy(cdrom = false)))
+    }
+
+    @Test
+    fun f000RequiresItsOwnSharedComposition() = runBlocking {
+        val store = InMemoryMtpSessionStore()
+        val b = FakeBackend(noAdbBaseline()).apply {
+            silentProp = false
+            turnOnHandler = { it.snap = sharingFromMtp(); "Success" }
+        }
+        val c = controller(b, store)
+        assertTrue(c.startSharing(listOf(diskItem())).startsWith("Error"))
+        assertTrue(c.state.value.usbModeConflict)
+        assertEquals("Error: USB mode conflict", c.stopSharing())
+        assertEquals(listOf("turnOn"), b.log)
+        assertNotNull(store.read())
+    }
+
+    @Test
+    fun f000RejectsNonOpticalMediaBeforeWritingIntent() = runBlocking {
+        val store = InMemoryMtpSessionStore()
+        val b = FakeBackend(noAdbBaseline())
+        val c = controller(b, store)
+        assertEquals("Error: Pure storage requires one ISO", c.startSharing(listOf(diskItem().copy(cdrom = false))))
+        assertTrue(b.log.isEmpty())
+        assertNull(store.read())
+    }
+
+    @Test
+    fun interruptedNoneWithPreloadedMediaClearsOnlyMediaWithoutChangingMode() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", "0x2717:0xff40", "f000_charge", "none", true))
+        }
+        val b = FakeBackend(pureSharing().copy(udcBound = false, managedLinkPresent = false, udcState = ""))
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.hasResidualMediaNotSharing)
+        assertEquals("Success", c.clearResidualMedia())
+        assertEquals(listOf("eject:0"), b.log)
+        assertEquals(0, b.recoverCalls)
+    }
+
+    @Test
+    fun externalRealMtpSupersedesIdleChargingSession() = runBlocking {
+        val session = StoredMtpSession(boot, "", "0x2717:0xff40", "f000_charge", "none", true)
+        val store = InMemoryMtpSessionStore().apply { write(session) }
+        val b = FakeBackend(noAdbBaseline().copy(fwCurrentFunctions = "MTP"))
+        val c = controller(b, store)
+        c.refresh()
+        assertFalse(c.state.value.recoveryRequired)
+        assertNull(store.read())
+        assertFalse(c.state.value.unsupportedHalBaseline)
+        assertFalse(c.state.value.usbModeConflict)
+        assertTrue(b.log.none { it.contains("turn_off") || it.startsWith("eject:") })
+    }
+
+    @Test
+    fun startSharingValidatesBaselineAtClickTimeAndKeepsTransitionalErrorsNeutral() = runBlocking {
+        val mtp = noAdbBaseline().copy(fwCurrentFunctions = "MTP")
+        for ((s, reason) in listOf(
+            mtp.copy(fwScreenLocked = true) to "Error: USB screen locked",
+            mtp.copy(unlockedMode = UnlockedUsbMode.NON_ZERO) to "Error: USB default functions enabled",
+            mtp.copy(unlockedMode = UnlockedUsbMode.UNKNOWN) to "Error: Could not verify USB state",
+            mtp.copy(fwCurrentApplied = false) to "Error: Could not verify USB state",
+            mtp.copy(ptpLinkPresent = true, otherFunctionPresent = true) to "Error: Unsupported USB baseline",
+            mtp.copy(persistSysUsbConfig = "mtp,adb") to "Error: Unsupported USB baseline"
+        )) {
+            val b = FakeBackend(s)
+            val c = controller(b)
+            c.refresh()
+            assertEquals(reason, c.startSharing(listOf(diskItem())))
+            assertTrue(b.log.isEmpty())
+        }
+    }
+
+    @Test
     fun sessionStoreRoundTripsBothMtpAndNoAdbFormats() {
         val mtp = StoredMtpSession("b1", "adb", "0x2717:0xff48")
         assertEquals(mtp, AtomicFileMtpSessionStore.parse(AtomicFileMtpSessionStore.serialize(mtp)))
         val na = StoredMtpSession("b1", "", "0x2717:0xff40", SessionBaseKind.NO_ADB.wire, "none", true)
         assertEquals(na, AtomicFileMtpSessionStore.parse(AtomicFileMtpSessionStore.serialize(na)))
-        // 6 行但 BASE_KIND=no_adb 却缺 origPersistSys 应拒绝
+        // 6 行 BASE_KIND=f000_charge 缺少 origPersistSys 时不予解析
         val bad = AtomicFileMtpSessionStore.serialize(na).replace("ORIG_SYS_PERSIST=none", "ORIG_SYS_PERSIST=")
         assertNull(AtomicFileMtpSessionStore.parse(bad))
+        val raw = AtomicFileMtpSessionStore.serialize(na)
+        assertNull(AtomicFileMtpSessionStore.parse(raw.substringBefore("BASE_KIND=")))
+        assertNull(AtomicFileMtpSessionStore.parse(raw.replace("none", "mtp,adb")))
+        assertNull(AtomicFileMtpSessionStore.parse(raw.replace("LINK=1", "LINK=0")))
     }
 
     @Test

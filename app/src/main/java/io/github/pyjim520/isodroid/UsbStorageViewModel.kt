@@ -694,14 +694,6 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
         onResult(controller.stopSharing())
     }
 
-    fun recoverUsbMode(onResult: (String) -> Unit) = viewModelScope.launch {
-        onResult(controller.recoverUsbMode())
-    }
-
-    fun cleanupResidualAndRecover(onResult: (String) -> Unit) = viewModelScope.launch {
-        onResult(controller.cleanupResidualAndRecover())
-    }
-
     fun mountItem(item: DiskItem, onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.mountSelected(item)) }
 
@@ -713,6 +705,9 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
 
     fun ejectUnassociatedMedia(onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.ejectUnassociatedMedia()) }
+
+    fun clearResidualMedia(onResult: (String) -> Unit) =
+        viewModelScope.launch { onResult(controller.clearResidualMedia()) }
 
     /** 只从列表移除（隐藏），不删除文件。 */
     fun hideItem(item: DiskItem, onResult: (String) -> Unit) =

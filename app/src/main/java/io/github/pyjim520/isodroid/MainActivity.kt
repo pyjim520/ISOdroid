@@ -429,6 +429,14 @@ fun HomeScreen(
     var deleteFileToo by remember(itemPendingRemove) { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
+    fun showUsbResult(result: String) {
+        if (result.startsWith("Error")) {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
+            }
+        }
+    }
+
     // 镜像库只读状态：首页不再承担长期目录管理，创建/导入的入口请求由 App 统一协调。
     val librarySetting by usbViewModel.libraryFlow.collectAsState(initial = LibrarySetting())
     val libraryState by usbViewModel.libraryState.collectAsState()
@@ -502,81 +510,40 @@ fun HomeScreen(
                     summary = when {
                         busy -> context.getString(R.string.status_applying_usb)
                         !usbState.snapshotOk -> context.getString(R.string.status_usb_unverified)
-                        usbState.usbModeConflict -> context.getString(R.string.status_usb_mode_conflict)
-                        usbState.hasResidualMediaNotSharing -> context.getString(R.string.status_residual_media)
-                        usbState.recoveryRequired -> context.getString(R.string.status_usb_recovery_required)
-                        !sharing && usbState.unsupportedHalBaseline -> context.getString(R.string.status_usb_switch_charging)
-                        sharing && usbState.waitingForHost -> context.getString(R.string.status_waiting_host)
+                        !sharing && usbState.anyLunHasMedia -> context.getString(R.string.status_residual_media)
                         sharing -> context.getString(R.string.desc_gadget_luns)
                         selectedCount == 0 -> context.getString(R.string.status_select_images_first)
                         else -> context.getString(R.string.status_selected_count, selectedCount)
                     },
                     enabled = usbViewModel.isRooted && !busy && usbState.snapshotOk &&
-                        (sharing || selectedCount > 0 || usbState.anyLunHasMedia || usbState.recoveryRequired || usbState.usbModeConflict),
+                        (sharing || selectedCount > 0 || usbState.anyLunHasMedia),
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            when {
-                                !usbState.snapshotOk || usbState.usbModeConflict -> {
-                                    TextButton(enabled = !busy, onClick = {
-                                        usbViewModel.refresh()
-                                    }) { Text(context.getString(R.string.action_refresh)) }
-                                }
-                                usbState.hasResidualMediaNotSharing -> {
-                                    // Non-sharing with residual media: ONE unified button (eject + recover if needed).
-                                    TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
-                                        usbViewModel.cleanupResidualAndRecover { result ->
-                                            if (result.startsWith("Error")) coroutineScope.launch {
-                                                snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
-                                            }
-                                        }
-                                    }) { Text(context.getString(R.string.action_cleanup_residual_and_recover)) }
-                                }
-                                usbState.recoveryRequired -> {
-                                    TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
-                                        usbViewModel.recoverUsbMode { result ->
-                                            if (result.startsWith("Error")) coroutineScope.launch {
-                                                snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
-                                            }
-                                        }
-                                    }) { Text(context.getString(R.string.action_recover_usb_mode)) }
-                                }
-                                else -> {
-                                    Switch(
-                                        checked = sharing,
-                                        enabled = usbViewModel.isRooted && !busy && usbState.snapshotOk &&
-                                            (sharing || (selectedCount > 0 && !usbState.unsupportedHalBaseline)),
-                                        onCheckedChange = { enabled ->
-                                            if (busy) return@Switch
-                                            if (enabled) {
-                                                usbViewModel.startSharing { result ->
-                                                    coroutineScope.launch {
-                                                        if (result.startsWith("Error")) {
-                                                            snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
-                                                        } else if (result.contains("waiting-host")) {
-                                                            snackbarHostState.showSnackbar(context.getString(R.string.status_waiting_host))
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                usbViewModel.stopSharing { result ->
-                                                    coroutineScope.launch {
-                                                        if (result.startsWith("Error")) {
-                                                            snackbarHostState.showSnackbar(ScriptMessages.display(context, result))
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
+                            if (!sharing && usbState.anyLunHasMedia) {
+                                TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
+                                    usbViewModel.clearResidualMedia(::showUsbResult)
+                                }) { Text(context.getString(R.string.action_clear_residual_media)) }
                             }
+                            Switch(
+                                checked = sharing,
+                                enabled = usbViewModel.isRooted && !busy && usbState.snapshotOk &&
+                                    (sharing || (selectedCount > 0 && !usbState.anyLunHasMedia)),
+                                onCheckedChange = { enabled ->
+                                    if (busy) return@Switch
+                                    if (enabled) {
+                                        usbViewModel.startSharing(::showUsbResult)
+                                    } else {
+                                        usbViewModel.stopSharing(::showUsbResult)
+                                    }
+                                }
+                            )
                         }
                     }
                 )
             }
             // 内核里被占用却无法关联到任何条目的介质：必须显示，否则界面说
             // 「未选中」而设备其实正占着一个（可能是坏的）文件。
-            if (usbState.isSharing && !usbState.usbModeConflict && usbState.unassociatedLuns.isNotEmpty()) {
+            if (usbState.isSharing && usbState.unassociatedLuns.isNotEmpty()) {
                 item {
                     PreferenceRow(
                         title = context.getString(R.string.label_unassociated_title),
@@ -734,7 +701,7 @@ fun HomeScreen(
                             Checkbox(
                                 checked = item.isSelected,
                                 onCheckedChange = { onToggle(it) },
-                                enabled = !usbState.busy && usbState.snapshotOk && !usbState.usbModeConflict
+                                enabled = !usbState.busy && usbState.snapshotOk
                             )
                         }
                     }

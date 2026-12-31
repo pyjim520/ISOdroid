@@ -1882,6 +1882,7 @@ class UsbStorageControllerTest {
         luns = luns,
         vendorUsbConfig = vendor,
         halManaged = true,
+        persistSysUsbConfig = "adb",
         adbLinkPresent = adbLink,
         transferLinkPresent = transferLink,
         vidPid = vidPid
@@ -2171,17 +2172,14 @@ class UsbStorageControllerTest {
     }
 
     @Test
-    fun cleanupResidualWhenNotSharingEjectsAllThenRecoversIfAnomaly() = runBlocking {
+    fun cleanupResidualWhenNotSharingEjectsOnlyWithoutReconfiguringUsbMode() = runBlocking {
         val dirty = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = false,
             luns = listOf(LunFact("0", "/x.iso", true, true)))
-        val clean = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true)
-        val b = FakeBackend(snapshot = Result.success(dirty))
-        b.turnOffResultsQueue += "Success" to Result.success(clean)
+        val b = FakeBackend(snapshot = Result.success(dirty), ejectResults = mutableListOf("Success:0"))
         val h = harness(backend = b)
-        assertEquals("Success", h.controller.cleanupResidualAndRecover())
-        assertTrue("必须先弹出残留介质", b.log.contains("eject:0"))
-        assertEquals(1, b.recoverOffCalls)
-        assertFalse(h.controller.state.value.recoveryRequired)
+        assertEquals("Success", h.controller.clearResidualMedia())
+        assertEquals(listOf("snapshot", "eject:0", "snapshot"), b.log)
+        assertEquals(0, b.recoverOffCalls)
     }
 
     @Test
@@ -2383,17 +2381,14 @@ class UsbStorageControllerTest {
     }
 
     @Test
-    fun N08_legacyResidualCleanupGetsLegacyBudgetNotCappedAt8s() = runBlocking {
-        val cleanLegacy = UsbGadgetSnapshot(true, false, "configured", emptyList(), halManaged = false)
-        // Force recoveryRequired pending via non-sharing managed link after eject:
+    fun N08_legacyResidualEjectUsesNormalEjectWithoutTurnOffScript() = runBlocking {
         val dirtyLink = UsbGadgetSnapshot(false, true, "", listOf(LunFact("0", "/x.iso", true, true)), halManaged = false)
         val b2 = FakeBackend(snapshot = Result.success(dirtyLink), ejectResults = mutableListOf("Success:0"))
-        b2.turnOffResultsQueue += "Success" to Result.success(cleanLegacy)
         val h2 = harness(backend = b2)
-        val r = h2.controller.cleanupResidualAndRecover()
+        val r = h2.controller.clearResidualMedia()
         assertEquals("Success", r)
-        assertEquals(1, b2.recoverOffCalls)
-        assertEquals(60_000L, b2.lastOffTimeoutMs)
+        assertEquals(0, b2.recoverOffCalls)
+        assertTrue(b2.log.contains("eject:0"))
     }
 
     @Test

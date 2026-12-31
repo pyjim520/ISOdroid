@@ -5,10 +5,11 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 
-/** 会话基线种类：mtp = 临时 MTP+ADB；no_adb = 未开 USB 调试的充电基线。 */
+/** 会话目标：带调试的临时 MTP、关闭调试的充电、关闭调试的临时 MTP。 */
 enum class SessionBaseKind(val wire: String) {
     MTP("mtp"),
-    NO_ADB("no_adb");
+    NO_ADB("f000_charge"),
+    MTP_NO_ADB("f000_mtp");
 
     companion object {
         fun fromWire(value: String): SessionBaseKind? = entries.firstOrNull { it.wire == value }
@@ -26,9 +27,11 @@ data class MtpBaseSpec(
     init {
         require(origVendorConfig.isEmpty() || origVendorConfig == "adb")
         require(Regex("0x[0-9a-fA-F]{4}:0x[0-9a-fA-F]{4}").matches(expectedVidPid))
-        require(SessionBaseKind.fromWire(baseKind) != null)
-        if (baseKind == SessionBaseKind.NO_ADB.wire) {
-            require(origPersistSys.isNotEmpty() && origPersistSys != "adb" && origPersistSys.length <= 32)
+        when (requireNotNull(SessionBaseKind.fromWire(baseKind))) {
+            SessionBaseKind.MTP -> require(origPersistSys.isEmpty() && !origMtpLink)
+            SessionBaseKind.NO_ADB, SessionBaseKind.MTP_NO_ADB -> {
+                require(origVendorConfig.isEmpty() && origPersistSys == "none" && origMtpLink && expectedVidPid == "0x2717:0xff40")
+            }
         }
     }
 }
@@ -54,6 +57,9 @@ data class StoredMtpSession(
     val origPersistSys: String = "",
     val origMtpLink: Boolean = false
 ) {
+    val usesNoAdbBaseline: Boolean get() = baseKind != SessionBaseKind.MTP.wire
+    val expectedFunction: String get() = if (baseKind == SessionBaseKind.NO_ADB.wire) "CHARGING" else "MTP"
+
     fun toSpec(): MtpRestoreSpec = MtpRestoreSpec(origVendorConfig, expectedVidPid, baseKind, origPersistSys, origMtpLink)
 }
 
@@ -76,7 +82,7 @@ class InMemoryMtpSessionStore : MtpSessionStore {
  * 存于 App 私有 noBackupFilesDir 的原子会话记录。
  *
  * 只记录恢复意图（boot ID、原始厂商组合、用于核验的原始 VID/PID），
- * 绝不记录或回写手工 USB 字符串描述符。文件存在本身代表「本次会话恢复目标为 MTP」。
+ * 绝不记录或回写手工 USB 字符串描述符。恢复目标以 BASE_KIND 为准，ff40 单独不能区分充电和文件传输。
  */
 class AtomicFileMtpSessionStore(private val file: File) : MtpSessionStore {
     private val atomicFile = AtomicFile(file)
@@ -92,9 +98,10 @@ class AtomicFileMtpSessionStore(private val file: File) : MtpSessionStore {
     }
 
     override fun write(session: StoredMtpSession) {
+        val bytes = serialize(session).toByteArray(Charsets.UTF_8)
         val tmp = atomicFile.startWrite()
         try {
-            tmp.write(serialize(session).toByteArray(Charsets.UTF_8))
+            tmp.write(bytes)
             tmp.flush()
             atomicFile.finishWrite(tmp)
         } catch (e: IOException) {
@@ -111,30 +118,33 @@ class AtomicFileMtpSessionStore(private val file: File) : MtpSessionStore {
     companion object {
         fun parse(raw: String): StoredMtpSession? {
             val lines = raw.trimEnd('\n', '\r').lines()
-            if (lines.size !in setOf(3, 6)) return null
+            if (lines.size != 6) return null
             if (!lines[0].startsWith("BOOT_ID=") ||
                 !lines[1].startsWith("ORIG_VENDOR_CONFIG=") || !lines[2].startsWith("EXPECTED_VID_PID=")) return null
             val b = lines[0].substringAfter('=').takeIf { it.isNotBlank() } ?: return null
             val v = lines[1].substringAfter('=').takeIf { it.isEmpty() || it == "adb" } ?: return null
             val p = lines[2].substringAfter('=').takeIf { Regex("0x[0-9a-fA-F]{4}:0x[0-9a-fA-F]{4}").matches(it) } ?: return null
-            if (lines.size == 3) return StoredMtpSession(b, v, p)
 
             if (!lines[3].startsWith("BASE_KIND=") ||
                 !lines[4].startsWith("ORIG_SYS_PERSIST=") || !lines[5].startsWith("ORIG_MTP_LINK=")) return null
             val kind = lines[3].substringAfter('=')
-            val kindEnum = SessionBaseKind.fromWire(kind) ?: return null
             val origPersist = lines[4].substringAfter('=')
             val origMtp = when (lines[5].substringAfter('=')) {
                 "1" -> true
                 "0" -> false
                 else -> return null
             }
-            if (kindEnum == SessionBaseKind.NO_ADB && (origPersist.isEmpty() || origPersist == "adb")) return null
-            return StoredMtpSession(b, v, p, kind, origPersist, origMtp)
+            val session = StoredMtpSession(b, v, p, kind, origPersist, origMtp)
+            return try {
+                session.toSpec()
+                session
+            } catch (_: IllegalArgumentException) {
+                null
+            }
         }
 
         fun serialize(session: StoredMtpSession): String {
-            MtpRestoreSpec(session.origVendorConfig, session.expectedVidPid, session.baseKind, session.origPersistSys, session.origMtpLink)
+            session.toSpec()
             return buildString {
                 append("BOOT_ID=").append(session.bootId).append('\n')
                 append("ORIG_VENDOR_CONFIG=").append(session.origVendorConfig).append('\n')

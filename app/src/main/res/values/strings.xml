@@ -23,7 +23,6 @@
     <string name="title_enable_gadget">Enable USB gadget</string>
     <string name="status_applying_usb">Applying USB change\u2026</string>
     <string name="desc_gadget_luns">Phone presents its LUNs to the PC</string>
-    <string name="status_waiting_host">Gadget on, but the PC has not enumerated it yet (plug the cable or rescan)</string>
 
     <!-- ============ 主界面：镜像列表 ============ -->
     <string name="title_disk_images">Disk images</string>
@@ -124,10 +123,13 @@
     <string name="msg_err_read_lun">Could not read LUN media before stopping</string>
     <string name="msg_err_lun_eject_first">A LUN still holds media (eject it before stopping)</string>
     <string name="msg_err_usb_restore">USB mode could not be restored cleanly</string>
-    <string name="msg_err_switch_charging">Switch USB mode to charging in system settings before enabling sharing</string>
-    <string name="msg_err_baseline_adb">Enable USB debugging and charging mode before using USB sharing</string>
+    <string name="usb_screen_locked">Unlock the phone before switching USB modes.</string>
+    <string name="usb_default_functions">Set the default USB mode after unlocking to charging only.</string>
+    <string name="usb_root_unavailable">This USB mode requires tools unavailable in this root environment.</string>
+    <string name="usb_mode_unsupported">Sharing is unavailable in the current USB mode.</string>
+    <string name="usb_pure_single_iso">Experimental USB sharing without debugging supports one read-only ISO at a time.</string>
     <string name="msg_err_vendor_override">Another vendor USB composition is active and cannot be overridden safely</string>
-    <string name="msg_err_recover_first">Recover USB mode before enabling sharing</string>
+    <string name="msg_err_recover_first">USB mode is not ready yet. Try enabling again in a moment</string>
     <string name="msg_err_already_sharing">USB sharing is already active with different media</string>
     <string name="msg_err_usb_busy_other">Another USB operation is still in progress</string>
     <string name="msg_err_usb_budget">USB operation timed out. Refresh to check the device state.</string>
@@ -206,10 +208,6 @@
     <string name="action_refresh">Refresh</string>
     <string name="status_usb_unverified">USB state could not be verified. Refresh to retry.</string>
     <string name="status_residual_media">Sharing is off, but a LUN still holds media</string>
-    <string name="status_usb_recovery_required">USB mode has not been restored cleanly</string>
-    <string name="action_recover_usb_mode">Recover USB mode</string>
-    <string name="action_cleanup_residual_and_recover">Clean up and recover</string>
-    <string name="status_usb_switch_charging">Switch USB mode to charging in system settings first</string>
     <string name="action_clear_residual_media">Eject remaining media</string>
     <string name="action_eject">Eject</string>
     <string name="title_create_disk">Create disk image</string>

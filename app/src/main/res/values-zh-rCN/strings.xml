@@ -23,7 +23,6 @@
     <string name="title_enable_gadget">启用 USB 设备</string>
     <string name="status_applying_usb">正在应用 USB 变更…</string>
     <string name="desc_gadget_luns">手机向电脑呈现其 LUN</string>
-    <string name="status_waiting_host">USB 设备已启用，但电脑尚未识别到设备（请插好数据线或重新扫描）</string>
 
     <!-- ============ 主界面：镜像列表 ============ -->
     <string name="title_disk_images">磁盘镜像</string>
@@ -124,10 +123,13 @@
     <string name="msg_err_read_lun">关闭前读取介质状态失败</string>
     <string name="msg_err_lun_eject_first">槽位仍装有介质（请先在电脑上安全弹出再停止）</string>
     <string name="msg_err_usb_restore">USB 模式未能干净恢复</string>
-    <string name="msg_err_switch_charging">请先在系统 USB 设置中切换为「仅充电」再开启共享</string>
-    <string name="msg_err_baseline_adb">请开启 USB 调试并切换到「仅充电」模式后再使用 USB 共享</string>
+    <string name="usb_screen_locked">请解锁后重试 USB 切换</string>
+    <string name="usb_default_functions">请将系统解锁后的默认 USB 模式设为「仅充电」</string>
+    <string name="usb_root_unavailable">当前 Root 环境不支持此 USB 切换方式</string>
+    <string name="usb_mode_unsupported">当前 USB 模式暂不支持共享</string>
+    <string name="usb_pure_single_iso">关闭 USB 调试时，实验版共享仅支持一个只读 ISO 光盘镜像。</string>
     <string name="msg_err_vendor_override">当前存在其他厂商 USB 组合，无法安全覆盖</string>
-    <string name="msg_err_recover_first">请先点击「恢复 USB 模式」再开启共享</string>
+    <string name="msg_err_recover_first">USB 模式尚未就绪，请稍后重试开启</string>
     <string name="msg_err_already_sharing">USB 共享已在运行，但装载的镜像与本次选择不同</string>
     <string name="msg_err_usb_busy_other">另一个 USB 操作仍在进行，请稍后再试</string>
     <string name="msg_err_usb_budget">USB 操作超时，请刷新核验设备状态</string>
@@ -206,10 +208,6 @@
     <string name="action_refresh">刷新</string>
     <string name="status_usb_unverified">USB 状态无法核验，请刷新重试</string>
     <string name="status_residual_media">共享未启用，但仍有 LUN 占用介质</string>
-    <string name="status_usb_recovery_required">USB 模式尚未完全恢复</string>
-    <string name="action_recover_usb_mode">恢复 USB 模式</string>
-    <string name="action_cleanup_residual_and_recover">清理残留并恢复</string>
-    <string name="status_usb_switch_charging">请先在系统 USB 设置中切换为「仅充电」</string>
     <string name="action_clear_residual_media">弹出残留介质</string>
     <string name="action_eject">弹出</string>
     <string name="title_create_disk">创建磁盘镜像</string>
