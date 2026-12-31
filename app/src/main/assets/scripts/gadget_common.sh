@@ -16,7 +16,9 @@
 #   "hal"    -> sys.usb.configfs=2 (USB Gadget HAL V2 manages links and VID/PID)
 #   "legacy" -> otherwise (init property rules in init.usb.configfs.rc)
 usb_hal_mode() {
-    case "$(getprop sys.usb.configfs 2>/dev/null | tr -d '\r\n')" in
+    local MODE
+    MODE=$(getprop sys.usb.configfs 2>/dev/null) || return 1
+    case "$MODE" in
         2) echo "hal" ;;
         *) echo "legacy" ;;
     esac
@@ -83,10 +85,9 @@ hal_svc_usb() {
     return "$RC"
 }
 
-# Restore the user's pre-sharing USB base mode through the official UsbDeviceManager service
-# (svc usb). Going through UsbDeviceManager updates its mCurrentFunctions state, which is the
-# ONLY trigger that starts MtpService and broadcasts USB_STATE to the system and the host.
-restore_user_usb_mode() {
+# Restore USB mode on Legacy (sys.usb.configfs=1) ROMs through the official UsbDeviceManager
+# service (svc usb). Kept identical to the legacy behavior verified on Mi 10 Ultra (cas).
+restore_legacy_usb_mode() {
     local PROP_MODE TRY TENTHS
     PROP_MODE=$(saved_hal_base_mode)
     if [ -z "$PROP_MODE" ]; then
@@ -103,64 +104,7 @@ restore_user_usb_mode() {
 
     local N=0
     while [ "$N" -lt 2 ]; do
-        if [ "$(usb_hal_mode)" = "hal" ]; then
-            # Clearing vendor.usb.config triggers init's usbd service to apply the charging
-            # composition through the USB Gadget HAL in a single re-enumeration. For the
-            # charging baseline that transition alone restores the charging topology; issuing
-            # an extra svc call on top of it re-enumerates the host a second time and breaks
-            # active host device sessions.
-            setprop vendor.usb.config '' 2>/dev/null || true
-            TENTHS=20
-            while [ "$TENTHS" -gt 0 ]; do
-                [ -z "$(getprop vendor.usb.config 2>/dev/null | tr -d '\r\n')" ] && break
-                sleep 0.1 2>/dev/null || sleep 1
-                TENTHS=$((TENTHS - 1))
-            done
-            if [ "$TRY" = "charging" ]; then
-                TENTHS=40
-                while [ "$TENTHS" -gt 0 ]; do
-                    if ! our_link_present && base_topology_ok "charging" && gadget_is_bound; then
-                        sleep 1.5 2>/dev/null || sleep 1
-                        break
-                    fi
-                    sleep 0.2 2>/dev/null || sleep 1
-                    TENTHS=$((TENTHS - 1))
-                done
-                clear_managed_ms_links
-                TENTHS=20
-                while [ "$TENTHS" -gt 0 ]; do
-                    if ! our_link_present && base_topology_ok "charging" && { gadget_is_bound || bind_gadget; }; then
-                        restore_saved_vids_and_strings
-                        restore_saved_strings
-                        rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
-                        return 0
-                    fi
-                    sleep 0.2 2>/dev/null || sleep 1
-                    TENTHS=$((TENTHS - 1))
-                done
-                # Fallback for ROMs where clearing vendor.usb.config did not yield charging.
-                hal_svc_usb "" || true
-                clear_managed_ms_links
-                N=$((N + 1))
-                continue
-            fi
-            # MTP/PTP baseline: UsbDeviceManager skips setEnabledFunctions when
-            # mCurrentFunctions already equals the target, so reset it to charging (0)
-            # first. Clearing vendor.usb.config above already moved the live links to
-            # charging, so this svc updates mCurrentFunctions without another switch.
-            hal_svc_usb "" || true
-            TENTHS=30
-            while [ "$TENTHS" -gt 0 ]; do
-                if base_topology_ok "charging" && ! our_link_present; then
-                    sleep 1.5 2>/dev/null || sleep 1
-                    break
-                fi
-                sleep 0.2 2>/dev/null || sleep 1
-                TENTHS=$((TENTHS - 1))
-            done
-        else
-            setprop vendor.usb.config '' 2>/dev/null || true
-        fi
+        setprop vendor.usb.config '' 2>/dev/null || true
         case "$TRY" in
             mtp) hal_svc_usb mtp || true ;;
             ptp) hal_svc_usb ptp || true ;;
@@ -184,6 +128,7 @@ restore_user_usb_mode() {
         done
         N=$((N + 1))
     done
+    # Legacy keeps its original two-round behavior (including explicit recover): no extra round.
     return 1
 }
 
@@ -245,6 +190,166 @@ base_topology_ok() {
         ptp) [ "$HAS_PTP" = "1" ] && [ "$HAS_MTP" = "0" ] ;;
         *) [ "$HAS_MTP" = "0" ] && [ "$HAS_PTP" = "0" ] ;;
     esac
+}
+
+# True when an ADB link (ffs.adb or adb function dir) exists in $CONFIG_PATH.
+adb_link_present() {
+    local l L
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        L=$(readlink "$l" 2>/dev/null || true)
+        case "$L" in
+            */functions/ffs.adb|*/functions/adb) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# True when MTP or PTP link exists.
+transfer_link_present() {
+    local l L
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        L=$(readlink "$l" 2>/dev/null || true)
+        case "$L" in
+            */functions/mtp.gs*|*/functions/ffs.mtp|*/functions/ptp.gs*|*/functions/ffs.ptp) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# All LUNs (any index) have empty backing. Read failure returns non-zero.
+hal_all_luns_empty() {
+    local ld BACKING
+    for ld in "$FUNC_PATH"/lun "$FUNC_PATH"/lun.*; do
+        [ -d "$ld" ] || continue
+        if ! BACKING=$(cat "$ld/file" 2>/dev/null); then return 1; fi
+        BACKING=$(printf '%s' "$BACKING" | tr -d '\r\n')
+        [ -z "$BACKING" ] || return 1
+    done
+    return 0
+}
+
+# Only the known ADB or ADB + owned mass_storage layout is safe to publish.
+hal_links_ok() {
+    local WANT_MS=$1 ADB=0 MS=0 L TARGET
+    for L in "$CONFIG_PATH"/*; do
+        [ -L "$L" ] || continue
+        TARGET=$(readlink "$L" 2>/dev/null) || return 1
+        [ -d "$L" ] || return 1
+        case "$TARGET" in
+            */functions/ffs.adb|*/functions/adb) ADB=$((ADB + 1)) ;;
+            */functions/"$FUNC_NAME") MS=$((MS + 1)) ;;
+            *) return 1 ;;
+        esac
+    done
+    # Recovery may start from a partial layout, but never from another USB function.
+    if [ "$WANT_MS" = recover ]; then
+        [ "$ADB" -le 1 ] && [ "$MS" -le 1 ]
+        return
+    fi
+    [ "$ADB" -eq 1 ] && [ "$MS" -eq "$WANT_MS" ]
+}
+
+# usbd selects ADB only for persist.sys=adb; clearing the override exposes persist.vendor.
+hal_persist_supported() {
+    local SYS V
+    SYS=$(getprop persist.sys.usb.config 2>/dev/null) || return 1
+    V=$(getprop persist.vendor.usb.config 2>/dev/null) || return 1
+    [ "$SYS" = adb ] && { [ -z "$V" ] || [ "$V" = adb ]; }
+}
+
+# Rollback checks physical topology before clearing the media it installed.
+hal_base_topology_ok() {
+    hal_is_base_vendor_config || return 1
+    hal_links_ok 0 || return 1
+    gadget_is_bound || return 1
+    # 已知 MTP/PTP PID 与纯 ADB 拓扑冲突（例如 0xff48 却只有 ffs.adb）：判未恢复，但不限定其它 ROM 的自定义充电 PID。
+    local PID
+    PID=$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n' | tr 'A-F' 'a-f')
+    case "$PID" in ""|0xff40|0xff48|0xff10|0xff18) return 1 ;; esac
+    return 0
+}
+
+# HAL charging baseline physically restored (hal_base_topology_ok + all LUNs empty).
+hal_charging_topology_ok() {
+    hal_base_topology_ok || return 1
+    hal_all_luns_empty || return 1
+    return 0
+}
+
+# Only HAL writes links and UDC. Explicit recovery may switch between equivalent base values.
+restore_hal_usb_mode() {
+    local MODE=${1:-normal} RO_POLL_END STABLE_END STABLE_CS
+    RO_POLL_END=$USB_DEADLINE_END
+    # Require 80cs (0.8s) of continuous healthy state.
+    STABLE_CS=80
+    STABLE_END=-1
+
+    # Idempotent success before writing anything.
+    if hal_charging_topology_ok; then
+        rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
+        echo "[usb] phase=complete kind=idempotent" >&2
+        return 0
+    fi
+
+    # These guards apply to clearing a stale override as well as a base-value toggle.
+    hal_persist_supported || return 1
+    hal_links_ok recover && hal_all_luns_empty || return 1
+    local VC LEFT
+    LEFT=$(usb_deadline_left_cs) || return 1
+    [ "$LEFT" -gt "$STABLE_CS" ] || return 1
+    VC=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    if [ -n "$VC" ] && [ "$VC" != "adb" ]; then
+        if [ "$VC" != "mass_storage" ]; then
+            # Someone else's vendor composition override; never clear it.
+            echo "[usb] phase=request skipped=foreign_vendor_config value=$VC" >&2
+            return 1
+        fi
+        if ! setprop vendor.usb.config '' 2>/dev/null; then
+            echo "[usb] phase=request failed=setprop_clear" >&2
+            return 1
+        fi
+        echo "[usb] phase=request source=vendor target=''" >&2
+    elif [ "$MODE" = "recover" ]; then
+        if [ "$VC" = "adb" ]; then
+            if ! setprop vendor.usb.config '' 2>/dev/null; then return 1; fi
+        else
+            if ! setprop vendor.usb.config adb 2>/dev/null; then return 1; fi
+        fi
+        echo "[usb] phase=request recover=vendor_base_toggle" >&2
+    else
+        echo "[usb] phase=request source=none reason=already_base_waiting_topology" >&2
+    fi
+
+    while true; do
+        local NOW
+        NOW=$(usb_now_cs) || { echo "[usb] phase=failed reason=clock_unavailable" >&2; return 1; }
+        [ "$NOW" -ge "$RO_POLL_END" ] && break
+        if hal_charging_topology_ok; then
+            [ "$STABLE_END" -lt 0 ] && STABLE_END=$((NOW + STABLE_CS))
+            if [ "$NOW" -ge "$STABLE_END" ]; then
+                rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
+                echo "[usb] phase=complete kind=stable" >&2
+                return 0
+            fi
+            local LEFT_TO_STABLE
+            LEFT_TO_STABLE=$((STABLE_END - NOW))
+            local STEP=20
+            [ "$STEP" -gt "$LEFT_TO_STABLE" ] && STEP=$LEFT_TO_STABLE
+            local LEFT_ALL=$((RO_POLL_END - NOW))
+            [ "$STEP" -gt "$LEFT_ALL" ] && STEP=$LEFT_ALL
+            [ "$STEP" -gt 0 ] && usb_sleep_cs "$STEP" || break
+        else
+            STABLE_END=-1
+            local LEFT_ALL=$((RO_POLL_END - NOW))
+            local STEP=20
+            [ "$STEP" -gt "$LEFT_ALL" ] && STEP=$LEFT_ALL
+            usb_sleep_cs "$STEP" || true
+        fi
+    done
+    echo "[usb] phase=failed reason=charging_not_converged" >&2
+    return 1
 }
 
 # Snapshot location for the pre-sharing USB baseline (configfs forbids creating regular files).
@@ -411,6 +516,197 @@ udc_is_free() {
     [ -z "$CUR" ] || [ "$CUR" = "none" ] || [ "$CUR" = "(none)" ]
 }
 
+# Monotonic clock in centiseconds, using a POSIX read builtin (no fork).
+# Leading zeros are stripped before arithmetic so ".08"/".09" never hit octal parsing.
+usb_now_cs() {
+    local UP_FILE UP SECS FRAC
+    UP_FILE="${ISO_UPTIME_FILE:-/proc/uptime}"
+    UP=""
+    [ -r "$UP_FILE" ] || { echo 0; return 1; }
+    read -r UP _ < "$UP_FILE" 2>/dev/null || { echo 0; return 1; }
+    case "$UP" in
+        *.*) SECS=${UP%%.*}; FRAC=${UP#*.} ;;
+        ''|*[!0-9.]*) echo 0; return 1 ;;
+        *) SECS=$UP; FRAC=00 ;;
+    esac
+    case "$SECS" in ''|*[!0-9]*) echo 0; return 1 ;; esac
+    FRAC="${FRAC}00"
+    FRAC=${FRAC%"${FRAC#??}"}
+    while [ "${SECS#0}" != "$SECS" ]; do SECS=${SECS#0}; done
+    [ -z "$SECS" ] && SECS=0
+    while [ "${FRAC#0}" != "$FRAC" ]; do FRAC=${FRAC#0}; done
+    [ -z "$FRAC" ] && FRAC=0
+    echo $((SECS * 100 + FRAC))
+    return 0
+}
+
+# Remaining budget in centiseconds (floor 0). Init with USB_DEADLINE_END.
+usb_deadline_left_cs() {
+    local NOW
+    NOW=$(usb_now_cs) || { echo 0; return 1; }
+    if [ -z "${USB_DEADLINE_END:-}" ] || [ "$NOW" -ge "$USB_DEADLINE_END" ]; then
+        echo 0
+    else
+        echo $((USB_DEADLINE_END - NOW))
+    fi
+}
+
+usb_deadline_init() {
+    local TOTAL_CS NOW
+    TOTAL_CS=$1
+    case "$TOTAL_CS" in
+        ''|*[!0-9]*|0*) echo "Error: Invalid USB budget"; return 1 ;;
+    esac
+    NOW=$(usb_now_cs) || { echo "Error: Monotonic clock unavailable"; return 1; }
+    USB_DEADLINE_END=$((NOW + TOTAL_CS))
+    return 0
+}
+
+# Sleep at most $1 centiseconds, also capped by remaining deadline (if initialized).
+# Uses shell arithmetic to format sleep argument (supports decimals via awk-free integer division).
+usb_sleep_cs() {
+    local WANT=$1 LEFT
+    LEFT=$(usb_deadline_left_cs) || return 1
+    [ "$LEFT" -le 0 ] && return 1
+    [ "$WANT" -gt "$LEFT" ] && WANT=$LEFT
+    local WHOLE FRAC
+    WHOLE=$((WANT / 100))
+    FRAC=$((WANT % 100))
+    # Format as N.NN without spawning sed/cut; avoid leading zero on fractional part issues (printf handles decimals fine).
+    if [ "$FRAC" -lt 10 ]; then
+        sleep "${WHOLE}.0${FRAC}" 2>/dev/null || sleep 1
+    else
+        sleep "${WHOLE}.${FRAC}" 2>/dev/null || sleep 1
+    fi
+    return 0
+}
+
+usb_proc_start_id() {
+    local PID=$1 PROC_ROOT STAT REST FIELD
+    PROC_ROOT="${ISO_PROC_ROOT:-/proc}"
+    [ -r "$PROC_ROOT/$PID/stat" ] || return 1
+    STAT=$(cat "$PROC_ROOT/$PID/stat" 2>/dev/null) || return 1
+    # Skip past comm "(...)" which can contain spaces.
+    REST=${STAT#*) }
+    # After comm, fields start at 3 (state). Field 22 = starttime -> 20th token of REST.
+    FIELD=1
+    while [ "$FIELD" -lt 20 ]; do
+        REST=${REST#* }
+        FIELD=$((FIELD + 1))
+    done
+    echo "${REST%% *}"
+}
+
+# Device-level mutual exclusion across all USB write scripts (HAL and Legacy).
+# Live owner is NEVER preempted, even past its expected duration.
+usb_lock_acquire() {
+    local OP=$1 LOCK_DIR ATTEMPT LPID LSTART CSTART LTOKEN STALE_DIR
+    LOCK_DIR="${ISO_USB_LOCK_DIR:-/data/local/tmp/.isodroid_usb.lock}"
+    mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+    USB_LOCK_DIR="$LOCK_DIR"
+    USB_LOCK_TOKEN=""
+    ATTEMPT=0
+    while [ "$ATTEMPT" -lt 3 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            local N TOKEN OWNER_TMP NOW_AT
+            N=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '\r\n' || true)
+            [ -n "$N" ] || N="$$$(date +%s 2>/dev/null || echo 0)"
+            TOKEN="$$:$N"
+            OWNER_TMP="$LOCK_DIR/.owner.tmp.$$"
+            NOW_AT=$(usb_now_cs || true)
+            if printf 'PID=%s\nSTART=%s\nOP=%s\nAT=%s\nTOKEN=%s\n' \
+                "$$" "$(usb_proc_start_id "$$" || true)" "$OP" "$NOW_AT" "$TOKEN" > "$OWNER_TMP" 2>/dev/null &&
+                [ -s "$OWNER_TMP" ] &&
+                mv -f "$OWNER_TMP" "$LOCK_DIR/owner" 2>/dev/null &&
+                [ -s "$LOCK_DIR/owner" ]; then
+                USB_LOCK_TOKEN="$TOKEN"
+                return 0
+            fi
+            rm -f "$OWNER_TMP" "$LOCK_DIR/owner.tmp.$$" 2>/dev/null || true
+            rmdir "$LOCK_DIR" 2>/dev/null || true
+            echo "[usb] lock metadata publication failed" >&2
+            return 1
+        fi
+
+        # Lock directory exists. Read owner metadata; missing metadata means creator
+        # is still writing it -> do not preempt.
+        [ -f "$LOCK_DIR/owner" ] || return 1
+        LPID="" LSTART="" LTOKEN=""
+        while IFS='=' read -r K V; do
+            case "$K" in
+                PID) LPID=$V ;;
+                START) LSTART=$V ;;
+                TOKEN) LTOKEN=$V ;;
+            esac
+        done < "$LOCK_DIR/owner"
+        [ -n "$LPID" ] || return 1
+
+        if [ -d "${ISO_PROC_ROOT:-/proc}/$LPID" ] && kill -0 "$LPID" 2>/dev/null; then
+            CSTART=$(usb_proc_start_id "$LPID" || true)
+            # Same start id, or start id unreadable -> conservatively treat as live owner.
+            if [ -z "$CSTART" ] || [ -z "$LSTART" ] || [ "$CSTART" = "$LSTART" ]; then
+                echo "[usb] lock held by live pid=$LPID" >&2
+                return 1
+            fi
+        fi
+
+        # Owner process is dead or PID was reused: reap stale lock under a reaper mutex
+        # and re-verify ownership before removing, so a brand-new lock is never deleted.
+        STALE_DIR="${LOCK_DIR}.reap"
+        if mkdir "$STALE_DIR" 2>/dev/null; then
+            if [ -f "$LOCK_DIR/owner" ]; then
+                local NOW_TOKEN
+                NOW_TOKEN=$(grep '^TOKEN=' "$LOCK_DIR/owner" 2>/dev/null | head -n1)
+                if [ "$NOW_TOKEN" = "TOKEN=$LTOKEN" ]; then
+                    rm -f "$LOCK_DIR/owner" 2>/dev/null || true
+                    rmdir "$LOCK_DIR" 2>/dev/null || true
+                fi
+            else
+                rmdir "$LOCK_DIR" 2>/dev/null || true
+            fi
+            rmdir "$STALE_DIR" 2>/dev/null || true
+            ATTEMPT=$((ATTEMPT + 1))
+            continue
+        fi
+        return 1
+    done
+    return 1
+}
+
+usb_lock_release() {
+    [ -n "${USB_LOCK_TOKEN:-}" ] || return 0
+    [ -n "${USB_LOCK_DIR:-}" ] || return 0
+    if [ -f "$USB_LOCK_DIR/owner" ]; then
+        local CUR_TOKEN
+        CUR_TOKEN=$(grep '^TOKEN=' "$USB_LOCK_DIR/owner" 2>/dev/null | head -n1)
+        if [ "$CUR_TOKEN" = "TOKEN=$USB_LOCK_TOKEN" ]; then
+            rm -f "$USB_LOCK_DIR/owner" 2>/dev/null || true
+            rmdir "$USB_LOCK_DIR" 2>/dev/null || true
+        fi
+    fi
+    USB_LOCK_TOKEN=""
+}
+
+# Read-only discovery of Android's gadget directory (no modprobe, mount or mkdir).
+hal_ro_gadget_dir() {
+    local ROOT
+    if [ -d /sys/kernel/config/usb_gadget ]; then ROOT=/sys/kernel/config/usb_gadget
+    elif [ -d /config/usb_gadget ]; then ROOT=/config/usb_gadget
+    else echo ""; return 1; fi
+    if [ -d "$ROOT/g1" ]; then echo "$ROOT/g1"; return 0; fi
+    echo ""
+    return 1
+}
+
+hal_is_base_vendor_config() {
+    local V
+    V=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    if [ -z "$V" ]; then
+        V=$(getprop persist.vendor.usb.config 2>/dev/null) || return 1
+    fi
+    [ -z "$V" ] || [ "$V" = "adb" ]
+}
+
 # Check if the gadget is currently bound to the UDC.
 gadget_is_bound() {
     udc_is_free && return 1
@@ -568,6 +864,8 @@ gadget_dump_state() {
     echo "[diag] functions='$(ls -1 "$G_DIR/functions" 2>/dev/null | tr '\n' ' ')'"
     echo "[diag] other_gadgets='$(ls -1 "$CONFIG_ROOT/usb_gadget" 2>/dev/null | tr '\n' ' ')'"
     echo "[diag] prop config='$(getprop sys.usb.config)' state='$(getprop sys.usb.state)' controller='$(getprop sys.usb.controller)'"
+    echo "[diag] vendor_config='$(getprop vendor.usb.config 2>/dev/null | tr -d '\r\n')' persist_vendor='$(getprop persist.vendor.usb.config 2>/dev/null | tr -d '\r\n')' persist_sys='$(getprop persist.sys.usb.config 2>/dev/null | tr -d '\r\n')'"
+    echo "[diag] vid='$(cat "$G_DIR/idVendor" 2>/dev/null | tr -d '\r\n')' pid='$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n')' adb_link=$(adb_link_present && echo yes || echo no) transfer_link=$(transfer_link_present && echo yes || echo no)"
     echo "[diag] selinux=$(getenforce 2>/dev/null)"
     echo "[diag] avc='$(dmesg 2>/dev/null | grep 'avc:' | tail -6 | tr '\n' '|')'"
 }

@@ -13,6 +13,13 @@ case "$MAX_INDEX" in
     ''|*[!0-9]*) MAX_INDEX=0 ;;
 esac
 
+usb_lock_acquire "mount" || {
+    echo "Error: Another USB operation is still in progress"
+    exit 1
+}
+trap 'usb_lock_release' EXIT
+trap 'exit 1' INT TERM
+
 gadget_locate || exit 1
 
 # Never configure LUNs on an unbound gadget (invisible to the host).

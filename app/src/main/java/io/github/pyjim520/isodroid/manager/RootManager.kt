@@ -1,7 +1,6 @@
 package io.github.pyjim520.isodroid.manager
 
 import android.content.Context
-import android.os.SystemClock
 import io.github.pyjim520.isodroid.data.SettingsRepository
 import io.github.pyjim520.isodroid.models.DiskItem
 import io.github.pyjim520.isodroid.models.BackingPath
@@ -9,7 +8,6 @@ import io.github.pyjim520.isodroid.models.ChargingControl
 import io.github.pyjim520.isodroid.util.IsoLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -116,7 +114,11 @@ class RootManager(context: Context) {
      * @param selected 要预装的条目（按顺序占 LUN 0..n-1）
      * @return "Success" / "Success:waiting-host" / "Error: ..."
      */
-    suspend fun turnOnApp(selected: List<DiskItem> = emptyList()): String {
+    suspend fun turnOnApp(
+        selected: List<DiskItem> = emptyList(),
+        timeoutMs: Long? = USB_LEGACY_TURN_TIMEOUT_MS,
+        budgetCs: Long? = null
+    ): String {
         if (!isRooted) return "Error: Device is not rooted"
         val maxDevices = getMaxDevices()
         // USB identity shown to the host (empty fields keep Android defaults).
@@ -126,6 +128,7 @@ class RootManager(context: Context) {
         val tuples = visible.map { backingTuple(it) }
 
         // 最终状态只从 stdout 的最后非空行解析；stderr 是诊断，不参与状态。
+        val envPrefix = if (budgetCs != null) "ISO_USB_BUDGET_CS='${budgetCs.coerceAtLeast(0L)}' " else ""
         val result = runScriptAsRoot(
             "turn_on_gadget.sh",
             listOf(
@@ -134,7 +137,9 @@ class RootManager(context: Context) {
                 identity.product,
                 identity.serial,
                 tuples.size.toString()
-            ) + tuples
+            ) + tuples,
+            timeoutMs = timeoutMs,
+            commandPrefix = envPrefix
         ).status()
         if (result.startsWith("Success")) {
             // "Success" or "Success:waiting-host" (bound, host not enumerated yet).
@@ -144,7 +149,7 @@ class RootManager(context: Context) {
         // 不再依据「bound + link 存在」把整批失败改判为成功：那只证明 UDC 被绑定，
         // 不能证明本次请求的每个镜像都真的装载了。整体状态由控制器读取只读快照核验，
         // 这里只记录现场并如实返回脚本错误。
-        IsoLog.e("turnOnApp: failed -> ${result.ifBlank { "Error: Could not enable USB gadget" }}, ${linkStatus()}")
+        IsoLog.e("turnOnApp: failed -> ${result.ifBlank { "Error: Could not enable USB gadget" }}")
         return result.ifBlank { "Error: Could not enable USB gadget" }
     }
 
@@ -154,9 +159,19 @@ class RootManager(context: Context) {
      * @return "Success" or "Error: ..." for UI feedback
      */
     @OptIn(InternalSerializationApi::class)
-    suspend fun turnOffApp(): String {
+    suspend fun turnOffApp(
+        recover: Boolean = false,
+        timeoutMs: Long? = USB_LEGACY_TURN_TIMEOUT_MS,
+        budgetCs: Long? = null
+    ): String {
         if (!isRooted) return "Error: Device is not rooted"
-        val result = runScriptAsRoot("turn_off_gadget.sh").status()
+        val args = mutableListOf(if (recover) "recover" else "normal")
+        if (budgetCs != null) args.add(budgetCs.coerceAtLeast(0L).toString())
+        val result = runScriptAsRoot(
+            "turn_off_gadget.sh",
+            args,
+            timeoutMs = timeoutMs
+        ).status()
         // 不能把空状态兜成成功：status() 在「非零退出却打印 Success」时故意返回空，
         // 把它当成功会让界面显示已关闭，而设备可能仍在共享。
         val status = result.ifBlank { "Error: Could not disable USB gadget" }
@@ -208,7 +223,8 @@ class RootManager(context: Context) {
         mode: String = "ISO",
         readOnly: Boolean? = null, // Null = derive from mode (Disk rw, else ro)
         cdrom: Boolean = false,
-        imagePath: String? = null // Fixed Disk image path (display renames never touch the file)
+        imagePath: String? = null, // Fixed Disk image path (display renames never touch the file)
+        timeoutMs: Long? = USB_LUN_SCRIPT_TIMEOUT_MS
     ): String {
         if (!isRooted) return "Error: Device is not rooted"
 
@@ -229,7 +245,11 @@ class RootManager(context: Context) {
         }
         val cdromArg = if (cdrom) "1" else "0"
 
-        val result = runScriptAsRoot("mount_item.sh", listOf(filePath, displayName, mode, actualFilePath, (maxDevices - 1).toString(), roArg, cdromArg)).status()
+        val result = runScriptAsRoot(
+            "mount_item.sh",
+            listOf(filePath, displayName, mode, actualFilePath, (maxDevices - 1).toString(), roArg, cdromArg),
+            timeoutMs = timeoutMs
+        ).status()
         IsoLog.i("mount: mode=$mode cdrom=$cdrom ro=${roArg.ifEmpty { "auto" }} -> $result")
         return result
     }
@@ -239,11 +259,11 @@ class RootManager(context: Context) {
      * @param lunId ID of the LUN to eject
      * @return Result string indicating success or error
      */
-    suspend fun ejectItem(lunId: String): String {
+    suspend fun ejectItem(lunId: String, timeoutMs: Long? = USB_LUN_SCRIPT_TIMEOUT_MS): String {
         if (!isRooted) return "Error: Device is not rooted"
         val cleanLunId = lunId.trim()
 
-        val result = runScriptAsRoot("eject_item.sh", listOf(cleanLunId)).status()
+        val result = runScriptAsRoot("eject_item.sh", listOf(cleanLunId), timeoutMs = timeoutMs).status()
         IsoLog.i("eject: lun=$cleanLunId -> $result")
         return result
     }
@@ -256,11 +276,11 @@ class RootManager(context: Context) {
      * @param lunId ID of the LUN to force-eject
      * @return Result string indicating success or error
      */
-    suspend fun forceEjectItem(lunId: String): String {
+    suspend fun forceEjectItem(lunId: String, timeoutMs: Long? = USB_LUN_SCRIPT_TIMEOUT_MS): String {
         if (!isRooted) return "Error: Device is not rooted"
         val cleanLunId = lunId.trim()
 
-        val result = runScriptAsRoot("force_eject_item.sh", listOf(cleanLunId)).status()
+        val result = runScriptAsRoot("force_eject_item.sh", listOf(cleanLunId), timeoutMs = timeoutMs).status()
         IsoLog.i("forceEject: lun=$cleanLunId -> $result")
         return result
     }
@@ -448,32 +468,6 @@ class RootManager(context: Context) {
     }
 
     /**
-     * One-line description of the USB link: where ConfigFS is mounted, which
-     * UDC controllers exist, and what state each is in.
-     *
-     * The state is what separates "the gadget is bound" from "the host actually
-     * enumerated it": the app's own status check only proves the first, so a
-     * gadget that is up but invisible to the PC looks identical without it.
-     * `configured` means the host finished enumeration; anything else means the
-     * drive will not show up yet.
-     *
-     * Deliberately a single command producing a single line: runAsRootForChecking
-     * returns only the last non-empty line, so emitting two echo lines would
-     * silently drop the first one.
-     */
-    private suspend fun linkStatus(): String {
-        val out = runAsRootForChecking(
-            listOf(
-                "echo cfg=\$( [ -d /sys/kernel/config/usb_gadget ] && echo /sys/kernel/config" +
-                        " || { [ -d /config/usb_gadget ] && echo /config || echo none; } )" +
-                        " udc=\$(ls -1 /sys/class/udc 2>/dev/null | tr '\\n' ',')" +
-                        " state=\$(cat /sys/class/udc/*/state 2>/dev/null | tr '\\n' ',')"
-            )
-        ).trim()
-        return out.ifEmpty { "unknown" }
-    }
-
-    /**
      * 读取严格只读的 USB 共享快照。
      *
      * 与其它脚本不同，这里解析完整 stdout 而不是最后一行：快照本身是多行协议，
@@ -481,11 +475,13 @@ class RootManager(context: Context) {
      *
      * 读取失败返回 Result.failure，调用者必须与「没有共享」区分处理。
      */
-    suspend fun readGadgetSnapshot(): Result<io.github.pyjim520.isodroid.models.UsbGadgetSnapshot> {
+    suspend fun readGadgetSnapshot(
+        timeoutMs: Long? = USB_SNAPSHOT_TIMEOUT_MS
+    ): Result<io.github.pyjim520.isodroid.models.UsbGadgetSnapshot> {
         if (!isRooted) {
             return Result.failure(IllegalStateException("Error: Device is not rooted"))
         }
-        val result = runScriptAsRoot("read_gadget_state.sh")
+        val result = runScriptAsRoot("read_gadget_state.sh", timeoutMs = timeoutMs)
         // 退出码非零说明脚本主动判定无法核验。此时 stdout 可能仍是部分合法文本，
         // 不能拿去解析 —— 半个快照会被当成真实状态，进而把「读不到」显示成「没有介质」。
         if (result.exitCode != 0) {
@@ -540,9 +536,10 @@ class RootManager(context: Context) {
      */
     private suspend fun runScriptAsRoot(
         scriptName: String,
-        args: List<String> = emptyList()
+        args: List<String> = emptyList(),
+        timeoutMs: Long? = null,
+        commandPrefix: String = ""
     ): ScriptResult = withContext(Dispatchers.IO) {
-        val startedAt = SystemClock.elapsedRealtime()
         var tempScript: java.io.File? = null
         try {
             // Read the script content from assets
@@ -559,7 +556,7 @@ class RootManager(context: Context) {
 
             // Keep the script path as its own argv[0]; joining it with a
             // pre-quoted arg string would glue them together into one token.
-            val fullCommand = (listOf(file.absolutePath) + args)
+            val fullCommand = commandPrefix + (listOf(file.absolutePath) + args)
                 .joinToString(" ") { shellQuote(it) }
 
             IsoLog.d(
@@ -568,28 +565,34 @@ class RootManager(context: Context) {
                         "rooted=$isRooted maxDevices=${getMaxDevices()}"
             )
 
-            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", fullCommand))
-
-            val stdoutDeferred = async(Dispatchers.IO) {
-                process.inputStream.bufferedReader().use { it.readText() }
+            // Pre-create output files as the App user (0600 App-owned). The root shell only
+            // truncates/writes them, so strict root umask can never leave unreadable root files.
+            val outFile = java.io.File.createTempFile("isodroid_out_", ".log", appContext.cacheDir)
+            val errFile = try {
+                java.io.File.createTempFile("isodroid_err_", ".log", appContext.cacheDir)
+            } catch (e: Exception) {
+                outFile.delete()
+                throw e
             }
-            val stderrDeferred = async(Dispatchers.IO) {
-                process.errorStream.bufferedReader().use { it.readText() }
+            val redirectCmd = ScriptProcessRunner.wrapWithFileRedirect(fullCommand, outFile, errFile)
+            val result = ScriptProcessRunner.run(
+                argv = arrayOf("su", "-c", redirectCmd),
+                timeoutMs = timeoutMs,
+                label = scriptName,
+                supportsForcibleDestroy = supportsForcibleDestroy(),
+                outFile = outFile,
+                errFile = errFile
+            )
+            if (result.exitCode != 124) {
+                IsoLog.block("script $scriptName", result.stdout)
+                if (result.stderr.isNotBlank()) {
+                    IsoLog.block("script $scriptName (stderr)", result.stderr)
+                }
             }
-            val stdout = stdoutDeferred.await()
-            val stderr = stderrDeferred.await()
-            process.waitFor()
-            val exitCode = process.exitValue()
-
-            IsoLog.d("script $scriptName: end exit=$exitCode tookMs=${SystemClock.elapsedRealtime() - startedAt}")
-            IsoLog.block("script $scriptName", stdout)
-            if (stderr.isNotBlank()) {
-                IsoLog.block("script $scriptName (stderr)", stderr)
-            }
-
-            ScriptResult(stdout = stdout, stderr = stderr, exitCode = exitCode)
+            result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
-            IsoLog.e("script $scriptName: threw after ${SystemClock.elapsedRealtime() - startedAt}ms", e)
             ScriptResult(
                 stdout = "Error: Could not execute script - ${e.message}",
                 stderr = "",
@@ -598,5 +601,17 @@ class RootManager(context: Context) {
         } finally {
             tempScript?.delete()
         }
+    }
+
+    companion object {
+        // HAL shares this budget with the preflight and final snapshots.
+        const val USB_HAL_TURN_TIMEOUT_MS = 15_000L
+        // Legacy restore can legitimately run two rounds of svc + polling (~36s+) -> never cut at 15s.
+        const val USB_LEGACY_TURN_TIMEOUT_MS = 60_000L
+        const val USB_LUN_SCRIPT_TIMEOUT_MS = 15_000L
+        const val USB_SNAPSHOT_TIMEOUT_MS = 15_000L
+
+        private fun supportsForcibleDestroy(): Boolean =
+            android.os.Build.VERSION.SDK_INT >= 26
     }
 }

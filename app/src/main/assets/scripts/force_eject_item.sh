@@ -8,6 +8,13 @@ if [ -z "$CLEAN_ID" ]; then
     exit 1
 fi
 
+usb_lock_acquire "force_eject" || {
+    echo "Error: Another USB operation is still in progress"
+    exit 1
+}
+trap 'usb_lock_release' EXIT
+trap 'exit 1' INT TERM
+
 gadget_locate || exit 1
 
 TARGET=$(lun_dir_for "$CLEAN_ID")
