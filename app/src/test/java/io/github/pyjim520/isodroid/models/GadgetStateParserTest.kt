@@ -252,4 +252,99 @@ class GadgetStateParserTest {
         val result = GadgetStateParser.parse(raw)
         assertTrue(result.isFailure)
     }
+
+    private fun rawWithExt(
+        extLines: List<String>,
+        vendor: String = "",
+        adbLink: String = "1",
+        transferLink: String = "1",
+        vidPid: String = "0x2717:0xff48",
+        other: String = "0"
+    ): String = buildString {
+        appendLine("STATE")
+        appendLine("1")
+        appendLine("0")
+        appendLine("configured")
+        appendLine("0")
+        appendLine(vendor)
+        appendLine("")
+        appendLine("1")
+        appendLine(adbLink)
+        appendLine(transferLink)
+        appendLine(vidPid)
+        appendLine(other)
+        appendLine("Success")
+        appendLine("EXT")
+        extLines.forEach { appendLine(it) }
+        appendLine("EndEXT")
+        appendLine("Success")
+    }
+
+    @Test
+    fun parsesExtBlockWithConfirmedZeroUnlockedMode() {
+        val ext = listOf("1", "0", "adb", "1", "MTP", "1", "NONE", "false", "1", "")
+        val s = GadgetStateParser.parse(rawWithExt(ext)).getOrThrow()
+        assertEquals(1, s.mtpLinkCount)
+        assertFalse(s.ptpLinkPresent)
+        assertEquals("adb", s.persistSysUsbConfig)
+        assertEquals(UnlockedUsbMode.NONE, s.unlockedMode)
+        assertEquals("MTP", s.fwCurrentFunctions)
+        assertEquals(true, s.fwCurrentApplied)
+        assertEquals(false, s.fwScreenLocked)
+        assertEquals(true, s.fwAdbEnabled)
+        assertTrue(s.isHalTemporaryMtpBaseline)
+        assertTrue(s.halMtpBaselineRestored("0x2717:0xff48"))
+        assertFalse("纯 ADB 链接不等于 MTP 恢复", s.halMtpBaselineRestored("0x2717:0x4e11"))
+    }
+
+    @Test
+    fun mtpBaselineRejectsNonZeroOrUnknownUnlockedMode() {
+        val nonZero = listOf("1", "0", "adb", "1", "MTP", "1", "NON_ZERO", "false", "1", "")
+        val s1 = GadgetStateParser.parse(rawWithExt(nonZero)).getOrThrow()
+        assertEquals(UnlockedUsbMode.NON_ZERO, s1.unlockedMode)
+        assertFalse(s1.isHalTemporaryMtpBaseline)
+
+        val unknown = listOf("1", "0", "adb", "0", "", "", "UNKNOWN", "", "", "")
+        val s2 = GadgetStateParser.parse(rawWithExt(unknown)).getOrThrow()
+        assertEquals(UnlockedUsbMode.UNKNOWN, s2.unlockedMode)
+        assertFalse(s2.isHalTemporaryMtpBaseline)
+        // dumpsys 失败不影响普通 HAL 快照解析与充电判据
+        assertTrue(s2.halManaged)
+    }
+
+    @Test
+    fun corruptedOrMissingExtNeverFailsSnapshot() {
+        // EXT 12 行结构齐全但内部布尔值非法 -> 扩展降级 UNKNOWN，主快照仍成功
+        val corruptFields = "STATE\n1\n0\nconfigured\n0\n\n\n1\n1\n1\n0x2717:0xff48\n0\nSuccess\nEXT\n1\n0\nadb\nyes\nMTP\n1\nNONE\nfalse\n1\n\nEndEXT\n"
+        val s1 = GadgetStateParser.parse(corruptFields).getOrThrow()
+        assertEquals(UnlockedUsbMode.UNKNOWN, s1.unlockedMode)
+        assertFalse(s1.isHalTemporaryMtpBaseline)
+
+        // 整个 EXT 块缺失（旧版本快照）-> 正常读取原 7 行尾部
+        val legacyTail = "STATE\n1\n0\nconfigured\n0\n\n\n1\n1\n1\n0x2717:0xff48\n0\nSuccess\n"
+        assertTrue(GadgetStateParser.parse(legacyTail).isSuccess)
+
+        // Legacy / 旧快照（无 EXT）正常解析，充电拓扑判据不变
+        val noExt = "STATE\n1\n0\nconfigured\n0\n\n\n1\n1\n0\n0x18d1:0x4e11\n0\nSuccess\n"
+        val s2 = GadgetStateParser.parse(noExt).getOrThrow()
+        assertTrue(s2.halBaseTopologyOk)
+        assertFalse(s2.isHalTemporaryMtpBaseline)
+    }
+
+    @Test
+    fun halMtpBaselineRestoredChecksTopologyPidAndFrameworkApplied() {
+        val ext = listOf("1", "0", "adb", "1", "MTP", "1", "NONE", "false", "1", "")
+        val base = GadgetStateParser.parse(rawWithExt(ext)).getOrThrow()
+        assertTrue(base.halMtpBaselineRestored("0x2717:0xff48"))
+
+        val wrongPid = GadgetStateParser.parse(rawWithExt(ext, vidPid = "0x2717:0xff40")).getOrThrow()
+        assertFalse(wrongPid.halMtpBaselineRestored("0x2717:0xff48"))
+
+        val pureAdb = GadgetStateParser.parse(rawWithExt(ext, transferLink = "0", vidPid = "0x18d1:0x4e11")).getOrThrow()
+        assertFalse("纯 ADB（PID 4e11）绝不能被当作 MTP 已恢复", pureAdb.halMtpBaselineRestored("0x2717:0xff48"))
+
+        val notAppliedExt = listOf("1", "0", "adb", "1", "MTP", "0", "NONE", "false", "1", "")
+        val notApplied = GadgetStateParser.parse(rawWithExt(notAppliedExt)).getOrThrow()
+        assertFalse(notApplied.halMtpBaselineRestored("0x2717:0xff48"))
+    }
 }

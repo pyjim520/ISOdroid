@@ -1,0 +1,293 @@
+package io.github.pyjim520.isodroid.manager
+
+import io.github.pyjim520.isodroid.models.DiskItem
+import io.github.pyjim520.isodroid.models.LunFact
+import io.github.pyjim520.isodroid.models.MountAssociation
+import io.github.pyjim520.isodroid.models.MountAssociationSet
+import io.github.pyjim520.isodroid.models.UnlockedUsbMode
+import io.github.pyjim520.isodroid.models.UsbGadgetSnapshot
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.InternalSerializationApi
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.UUID
+
+@OptIn(InternalSerializationApi::class)
+class UsbStorageMtpControllerTest {
+
+    private val boot = "boot-1"
+    private val mtpVidPid = "0x2717:0xff48"
+
+    private class FakeStore(var items: MutableList<DiskItem>) : DiskItemStore {
+        override suspend fun items(): List<DiskItem> = items.toList()
+        override suspend fun remove(itemId: UUID) { items.removeAll { it.id == itemId } }
+        override suspend fun mutate(transform: (List<DiskItem>) -> List<DiskItem>?): List<DiskItem> {
+            val next = transform(items.toList())
+            if (next != null) items = next.toMutableList()
+            return items.toList()
+        }
+    }
+
+    private class FakeAssoc : MountAssociationStore {
+        var set = MountAssociationSet(bootId = "boot-1", associations = emptyList())
+        override suspend fun current() = set
+        override suspend fun record(association: MountAssociation) {
+            set = set.copy(associations = set.associations.filterNot { it.lunId == association.lunId } + association)
+        }
+        override suspend fun clearLun(lunId: String) { set = set.copy(associations = set.associations.filterNot { it.lunId == lunId }) }
+        override suspend fun clearItem(itemId: UUID) { set = set.copy(associations = set.associations.filterNot { it.itemId == itemId }) }
+        override suspend fun clearAll() { set = set.copy(associations = emptyList()) }
+    }
+
+    private class FakeBackend(var snap: UsbGadgetSnapshot) : UsbBackend {
+        val log = mutableListOf<String>()
+        var turnOnHandler: ((FakeBackend) -> String)? = null
+        var turnOffHandler: ((FakeBackend) -> String)? = null
+        val onMtpArgs = mutableListOf<MtpBaseSpec?>()
+        val offMtpArgs = mutableListOf<MtpRestoreSpec?>()
+        var recoverCalls = 0
+        var silentProp = true
+
+        override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(snap)
+        override suspend fun turnOnGadget(
+            selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?
+        ): String {
+            log += "turnOn"
+            onMtpArgs += mtpBase
+            return turnOnHandler?.invoke(this) ?: "Success"
+        }
+        override suspend fun turnOffGadget(
+            recover: Boolean, timeoutMs: Long?, budgetCs: Long?, mtpRestore: MtpRestoreSpec?
+        ): String {
+            log += if (recover) "recoverOff" else "turnOff"
+            if (recover) recoverCalls++
+            offMtpArgs += mtpRestore
+            return turnOffHandler?.invoke(this) ?: "Success"
+        }
+        override suspend fun mountItem(item: DiskItem, timeoutMs: Long?) = "Success:0"
+        var ejectFails = false
+        override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String {
+            log += "eject:$lunId"
+            if (ejectFails) return "Error: Host locked this LUN (eject/unmount on the PC first, then retry)"
+            snap = snap.copy(luns = snap.luns.map { if (it.lunId == lunId) it.copy(backingPath = "") else it })
+            return "Success:$lunId"
+        }
+        override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?) = "Success:$lunId"
+        override suspend fun supportsSilentProp() = silentProp
+    }
+
+    private fun mtpBaseline(
+        unlocked: UnlockedUsbMode = UnlockedUsbMode.NONE,
+        persistSys: String = "adb",
+        vendor: String = "",
+        screenLocked: Boolean = false,
+        unlockedPrefNonZero: Boolean = false
+    ) = UsbGadgetSnapshot(
+        udcBound = true,
+        managedLinkPresent = false,
+        udcState = "configured",
+        luns = listOf(LunFact("0", "", true, false)),
+        vendorUsbConfig = vendor,
+        persistVendorUsbConfig = "",
+        halManaged = true,
+        adbLinkPresent = true,
+        transferLinkPresent = true,
+        vidPid = mtpVidPid,
+        otherFunctionPresent = false,
+        mtpLinkCount = 1,
+        ptpLinkPresent = false,
+        persistSysUsbConfig = persistSys,
+        unlockedMode = if (unlockedPrefNonZero) UnlockedUsbMode.NON_ZERO else unlocked,
+        fwCurrentFunctions = "MTP",
+        fwCurrentApplied = true,
+        fwScreenLocked = screenLocked,
+        fwAdbEnabled = true
+    )
+
+    private fun sharingFromMtp(backing: String = "/a.iso") = UsbGadgetSnapshot(
+        udcBound = true,
+        managedLinkPresent = true,
+        udcState = "configured",
+        luns = listOf(LunFact("0", backing, true, true)),
+        vendorUsbConfig = "mass_storage",
+        halManaged = true,
+        adbLinkPresent = true,
+        transferLinkPresent = false,
+        vidPid = "0x05c6:0x9015",
+        mtpLinkCount = 0,
+        persistSysUsbConfig = "adb",
+        fwCurrentFunctions = "CHARGING",
+        fwCurrentApplied = true,
+        fwScreenLocked = false
+    )
+
+    private fun diskItem(path: String = "/a.iso") = DiskItem(
+        id = UUID.randomUUID(), mode = "ISO", path = path, name = "a.iso",
+        isSelected = true, isHidden = false, cdrom = true
+    )
+
+    private fun controller(
+        backend: FakeBackend,
+        sessionStore: MtpSessionStore = InMemoryMtpSessionStore(),
+        bootProvider: suspend () -> String = { boot }
+    ) = UsbStorageController(
+        backend = backend,
+        store = FakeStore(mutableListOf(diskItem())),
+        associations = FakeAssoc(),
+        fileOps = object : FileOps { override suspend fun deleteFile(path: String) = "Success" },
+        maxDevices = { 2 },
+        bootId = bootProvider,
+        mtpSessionStore = sessionStore
+    )
+
+    @Test
+    fun temporaryMtpBaselineIsAllowedAndPtpAndPersistentMtpAreRejected() = runBlocking {
+        val okB = FakeBackend(mtpBaseline())
+        val okC = controller(okB)
+        okC.refresh()
+        assertTrue(okC.state.value.isHalTemporaryMtpBaseline)
+        assertFalse(okC.state.value.unsupportedHalBaseline)
+
+        val unlockedMtp = FakeBackend(mtpBaseline(unlocked = UnlockedUsbMode.NON_ZERO))
+        val c1 = controller(unlockedMtp)
+        c1.refresh()
+        assertTrue(c1.state.value.unsupportedHalBaseline)
+        assertTrue(c1.startSharing(listOf(diskItem())).startsWith("Error"))
+        assertTrue(unlockedMtp.log.isEmpty())
+
+        // persist.sys.usb.config != adb -> 不支持
+        val persistMtp = FakeBackend(mtpBaseline(persistSys = "mtp,adb"))
+        val c2 = controller(persistMtp)
+        c2.refresh()
+        assertTrue(c2.state.value.unsupportedHalBaseline)
+
+        // PTP -> 不支持
+        val ptp = mtpBaseline().copy(transferLinkPresent = true, ptpLinkPresent = true, mtpLinkCount = 0, vidPid = "0x2717:0xff18")
+        val c3 = controller(FakeBackend(ptp))
+        c3.refresh()
+        assertTrue(c3.state.value.unsupportedHalBaseline)
+    }
+
+    @Test
+    fun mtpSessionLifecyclePersistsBeforeStartAndClearsOnlyAfterVerifiedMtpRestore() = runBlocking {
+        val store = InMemoryMtpSessionStore()
+        val b = FakeBackend(mtpBaseline())
+        b.turnOnHandler = {
+            // 验证「先写会话文件，再执行设备写入」
+            assertNotNull("设备写入前会话意图必须已落盘", store.read())
+            it.snap = sharingFromMtp()
+            "Success"
+        }
+        val c = controller(b, store)
+        assertEquals("Success", c.startSharing(listOf(diskItem())))
+        assertNotNull("开启成功后保留会话文件", store.read())
+        assertEquals("0x2717:0xff48", store.read()!!.expectedVidPid)
+
+        // 模拟 App 被杀重启：新 Controller 共享同一 store 读会话文件
+        b.turnOffHandler = {
+            assertNotNull("关闭时收到固定 MTP 恢复参数", it.offMtpArgs.last())
+            assertEquals("0x2717:0xff48", it.offMtpArgs.last()!!.expectedVidPid)
+            it.snap = mtpBaseline()
+            "Success"
+        }
+        val c2 = controller(b, store)
+        assertEquals("Success", c2.stopSharing())
+        assertNull("Controller 最终核验 MTP 后才删除会话文件", store.read())
+        assertTrue(c2.state.value.isHalTemporaryMtpBaseline || !c2.state.value.recoveryRequired)
+        assertFalse(c2.state.value.recoveryPending)
+    }
+
+    @Test
+    fun mtpCloseFallingBackToPureAdbIsNeverJudgedAsSuccessAndNeverAutoRetriesSvc() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", mtpVidPid))
+        }
+        val pureAdb = UsbGadgetSnapshot(
+            udcBound = true, managedLinkPresent = false, udcState = "configured",
+            luns = listOf(LunFact("0", "", true, false)), vendorUsbConfig = "",
+            halManaged = true, adbLinkPresent = true, transferLinkPresent = false,
+            vidPid = "0x18d1:0x4e11", mtpLinkCount = 0,
+            fwCurrentFunctions = "MTP", fwCurrentApplied = true // Java 谎称 MTP，物理纯 ADB
+        )
+        val b = FakeBackend(sharingFromMtp().copy(luns = listOf(LunFact("0", "", true, false))))
+        b.turnOffHandler = { it.snap = pureAdb; "Error: USB mode did not restore cleanly" }
+        val c = controller(b, store)
+        val r = c.stopSharing()
+        assertTrue("纯 ADB 绝不能被判为 MTP 恢复成功", r.startsWith("Error"))
+        assertEquals("MTP 关闭绝不触发自动二次 turnOff/recoverOff", 1, b.log.count { it == "turnOff" || it == "recoverOff" })
+        assertEquals(0, b.recoverCalls)
+        assertTrue("失败保留会话供显式恢复入口使用", store.read() != null)
+        assertTrue(c.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun mtpCloseScriptErrorButFinalReadbackRestoredReturnsSuccessWithoutSessionFileDeletionInsideShell() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", mtpVidPid))
+        }
+        val b = FakeBackend(sharingFromMtp().copy(luns = listOf(LunFact("0", "", true, false))))
+        b.turnOffHandler = { it.snap = mtpBaseline(); "Error: USB mode did not restore cleanly" }
+        val c = controller(b, store)
+        assertEquals("Success", c.stopSharing())
+        assertNull(store.read())
+        assertEquals(0, b.recoverCalls)
+    }
+
+    @Test
+    fun bootIdChangeInvalidatesStoredMtpSession() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession("old-boot", "", mtpVidPid))
+        }
+        val b = FakeBackend(sharingFromMtp().copy(luns = listOf(LunFact("0", "", true, false))))
+        b.turnOffHandler = { it.snap = mtpBaseline(); "Success" }
+        val c = controller(b, store, bootProvider = { "new-boot" })
+        // 旧 boot 会话作废，按普通充电路径处理（不会把 MTP 误当恢复目标）
+        c.stopSharing()
+        assertTrue(b.offMtpArgs.all { it == null })
+    }
+
+    @Test
+    fun externalRndisTakeoverIsRespectedNotOverwrittenByMtpRecovery() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", mtpVidPid))
+        }
+        val rndis = mtpBaseline().copy(
+            transferLinkPresent = false, mtpLinkCount = 0, otherFunctionPresent = true,
+            vidPid = "0x18d1:0x4ee4", fwCurrentFunctions = "RNDIS"
+        )
+        val b = FakeBackend(rndis)
+        val c = controller(b, store)
+        c.refresh()
+        assertFalse("外部 RNDIS 接管时不显示强制切回 MTP 的恢复入口", c.state.value.recoveryRequired)
+        assertEquals("Success", c.recoverUsbMode())
+        assertTrue(b.log.isEmpty())
+    }
+
+    @Test
+    fun writableMediaSafetyPreventsClosingBeforeSafeEject() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply {
+            write(StoredMtpSession(boot, "", mtpVidPid))
+        }
+        val b = FakeBackend(sharingFromMtp().copy(luns = listOf(LunFact("0", "/rw.img", false, false))))
+        b.ejectFails = true
+        val c = controller(b, store)
+        val r = c.stopSharing()
+        assertTrue(r.startsWith("Error"))
+        // turnOffGadget 绝不在 LUN 仍有介质时被调用
+        assertTrue("turnOff" !in b.log)
+    }
+
+    @Test
+    fun mtpCapabilityDisabledWhenSilentPropUnsupported() = runBlocking {
+        val b = FakeBackend(mtpBaseline())
+        b.silentProp = false
+        val c = controller(b)
+        c.refresh()
+        assertFalse(c.state.value.isHalTemporaryMtpBaseline)
+        assertTrue(c.state.value.unsupportedHalBaseline)
+    }
+}

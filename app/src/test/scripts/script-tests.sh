@@ -208,8 +208,13 @@ contains() {
     esac
 }
 
-# 协议字段（1-based）：1=STATE 2=udcBound 3=managedLinkPresent 4=udcState 5=lunCount
-field() { printf '%s' "$1" | sed -n "${2}p"; }
+# 协议字段（相对 STATE 行 1-based）：1=STATE 2=udcBound 3=managedLinkPresent 4=udcState 5=lunCount
+field() {
+    local SLINE
+    SLINE=$(printf '%s\n' "$1" | grep -n '^STATE$' | tail -n1 | cut -d: -f1)
+    [ -z "$SLINE" ] && SLINE=1
+    printf '%s' "$1" | sed -n "$((SLINE + $2 - 1))p"
+}
 
 echo "=== 缺陷 1：链接缺失时仍必须报告 function 的占用 ==="
 R="$WORK/t1"; make_tree "$R" no
@@ -839,12 +844,23 @@ while [ "$CHANGED" = "1" ]; do
                     ln -s "../../functions/ffs.mtp" "$CFG/function0"
                     case "$EFF" in fallback_mtp) ln -s "../../functions/ffs.adb" "$CFG/function1" ;; esac
                     ;;
+                fw_mtp)
+                    # UsbDeviceManager MTP + ADB composition (param_2=5, hardcoded MTP branch)
+                    MPID=$(cat "$R/mtp_pid" 2>/dev/null || echo "0xff48")
+                    printf '0x2717' > "$G/idVendor"
+                    printf '%s' "$MPID" > "$G/idProduct"
+                    ln -s "../../functions/ffs.mtp" "$CFG/function0"
+                    ln -s "../../functions/ffs.adb" "$CFG/function1"
+                    printf 'mtp' > "$R/java_funcs"
+                    printf '1' > "$R/java_applied"
+                    ;;
             esac
 
             # Bind UDC (HAL binds after composing; host attachment governs state)
             UD=$(ls "$R/class/udc" 2>/dev/null | head -n1)
             printf '%s' "$UD" > "$G/UDC"
             printf 'configured' > "$R/class/udc/$UD/state"
+            printf '1' > "$R/java_applied"
             CHANGED=1
             break
         fi
@@ -971,6 +987,179 @@ cat > "$WORK/halbin/svc" <<'SHIM'
 R=$FAKE_ROOT
 N=$(cat "$R/svc_count" 2>/dev/null || echo 0)
 echo "$((N + 1))" > "$R/svc_count"
+MODE="${3:-}"
+[ -z "$MODE" ] && MODE="charging"
+printf '%s\n' "$MODE" >> "$R/svc_calls.log"
+
+# Simulate Framework current_functions tracking: 0 (charging) or MTP (4)
+CUR=$(cat "$R/java_funcs" 2>/dev/null || echo "")
+APP=$(cat "$R/java_applied" 2>/dev/null || echo 1)
+
+# svc respects UsbDeviceManager no-op when target == mCurrentFunctions and applied
+if [ "$APP" = "1" ] && { { [ "$MODE" = "mtp" ] && [ "$CUR" = "mtp" ]; } || { [ "$MODE" = "charging" ] && [ "$CUR" = "" ]; }; }; then
+    N_NOOP=$(cat "$R/svc_noop_count" 2>/dev/null || echo 0)
+    echo "$((N_NOOP + 1))" > "$R/svc_noop_count"
+    exit 0
+fi
+
+if [ -n "${SVC_SLEEP_SECONDS:-}" ] || [ -f "$R/svc_sleep_seconds" ]; then
+    SS=$(cat "$R/svc_sleep_seconds" 2>/dev/null || echo "$SVC_SLEEP_SECONDS")
+    # Busy-wait via halbin sleep advancing virtual clock so timeout's real time won't fire;
+    # instead simulate long binder by sleeping real ms via /usr/bin/sleep when requested.
+    /usr/bin/sleep "$SS" 2>/dev/null || sleep "$SS"
+fi
+
+if [ "$(cat "$R/svc_deaf" 2>/dev/null || echo 0)" = "1" ]; then
+    # Binder accepted, but UsbDeviceManager/HAL never applies (or Java lies about current_functions)
+    exit 0
+fi
+
+G="$R/usb_gadget/g1"
+CFG="$G/configs/b.1"
+case "$MODE" in
+    mtp)
+        if [ "${SVC_SYNC:-0}" = "1" ]; then
+            for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+            UDC_NOW=$(cat "$G/UDC" 2>/dev/null)
+            if [ -n "$UDC_NOW" ]; then echo "$(( $(cat "$R/disconnects" 2>/dev/null || echo 0) + 1 ))" > "$R/disconnects"; fi
+            echo "$(( $(cat "$R/hal_calls" 2>/dev/null || echo 0) + 1 ))" > "$R/hal_calls"
+            printf '0x2717' > "$G/idVendor"
+            printf '%s' "$(cat "$R/mtp_pid" 2>/dev/null || echo 0xff48)" > "$G/idProduct"
+            ln -s "../../functions/ffs.mtp" "$CFG/function0"
+            ln -s "../../functions/ffs.adb" "$CFG/function1"
+            printf 'fake-udc' > "$G/UDC"
+            printf 'configured' > "$R/class/udc/fake-udc/state"
+            printf 'mtp' > "$R/java_funcs"
+            printf '1' > "$R/java_applied"
+        else
+            DELAY=$(cat "$R/hal_delay" 2>/dev/null || echo 20)
+            VT=$(cat "$R/vtime" 2>/dev/null || echo 0)
+            N2=$(cat "$R/req_seq" 2>/dev/null || echo 0); N2=$((N2 + 1))
+            echo "$N2" > "$R/req_seq"; echo "$N2" > "$R/latest_req"
+            mkdir -p "$R/queue"
+            echo "$((VT + DELAY)):fw_mtp:$N2" > "$R/queue/$((VT + DELAY)).$N2"
+            printf 'mtp' > "$R/java_funcs"
+            printf '0' > "$R/java_applied"
+        fi
+        ;;
+    *)
+        # param_2 = 1 when persist.sys.usb.config=adb -> HAL reads vendor.usb.config
+        VP=$(cat "$R/props/vendor.usb.config" 2>/dev/null)
+        if [ "${SVC_SYNC:-0}" = "1" ]; then
+            for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+            UDC_NOW=$(cat "$G/UDC" 2>/dev/null)
+            if [ -n "$UDC_NOW" ]; then echo "$(( $(cat "$R/disconnects" 2>/dev/null || echo 0) + 1 ))" > "$R/disconnects"; fi
+            echo "$(( $(cat "$R/hal_calls" 2>/dev/null || echo 0) + 1 ))" > "$R/hal_calls"
+            if [ "$VP" = "mass_storage" ]; then
+                ln -s "../../functions/mass_storage.0" "$CFG/function2"
+                ln -s "../../functions/ffs.adb" "$CFG/function1"
+                printf '0x05c6' > "$G/idVendor"
+                printf '0x9015' > "$G/idProduct"
+            else
+                ln -s "../../functions/ffs.adb" "$CFG/function0"
+                printf '0x18d1' > "$G/idVendor"
+                printf '0x4e11' > "$G/idProduct"
+            fi
+            printf 'fake-udc' > "$G/UDC"
+            printf 'configured' > "$R/class/udc/fake-udc/state"
+            printf '' > "$R/java_funcs"
+            printf '1' > "$R/java_applied"
+        else
+            DELAY=$(cat "$R/hal_delay" 2>/dev/null || echo 20)
+            VT=$(cat "$R/vtime" 2>/dev/null || echo 0)
+            N2=$(cat "$R/req_seq" 2>/dev/null || echo 0); N2=$((N2 + 1))
+            echo "$N2" > "$R/req_seq"; echo "$N2" > "$R/latest_req"
+            mkdir -p "$R/queue"
+            case "$VP" in mass_storage) TGT=mass_storage ;; *) TGT=base_adb ;; esac
+            echo "$((VT + DELAY)):$TGT:$N2" > "$R/queue/$((VT + DELAY)).$N2"
+            # Java mCurrentFunctions is updated immediately on request; applied flips true after HAL callback.
+            printf '' > "$R/java_funcs"
+            printf '0' > "$R/java_applied"
+        fi
+        ;;
+esac
+exit 0
+SHIM
+
+cat > "$WORK/halbin/resetprop" <<'SHIM'
+#!/bin/sh
+R=$FAKE_ROOT
+printf '%s\n' "$*" >> "$R/resetprop.log"
+case "$*" in *--help*) ;; esac
+for a in "$@"; do
+    if [ "$a" = "--help" ]; then
+        if [ "$(cat "$R/rp_no_n" 2>/dev/null || echo 0)" = "1" ]; then
+            echo "Usage: resetprop [OPTIONS] (no skip-svc flag here)"
+        else
+            echo "  -n, --skip-svc           Skip property_service"
+        fi
+        exit 0
+    fi
+done
+
+SKIP=0
+DEL=0
+ARGS=""
+for a in "$@"; do
+    case "$a" in
+        -n|--skip-svc)
+            if [ "$a" = "-n" ] && [ "$(cat "$R/rp_no_n" 2>/dev/null || echo 0)" = "1" ]; then
+                exit 1
+            fi
+            SKIP=1 ;;
+        -d) DEL=1 ;;
+        *) ARGS="$ARGS
+$a" ;;
+    esac
+done
+K=$(printf '%s\n' "$ARGS" | sed -n '2p')
+V=$(printf '%s\n' "$ARGS" | sed -n '3p')
+[ -z "$K" ] && exit 1
+if [ "$DEL" = "1" ]; then
+    rm -f "$R/props/$K"
+    exit 0
+fi
+OLD=""
+[ -f "$R/props/$K" ] && OLD=$(cat "$R/props/$K")
+printf '%s' "$V" > "$R/props/$K"
+# -n bypasses property_service: NO setprop log, NO usbd trigger, NO init rule
+[ "$SKIP" = "1" ] && exit 0
+# Without -n, behave like setprop (triggers usbd via setprop shim)
+exec "$0" --delegate-setprop "$K" "$V"
+SHIM
+
+cat > "$WORK/halbin/dumpsys" <<'SHIM'
+#!/bin/sh
+[ "$1" = "usb" ] || { echo "USB MANAGER STATE (dumpsys usb):"; exit 0; }
+R=$FAKE_ROOT
+if [ "$(cat "$R/dumpsys_fail" 2>/dev/null || echo 0)" = "1" ]; then
+    # Truncated / partial output without closing handler brace
+    printf 'USB MANAGER STATE (dumpsys usb):\n{\n  device_manager={\n    handler={\n      current_functions=MTP\n'
+    exit 0
+fi
+CUR=$(cat "$R/java_funcs" 2>/dev/null || echo "")
+APP=$(cat "$R/java_applied" 2>/dev/null || echo 1)
+SL=$(cat "$R/java_screen_locked" 2>/dev/null || echo false)
+UL=$(cat "$R/unlocked_funcs" 2>/dev/null || echo "")
+printf 'USB MANAGER STATE (dumpsys usb):\n{\n  device_manager={\n    handler={\n'
+if [ "$CUR" = "mtp" ]; then echo "      current_functions=MTP"; fi
+[ "$APP" = "1" ] && echo "      current_functions_applied=true" || echo "      current_functions_applied=false"
+[ -n "$UL" ] && echo "      screen_unlocked_functions=$UL"
+echo "      screen_locked=$SL"
+echo "      connected=true"
+echo "      configured=true"
+echo "      kernel_state=CONFIGURED"
+printf '    }\n    USB Event Log=UsbDeviceManager activity\n  }\n}\n'
+exit 0
+SHIM
+
+cat > "$WORK/halbin/settings" <<'SHIM'
+#!/bin/sh
+R=$FAKE_ROOT
+if [ "$1" = "get" ] && [ "$3" = "adb_enabled" ]; then
+    cat "$R/adb_enabled" 2>/dev/null || echo 1
+    exit 0
+fi
 exit 0
 SHIM
 
@@ -1011,8 +1200,40 @@ setup_hal_tree() {
     printf '1' > "$R/same_value_trigger"
     printf '1' > "$R/host_enumerates"
     printf '1' > "$R/host_attached"
+    printf '' > "$R/java_funcs"
+    printf '1' > "$R/java_applied"
+    printf 'false' > "$R/java_screen_locked"
+    printf '' > "$R/unlocked_funcs"
+    printf '0xff48' > "$R/mtp_pid"
+    : > "$R/resetprop.log"
+    : > "$R/svc_calls.log"
     : > "$R/setprop.log"
 }
+
+# Switch the HAL tree to a real MTP+ADB baseline (links ffs.mtp + ffs.adb, PID 0xff48, Java=MTP).
+setup_hal_mtp_tree() {
+    setup_hal_tree "$1"
+    R="$WORK/$1"
+    rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+    ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
+    ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function1"
+    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+    printf '0xff48' > "$R/usb_gadget/g1/idProduct"
+    printf 'mtp' > "$R/java_funcs"
+    printf '1' > "$R/java_applied"
+    printf 'mtp,adb' > "$R/props/sys.usb.config"
+}
+
+hal_reset_metrics() {
+    printf '0' > "$R/hal_calls"
+    printf '0' > "$R/disconnects"
+    printf '0' > "$R/svc_count"
+    printf '0' > "$R/svc_noop_count"
+    : > "$R/setprop.log"
+    : > "$R/resetprop.log"
+    : > "$R/svc_calls.log"
+}
+hal_rp_writes() { grep -c "^-n vendor.usb.config" "$R/resetprop.log" 2>/dev/null || true; }
 
 export PATH="$WORK/halbin:$PATH"
 
@@ -1228,14 +1449,25 @@ setup_hal_tree hal-read-snap
 mk_read "$R" "$WORK/hal-read.sh"
 OUT=$(sh "$WORK/hal-read.sh" 2>&1)
 check "只读快照末尾 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-TOTAL_LINES=$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')
-check "只读快照 halManaged=1" "1" "$(printf '%s\n' "$OUT" | sed -n "$((TOTAL_LINES - 5))p")"
-check "只读快照 vidPid 为 0x18d1:0x4e11" "0x18d1:0x4e11" "$(printf '%s\n' "$OUT" | sed -n "$((TOTAL_LINES - 2))p")"
+field_rel() {
+    local SL
+    SL=$(printf '%s\n' "$1" | grep -n '^STATE$' | tail -n1 | cut -d: -f1)
+    printf '%s\n' "$1" | sed -n "$((SL + $2 - 1))p"
+}
+# 第一个 Success 相对偏移：-2=vidPid -3=transferLink -5=halManaged -1=otherFunction
+rel_succ() {
+    local SL
+    SL=$(printf '%s\n' "$1" | grep -n '^Success$' | head -n1 | cut -d: -f1)
+    printf '%s\n' "$1" | sed -n "$((SL + $2))p"
+}
+check "只读快照主协议结束行 Success" "Success" "$(printf '%s\n' "$OUT" | awk '/^Success$/{print; exit}')"
+check "只读快照 halManaged=1" "1" "$(rel_succ "$OUT" -5)"
+check "只读快照 vidPid 为 0x18d1:0x4e11" "0x18d1:0x4e11" "$(rel_succ "$OUT" -2)"
 printf 'none' > "$R/usb_gadget/g1/UDC"
 mkdir -p "$R/usb_gadget/g1/functions/gsi.rndis"
 ln -s "../../functions/gsi.rndis" "$R/usb_gadget/g1/configs/b.1/function1"
 OUT=$(sh "$WORK/hal-read.sh" 2>&1)
-check "UDC=none 不是绑定，额外功能必须可见" "0/1" "$(printf '%s\n' "$OUT" | sed -n '2p')/$(printf '%s\n' "$OUT" | tail -n2 | head -n1)"
+check "UDC=none 不是绑定，额外功能必须可见" "0/1" "$(field_rel "$OUT" 2)/$(rel_succ "$OUT" -1)"
 mk_hal_off "$R" "$WORK/hal-foreign-off.sh"
 OUT=$(sh "$WORK/hal-foreign-off.sh" recover 2>&1)
 check "显式恢复不覆盖外部 RNDIS 组合" "0" "$(wc -l < "$R/setprop.log" | tr -d ' ')"
@@ -1557,6 +1789,173 @@ check "多阶段 HAL 开启结束时最后阶段为 bind 且镜像已装载" "bi
 echo "" > "$(LUN_DIR "$R" 0)/file"
 OUT=$(PATH="$R/msbin:$PATH" sh "$WORK/ms-off.sh" normal 800 2>&1)
 check "多阶段 HAL 关闭在分阶段拆链与重绑后 Success 且无残留链接" "Success/no" "$(printf '%s\n' "$OUT" | tail -n1)/$([ -n "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep mass_storage || true)" ] && echo yes || echo no)"
+
+# =====================================================================
+# 临时 MTP 基线专项测试（HAL V2 + resetprop -n + 单次有界 svc）
+# =====================================================================
+echo
+echo "=== 临时 MTP 基线：静默属性 + 单次 svc + 分层恢复 ==="
+
+# M01: 临时 MTP 正常开启 -> 1 次 svc、0 次 usbd/setprop、1 次 HAL/重枚举
+setup_hal_mtp_tree hal-m01-on
+mk_hal_on "$R" "$WORK/m01-on.sh"
+mk_hal_off "$R" "$WORK/m01-off.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/m01-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "M01 临时 MTP 正常开启 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "M01 开启 1 次 svc、0 次 setprop、1 次 resetprop -n、1 次 HAL、1 次重枚举" "1/0/1/1/1" \
+    "$(cat "$R/svc_count")/$(wc -l < "$R/setprop.log" | tr -d ' ')/$(hal_rp_writes)/$(cat "$R/hal_calls")/$(cat "$R/disconnects")"
+check "M01 开启后链接含 mass_storage 且无 MTP" "1/0" \
+    "$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c mass_storage)/$(ls "$R/usb_gadget/g1/configs/b.1" -l | grep -c ffs.mtp || true)"
+
+# M02: 正常关闭恢复 MTP（Controller 已安全弹出 LUN 后调用）-> 1 次 svc 直接恢复 MTP
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m01-off.sh" normal 800 2>&1)
+check "M02 正常关闭恢复 MTP Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "M02 关闭后 ffs.mtp + ffs.adb 恢复、PID=0xff48、LUN 空" "1/1/0x2717/0xff48/empty" \
+    "$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.mtp)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.adb)/$(cat "$R/usb_gadget/g1/idVendor")/$(cat "$R/usb_gadget/g1/idProduct")/$([ -z "$(cat "$(LUN_DIR "$R" 0)/file")" ] && echo empty || echo nonempty)"
+
+# M10: 已经恢复 MTP 时再执行关闭 -> 0 次 svc、0 次重枚举（幂等）
+hal_reset_metrics
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m01-off.sh" normal 800 2>&1)
+check "M10 重复恢复 MTP 幂等 0 次 svc 0 次重枚举" "Success|0|0|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")|$(cat "$R/hal_calls")|$(cat "$R/disconnects")"
+
+# M03a: 解锁偏好为 MTP（screen_unlocked_functions=MTP）-> 拒绝且零写入
+setup_hal_mtp_tree hal-m03-pref
+printf 'MTP' > "$R/unlocked_funcs"
+mk_hal_on "$R" "$WORK/m03-on.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/m03-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "M03 解锁默认偏好 MTP 拒绝开启且零写入" "Error: Switch USB mode to charging in system settings before enabling sharing|0|0|0|no" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")|$(hal_rp_writes)|$(wc -l < "$R/setprop.log" | tr -d ' ')|$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
+
+# M03b: 解锁偏好为 PTP（非零非 MTP）同样拒绝
+setup_hal_mtp_tree hal-m03-ptp-pref
+printf 'PTP' > "$R/unlocked_funcs"
+mk_hal_on "$R" "$WORK/m03p-on.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' sh "$WORK/m03p-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "M03b 解锁默认偏好非零（PTP）同样拒绝开启" "0" "$(cat "$R/svc_count")"
+
+# M04: dumpsys 失败或输出截断 -> MTP 开启被拒绝，但普通 read_gadget_state 快照仍然成功（Charging 不受影响）
+setup_hal_mtp_tree hal-m04-trunc
+printf '1' > "$R/dumpsys_fail"
+mk_hal_on "$R" "$WORK/m04-on.sh"
+mk_read "$R" "$WORK/m04-read.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' sh "$WORK/m04-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "M04 dumpsys 截断时 MTP 准入拒绝" "Error: Switch USB mode to charging in system settings before enabling sharing" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "M04 dumpsys 失败不影响普通 STATE 快照" "Success" "$(sh "$WORK/m04-read.sh" 2>/dev/null | tail -n1)"
+
+setup_hal_tree hal-m04-charging
+printf '1' > "$R/dumpsys_fail"
+mk_hal_on "$R" "$WORK/m04c-on.sh"
+OUT=$(sh "$WORK/m04c-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "M04 Charging 开启完全不受 dumpsys 失败影响" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# M05: resetprop 不支持 -n -> 拒绝开启，绝不回退普通 setprop
+setup_hal_mtp_tree hal-m05-rpno
+printf '1' > "$R/rp_no_n"
+mk_hal_on "$R" "$WORK/m05-on.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' sh "$WORK/m05-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "M05 resetprop 不支持 -n 时拒绝开启且 0 属性写入 0 svc" "Error: Switch USB mode to charging in system settings before enabling sharing|0|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(wc -l < "$R/setprop.log" | tr -d ' ')|$(cat "$R/svc_count")"
+
+# M06: resetprop -n 修改 vendor.usb.config 失败 -> 不派发 svc
+setup_hal_mtp_tree hal-m06-rpfail
+mkdir -p "$R/rpbinfail"
+cat > "$R/rpbinfail/resetprop" <<SHIM
+#!/bin/sh
+for a in "\$@"; do
+    if [ "\$a" = "--help" ]; then echo "--skip-svc"; exit 0; fi
+    if [ "\$a" = "vendor.usb.config" ]; then exit 1; fi
+done
+exec "$WORK/halbin/resetprop" "\$@"
+SHIM
+chmod +x "$R/rpbinfail/resetprop"
+mk_hal_on "$R" "$WORK/m06-on.sh"
+OUT=$(PATH="$R/rpbinfail:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/m06-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "M06 静默改 vendor 属性失败时不派发 svc 且报错" "Error: Could not set vendor USB composition|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")"
+
+# M11/M12/M13: 恢复判据严格性
+# M11: 恢复回读为纯 ADB（缺 MTP 链接）-> 关闭脚本报错
+setup_hal_mtp_tree hal-m11-pureadb
+rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+printf '0x4e11' > "$R/usb_gadget/g1/idProduct"
+mk_hal_off "$R" "$WORK/m11-off.sh"
+OUT=$(ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m11-off.sh" normal 250 2>&1)
+check "M11 纯 ADB 不被判为 MTP 已恢复" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# M12: PID 正确但链接只有 ffs.mtp 缺 ffs.adb -> 不判成功
+setup_hal_mtp_tree hal-m12-noadb
+rm -f "$R/usb_gadget/g1/configs/b.1/function1"
+mk_hal_off "$R" "$WORK/m12-off.sh"
+OUT=$(ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m12-off.sh" normal 250 2>&1)
+check "M12 MTP 链接在但缺 ADB 链接不判恢复成功" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# M12b: VID/PID 不匹配（预期 ff48 实际 ff40）-> 不判成功
+setup_hal_mtp_tree hal-m12-pid
+printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+mk_hal_off "$R" "$WORK/m12p-off.sh"
+OUT=$(ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m12p-off.sh" normal 250 2>&1)
+check "M12b 期望 VID/PID 与恢复后身份不一致时不判成功" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# M13: Java 显示 MTP 且 applied=true，但实际拓扑为纯 ADB，且 vendor 已 base -> svc 重发也不盲信（不判成功）
+setup_hal_mtp_tree hal-m13-lie
+rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+printf '0x4e11' > "$R/usb_gadget/g1/idProduct"
+printf '1' > "$R/svc_deaf"
+mk_hal_off "$R" "$WORK/m13-off.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m13-off.sh" normal 300 2>&1)
+check "M13 Java 谎称 MTP 但物理纯 ADB 时不判成功" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "M13 物理异常时脚本内最多派发 1 次 svc（绝不循环重发）" "1" "$(cat "$R/svc_count")"
+
+# M14: 外部已切 RNDIS（other 链接）时 MTP 恢复不抢模式
+setup_hal_tree hal-m14-rndis
+mkdir -p "$R/usb_gadget/g1/functions/gsi.rndis"
+ln -s "../../functions/gsi.rndis" "$R/usb_gadget/g1/configs/b.1/function2"
+mk_hal_off "$R" "$WORK/m14-off.sh"
+OUT=$(ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m14-off.sh" recover 400 2>&1)
+check "M14 外部 RNDIS 接管时恢复 MTP 拒绝且不写属性不发 svc" "Error: USB mode did not restore cleanly|0|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(wc -l < "$R/setprop.log" | tr -d ' ')|$(cat "$R/svc_count")"
+
+# M15: 点击关闭后手机已重新锁屏（screen_locked=true）-> 禁止在锁屏下派发 MTP svc
+setup_hal_tree hal-m15-locked
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function2"
+printf '0x05c6' > "$R/usb_gadget/g1/idVendor"
+printf '0x9015' > "$R/usb_gadget/g1/idProduct"
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+printf '' > "$R/java_funcs"
+printf 'true' > "$R/java_screen_locked"
+mk_hal_off "$R" "$WORK/m15-off.sh"
+OUT=$(ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/m15-off.sh" normal 400 2>&1)
+check "M15 关闭前发现已锁屏时不派发恢复 svc" "Error: USB mode did not restore cleanly|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")"
+
+# MTP 开启失败回滚：超时时先恢复 MTP 物理拓扑，再清本次预装介质（验证无循环依赖）
+setup_hal_mtp_tree hal-mtp-rb
+printf '2500' > "$R/hal_delay" # enable never converges within budget
+mk_hal_on "$R" "$WORK/mtp-rb-on.sh"
+# Make svc for mtp fast so rollback converges (custom svc)
+mkdir -p "$R/rbbin"
+sed "s/DELAY=\$(cat \"\$R\/hal_delay\" 2>\/dev\/null || echo 20)/if [ \"\$MODE\" = mtp ]; then DELAY=40; else DELAY=\$(cat \"\$R\/hal_delay\" 2>\/dev\/null || echo 20); fi/" \
+    "$WORK/halbin/svc" > "$R/rbbin/svc"
+chmod +x "$R/rbbin/svc"
+OUT=$(PATH="$R/rbbin:$PATH" ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_BUDGET_CS=1400 \
+    sh "$WORK/mtp-rb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "MTP 开启失败回滚退出码与错误" "1|Error: Could not enable USB sharing through vendor USB HAL" \
+    "$?|$(printf '%s\n' "$OUT" | tail -n1)"
+check "MTP 开启回滚后物理回到 MTP+ADB、原 PID 恢复、本次 LUN 已清空" "0x2717:0xff48|empty" \
+    "$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")|$([ -z "$(cat "$(LUN_DIR "$R" 0)/file")" ] && echo empty || echo nonempty)"
 
 unset FAKE_ROOT ISO_UPTIME_FILE
 export PATH="$WORK/test-bin:$PATH"
