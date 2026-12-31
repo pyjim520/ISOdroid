@@ -129,14 +129,21 @@ class UsbStorageControllerTest {
         override suspend fun turnOnGadget(
             selected: List<DiskItem>,
             timeoutMs: Long?,
-            budgetCs: Long?
+            budgetCs: Long?,
+            mtpBase: MtpBaseSpec?
         ): String {
             startedItems = selected
             lastTurnOnTimeoutMs = timeoutMs
             lastTurnOnBudgetCs = budgetCs
+            lastTurnOnMtpBase = mtpBase
             log += "turnOn:${selected.size}"
             return turnOnResult
         }
+
+        var lastTurnOnMtpBase: MtpBaseSpec? = null
+        var lastTurnOffMtpRestore: MtpRestoreSpec? = null
+        var silentPropSupported = true
+        override suspend fun supportsSilentProp(): Boolean = silentPropSupported
 
         var lastTurnOnTimeoutMs: Long? = null
         var lastTurnOnBudgetCs: Long? = null
@@ -150,8 +157,10 @@ class UsbStorageControllerTest {
         override suspend fun turnOffGadget(
             recover: Boolean,
             timeoutMs: Long?,
-            budgetCs: Long?
+            budgetCs: Long?,
+            mtpRestore: MtpRestoreSpec?
         ): String {
+            lastTurnOffMtpRestore = mtpRestore
             lastOffTimeoutMs = timeoutMs
             lastOffBudgetCs = budgetCs
             turnOffResultsQueue.removeFirstOrNull()?.let { (rResult, newSnap) ->
@@ -1929,8 +1938,8 @@ class UsbStorageControllerTest {
         val stillOverridden = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = false)
         val realBackend = object : UsbBackend {
             override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(stillOverridden)
-            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?): String = "Success"
-            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?): String = "Success"
+            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?): String = "Success"
+            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?, mtpRestore: MtpRestoreSpec?): String = "Success"
             override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = "Success:0"
             override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
             override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
@@ -2008,8 +2017,8 @@ class UsbStorageControllerTest {
         val backend = FakeBackend(snapshot = Result.success(notBound))
         val realB = object : UsbBackend {
             override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(notBound)
-            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?): String = "Success"
-            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?): String = "Error: USB mode did not restore cleanly"
+            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?): String = "Success"
+            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?, mtpRestore: MtpRestoreSpec?): String = "Error: USB mode did not restore cleanly"
             override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = "Success:0"
             override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
             override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"

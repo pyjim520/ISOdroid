@@ -43,6 +43,25 @@ class RootManager(context: Context) {
     @Volatile
     private var cachedGadgetCommonScript: String? = null
 
+    @Volatile
+    private var cachedSilentPropSupport: Boolean? = null
+
+    /** 探测本机 root 的 resetprop -n 静默写属性能力（仅首次真正执行一次无害探测）。 */
+    suspend fun supportsSilentProp(): Boolean {
+        cachedSilentPropSupport?.let { return it }
+        if (!isRooted) return false
+        val ok = try {
+            val r = runScriptAsRoot("probe_silent_prop.sh", timeoutMs = 5_000L)
+            r.exitCode == 0 && r.isSuccess()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        cachedSilentPropSupport = ok
+        return ok
+    }
+
     private fun gadgetCommonScript(): String {
         cachedGadgetCommonScript?.let { return it }
         return try {
@@ -117,7 +136,8 @@ class RootManager(context: Context) {
     suspend fun turnOnApp(
         selected: List<DiskItem> = emptyList(),
         timeoutMs: Long? = USB_LEGACY_TURN_TIMEOUT_MS,
-        budgetCs: Long? = null
+        budgetCs: Long? = null,
+        mtpBase: MtpBaseSpec? = null
     ): String {
         if (!isRooted) return "Error: Device is not rooted"
         val maxDevices = getMaxDevices()
@@ -128,7 +148,12 @@ class RootManager(context: Context) {
         val tuples = visible.map { backingTuple(it) }
 
         // 最终状态只从 stdout 的最后非空行解析；stderr 是诊断，不参与状态。
-        val envPrefix = if (budgetCs != null) "ISO_USB_BUDGET_CS='${budgetCs.coerceAtLeast(0L)}' " else ""
+        val mtpPrefix = if (mtpBase != null) {
+            "ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='${mtpBase.origVendorConfig}' "
+        } else {
+            ""
+        }
+        val envPrefix = (if (budgetCs != null) "ISO_USB_BUDGET_CS='${budgetCs.coerceAtLeast(0L)}' " else "") + mtpPrefix
         val result = runScriptAsRoot(
             "turn_on_gadget.sh",
             listOf(
@@ -162,15 +187,22 @@ class RootManager(context: Context) {
     suspend fun turnOffApp(
         recover: Boolean = false,
         timeoutMs: Long? = USB_LEGACY_TURN_TIMEOUT_MS,
-        budgetCs: Long? = null
+        budgetCs: Long? = null,
+        mtpRestore: MtpRestoreSpec? = null
     ): String {
         if (!isRooted) return "Error: Device is not rooted"
         val args = mutableListOf(if (recover) "recover" else "normal")
         if (budgetCs != null) args.add(budgetCs.coerceAtLeast(0L).toString())
+        val mtpPrefix = if (mtpRestore != null) {
+            "ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='${mtpRestore.origVendorConfig}' ISO_USB_EXPECTED_VIDPID='${mtpRestore.expectedVidPid}' "
+        } else {
+            ""
+        }
         val result = runScriptAsRoot(
             "turn_off_gadget.sh",
             args,
-            timeoutMs = timeoutMs
+            timeoutMs = timeoutMs,
+            commandPrefix = mtpPrefix
         ).status()
         // 不能把空状态兜成成功：status() 在「非零退出却打印 Success」时故意返回空，
         // 把它当成功会让界面显示已关闭，而设备可能仍在共享。

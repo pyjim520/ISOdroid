@@ -86,15 +86,20 @@ interface UsbBackend {
     suspend fun turnOnGadget(
         selected: List<DiskItem>,
         timeoutMs: Long? = null,
-        budgetCs: Long? = null
+        budgetCs: Long? = null,
+        mtpBase: MtpBaseSpec? = null
     ): String
 
     /** 关闭 gadget；recover=true 表示用户显式请求受控恢复（而非普通关闭）。 */
     suspend fun turnOffGadget(
         recover: Boolean = false,
         timeoutMs: Long? = null,
-        budgetCs: Long? = null
+        budgetCs: Long? = null,
+        mtpRestore: MtpRestoreSpec? = null
     ): String
+
+    /** 探测设备是否支持 `resetprop -n` 静默写属性（结果由后端缓存）。 */
+    suspend fun supportsSilentProp(): Boolean = false
 
     /** 把镜像装载到一个空闲 LUN；返回 "Success:<lunId>" 或 "Error: ..."。 */
     suspend fun mountItem(item: DiskItem, timeoutMs: Long? = null): String

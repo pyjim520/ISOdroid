@@ -19,22 +19,28 @@ class RootManagerBackend(private val rootManager: RootManager) : UsbBackend, Fil
     override suspend fun turnOnGadget(
         selected: List<DiskItem>,
         timeoutMs: Long?,
-        budgetCs: Long?
+        budgetCs: Long?,
+        mtpBase: MtpBaseSpec?
     ): String = rootManager.turnOnApp(
         selected = selected,
         timeoutMs = timeoutMs ?: RootManager.USB_LEGACY_TURN_TIMEOUT_MS,
-        budgetCs = budgetCs
+        budgetCs = budgetCs,
+        mtpBase = mtpBase
     )
 
     override suspend fun turnOffGadget(
         recover: Boolean,
         timeoutMs: Long?,
-        budgetCs: Long?
+        budgetCs: Long?,
+        mtpRestore: MtpRestoreSpec?
     ): String = rootManager.turnOffApp(
         recover = recover,
         timeoutMs = timeoutMs ?: RootManager.USB_LEGACY_TURN_TIMEOUT_MS,
-        budgetCs = budgetCs
+        budgetCs = budgetCs,
+        mtpRestore = mtpRestore
     )
+
+    override suspend fun supportsSilentProp(): Boolean = rootManager.supportsSilentProp()
 
     override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = rootManager.mountItem(
         filePath = item.path ?: "",

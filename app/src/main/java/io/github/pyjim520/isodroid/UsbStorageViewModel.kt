@@ -138,6 +138,10 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
      */
     private val fileOpsMutex = Mutex()
 
+    private val mtpSessionStore = io.github.pyjim520.isodroid.manager.AtomicFileMtpSessionStore(
+        java.io.File(application.noBackupFilesDir, "usb_mtp_session")
+    )
+
     private val controller = UsbStorageController(
         backend = backend,
         store = diskItemRepository,
@@ -145,7 +149,8 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
         fileOps = backend,
         maxDevices = { maxDevicesState.value },
         bootId = { bootIdState.value },
-        fileOpsMutex = fileOpsMutex
+        fileOpsMutex = fileOpsMutex,
+        mtpSessionStore = mtpSessionStore
     )
 
     val usbState: StateFlow<UsbStorageState> = controller.state

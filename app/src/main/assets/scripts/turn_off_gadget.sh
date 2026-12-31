@@ -53,6 +53,16 @@ done
 
 # Return the system to the expected base USB mode.
 if [ "$HAL_MODE" = "hal" ]; then
+    if [ "${ISO_USB_RESTORE_KIND:-}" = "mtp" ]; then
+        # 恢复目标来自会话记录（整个关闭操作内固定），不会把 MTP 回落到充电。
+        if restore_hal_mtp_mode "$STOP_MODE" "${ISO_USB_ORIG_VENDOR:-}" "${ISO_USB_EXPECTED_VIDPID:-}"; then
+            echo "Success"
+            exit 0
+        fi
+        gadget_dump_state
+        echo "Error: USB mode did not restore cleanly"
+        exit 1
+    fi
     if restore_hal_usb_mode "$STOP_MODE"; then
         echo "Success"
         exit 0
