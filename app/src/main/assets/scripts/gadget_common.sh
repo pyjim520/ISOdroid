@@ -354,116 +354,96 @@ restore_hal_usb_mode() {
 
 # ---- 临时 MTP + ADB 基线扩展（HAL V2 专用；不影响充电与 Legacy 路径） ----
 
-# 验证 resetprop 支持 -n 且确实绕过 property_service 生效（仅操作自定义探针属性）。
+# 只读检查声明的选项；真正的静默写入仅随用户操作执行并回读。
 hal_silent_prop_supported() {
-    command -v resetprop >/dev/null 2>&1 || return 1
-    local HELP P ORIG HAD_OK
-    HELP=$(resetprop --help 2>&1 || true)
-    case "$HELP" in *"skip-svc"*|*"--skip-svc"*) ;; *) return 1 ;; esac
-    P="debug.isodroid.silent_probe"
-    ORIG=$(getprop "$P" 2>/dev/null || true)
-    resetprop -n "$P" 1 >/dev/null 2>&1 || return 1
-    HAD_OK=1
-    [ "$(getprop "$P" 2>/dev/null || true)" = "1" ] || HAD_OK=0
-    if [ -n "$ORIG" ]; then
-        resetprop -n "$P" "$ORIG" >/dev/null 2>&1 || true
-    else
-        resetprop -n -d "$P" >/dev/null 2>&1 || resetprop -n "$P" "" >/dev/null 2>&1 || true
-    fi
-    [ "$HAD_OK" = "1" ]
+    local HELP
+    command -v timeout >/dev/null 2>&1 || return 1
+    HELP=$(hal_mtp_timed 100 resetprop --help 2>&1 || true)
+    case "$HELP" in *"--skip-svc"*) return 0 ;; *) return 1 ;; esac
 }
 
-# 限时读取 dumpsys usb 并严格校验完整 device_manager.handler 块。
-# 输出 5 行：curFunc / applied(0|1) / unlockedCount / screen_locked(true|false) / ok(1)
-# 任何格式不符、截断或重复字段都输出 "BAD"。
+# MTP 不允许没有 timeout 时退化成无限等待。只读快照没有操作 deadline。
+hal_mtp_timed() {
+    local CAP=$1 LEFT
+    shift
+    if [ -n "${USB_DEADLINE_END:-}" ]; then
+        LEFT=$(usb_deadline_left_cs) || return 1
+        [ "$LEFT" -gt 5 ] || return 1
+        [ "$CAP" -lt "$LEFT" ] || CAP=$((LEFT - 5))
+    fi
+    timeout "$(printf '%d.%02d' "$((CAP / 100))" "$((CAP % 100))")" "$@"
+}
+
+# 快照和写脚本只接受同一个完整 device_manager.handler，缺失的位掩码才表示 0。
 hal_fw_dump_parse() {
     local D
-    if command -v timeout >/dev/null 2>&1; then
-        D=$(timeout 2 dumpsys usb 2>/dev/null || true)
-    else
-        D=$(dumpsys usb 2>/dev/null || true)
-    fi
-    [ -n "$D" ] || { echo "BAD"; return 0; }
+    D=$(hal_mtp_timed 200 dumpsys usb 2>/dev/null) || return 1
     printf '%s\n' "$D" | awk '
-        /^[[:space:]]*device_manager=\{/ { ndm++ ; next }
-        /^[[:space:]]*handler=\{/ { if (in_h) bad=1; in_h=1; nh++; next }
-        in_h && /^[[:space:]]*\}[[:space:]]*$/ { in_h=0; closed++; next }
+        /^[[:space:]]*device_manager=\{[[:space:]]*$/ { dm=1; ndm++; next }
+        /^[[:space:]]*handler=\{[[:space:]]*$/ { if (!dm || in_h) bad=1; in_h=1; nh++; next }
+        /^[[:space:]]*\}[[:space:]]*$/ {
+            if (in_h) in_h=0
+            else if (dm) dm=0
+            next
+        }
         in_h {
-            line=$0
-            sub(/^[[:space:]]*/, "", line)
-            eq=index(line, "=")
-            if (eq == 0) next
-            k=substr(line, 1, eq-1)
-            v=substr(line, eq+1)
+            sub(/^[[:space:]]*/, "")
+            eq=index($0, "=")
+            if (eq <= 1) bad=1
+            k=substr($0, 1, eq-1)
+            v=substr($0, eq+1)
             if (k == "current_functions") { ncf++; cf=v }
             else if (k == "current_functions_applied") { nap++; app=v }
             else if (k == "screen_unlocked_functions") { nul++ }
             else if (k == "screen_locked") { nsl++; sl=v }
+            else if (k ~ /^(screen_unlocked_functions|current_functions)[[:space:]]/) bad=1
         }
         END {
-            if (ndm == 1 && nh == 1 && closed == 1 && !in_h && !bad &&
-                ncf <= 1 && nap == 1 && nsl == 1 && nul <= 1 &&
-                (app == "true" || app == "false") && (sl == "true" || sl == "false")) {
-                printf "%s\n%s\n%d\n%s\n", (ncf == 0 ? "CHARGING" : cf), (app == "true" ? 1 : 0), nul+0, sl
-            } else {
-                print "BAD"
-            }
+            if (ndm != 1 || nh != 1 || dm || in_h || bad || ncf > 1 || nap != 1 || nsl != 1 || nul > 1 ||
+                (ncf && cf == "") || (app != "true" && app != "false") || (sl != "true" && sl != "false")) exit 1
+            printf "%s\n%d\n%s\n%s\n", (ncf ? cf : "CHARGING"), (app == "true" ? 1 : 0), (nul ? "NON_ZERO" : "NONE"), sl
         }
     '
 }
 
-# 严格 MTP 开启准入的 Framework 状态检查：
-# current_functions 恰好为 MTP、applied=true、screen_locked=false、解锁默认偏好确认为 0、ADB 已启用。
-hal_fw_mtp_admission_ok() {
-    local OUT CUR APP NUL LOCKED ADB
-    OUT=$(hal_fw_dump_parse)
-    [ "$OUT" != "BAD" ] || return 1
-    CUR=$(printf '%s\n' "$OUT" | sed -n '1p')
-    APP=$(printf '%s\n' "$OUT" | sed -n '2p')
-    NUL=$(printf '%s\n' "$OUT" | sed -n '3p')
-    LOCKED=$(printf '%s\n' "$OUT" | sed -n '4p')
-    [ "$CUR" = "MTP" ] && [ "$APP" = "1" ] && [ "$NUL" = "0" ] && [ "$LOCKED" = "false" ] || return 1
-    command -v settings >/dev/null 2>&1 || return 1
-    if command -v timeout >/dev/null 2>&1; then
-        ADB=$(timeout 2 settings get global adb_enabled 2>/dev/null | tr -d '\r\n' || true)
-    else
-        ADB=$(settings get global adb_enabled 2>/dev/null | tr -d '\r\n' || true)
-    fi
-    [ "$ADB" = "1" ]
+hal_read_framework() {
+    local OUT
+    OUT=$(hal_fw_dump_parse) || return 1
+    {
+        IFS= read -r FW_CUR && IFS= read -r FW_APP &&
+        IFS= read -r FW_UNLOCKED && IFS= read -r FW_LOCKED
+    } <<EOF
+$OUT
+EOF
 }
 
-# 开启共享完成后，确认 Framework 已应用且当前功能不再是 MTP（本方案切为充电 0）。
+hal_read_adb() {
+    FW_ADB=$(hal_mtp_timed 200 settings get global adb_enabled 2>/dev/null) || return 1
+    [ "$FW_ADB" = 0 ] || [ "$FW_ADB" = 1 ]
+}
+
+# 共享中物理链接可能仍未跟上用户的模式切换，不能仅凭旧链接抢回 MTP。
+hal_mtp_policy_ok() {
+    hal_persist_supported && hal_read_adb && [ "$FW_ADB" = 1 ] &&
+        hal_read_framework && [ "$FW_LOCKED" = false ] && [ "$FW_UNLOCKED" = NONE ] &&
+        { [ "$FW_CUR" = MTP ] || [ "$FW_CUR" = CHARGING ]; }
+}
+
 hal_fw_sharing_applied_ok() {
-    local OUT CUR APP
-    OUT=$(hal_fw_dump_parse)
-    [ "$OUT" != "BAD" ] || return 1
-    CUR=$(printf '%s\n' "$OUT" | sed -n '1p')
-    APP=$(printf '%s\n' "$OUT" | sed -n '2p')
-    [ "$APP" = "1" ] && [ "$CUR" != "MTP" ]
+    hal_read_framework && [ "$FW_APP" = 1 ] && [ "$FW_CUR" = CHARGING ]
 }
 
-# 恢复 MTP 最终验收的 Framework 部分：current_functions=MTP、applied=true、未锁屏、解锁偏好为 0。
-hal_fw_restored_mtp_ok() {
-    local OUT CUR APP NUL LOCKED
-    OUT=$(hal_fw_dump_parse)
-    [ "$OUT" != "BAD" ] || return 1
-    CUR=$(printf '%s\n' "$OUT" | sed -n '1p')
-    APP=$(printf '%s\n' "$OUT" | sed -n '2p')
-    NUL=$(printf '%s\n' "$OUT" | sed -n '3p')
-    LOCKED=$(printf '%s\n' "$OUT" | sed -n '4p')
-    [ "$CUR" = "MTP" ] && [ "$APP" = "1" ] && [ "$NUL" = "0" ] && [ "$LOCKED" = "false" ]
+# 不相信 resetprop 退出码；改写前确认属性仍为预期值，改写后确认已生效。
+hal_silent_vendor() {
+    local V
+    V=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    [ "$V" = "$1" ] || return 1
+    [ "$V" = "$2" ] && return 0
+    hal_mtp_timed 100 resetprop -n vendor.usb.config "$2" >/dev/null 2>&1 || return 1
+    V=$(getprop vendor.usb.config 2>/dev/null) && [ "$V" = "$2" ]
 }
 
-# MTP 开启准入前确认当前未处于锁屏界面（点击按钮后、Shell 执行前可能重新锁屏）。
-hal_fw_screen_unlocked_now() {
-    local OUT LOCKED
-    OUT=$(hal_fw_dump_parse)
-    [ "$OUT" != "BAD" ] || return 1
-    LOCKED=$(printf '%s\n' "$OUT" | sed -n '4p')
-    [ "$LOCKED" = "false" ]
-}
-
-# 物理拓扑恰好为 1 个有效 ffs.adb + 1 个有效 MTP 链接，无 mass_storage/PTP/其他链接。
+# 本路径只支持同一配置下的 FunctionFS 组合。
 hal_links_mtp_ok() {
     local L TARGET ADB=0 MTP=0
     for L in "$CONFIG_PATH"/*; do
@@ -471,150 +451,80 @@ hal_links_mtp_ok() {
         TARGET=$(readlink "$L" 2>/dev/null) || return 1
         [ -d "$L" ] || return 1
         case "$TARGET" in
-            */functions/ffs.adb|*/functions/adb) ADB=$((ADB + 1)) ;;
-            */functions/mtp.gs*|*/functions/ffs.mtp) MTP=$((MTP + 1)) ;;
+            */functions/ffs.adb) ADB=$((ADB + 1)) ;;
+            */functions/ffs.mtp) MTP=$((MTP + 1)) ;;
             *) return 1 ;;
         esac
     done
     [ "$ADB" -eq 1 ] && [ "$MTP" -eq 1 ]
 }
 
-# 仅检查 MTP 物理拓扑、UDC、厂商基础组合与身份一致性（不要求 LUN 为空，供回滚 Phase 1 使用）。
-# $1 可选：期望的 VID:PID（如 0x2717:0xff48），传入时严格比对（仅核验，绝不写回身份）。
+hal_mtp_target_valid() {
+    [ "$HAL_MODE" = hal ] && [ -n "${ISO_USB_EXPECTED_VIDPID:-}" ] || return 1
+    case "${ISO_USB_ORIG_VENDOR-unset}" in ""|adb) return 0 ;; *) return 1 ;; esac
+}
+
+hal_mtp_identity_ok() {
+    local VID PID
+    VID=$(cat "$G_DIR/idVendor" 2>/dev/null) || return 1
+    PID=$(cat "$G_DIR/idProduct" 2>/dev/null) || return 1
+    [ -n "$VID" ] && [ -n "$PID" ] && [ "$PID" != "0x9015" ] &&
+        [ "$VID:$PID" = "$ISO_USB_EXPECTED_VIDPID" ]
+}
+
+# 回滚尚有预装的 LUN，先验拓扑，卸下后再验完整基线。
 hal_mtp_topology_ok() {
-    local EXPECT_VP=${1:-} VID PID NOW_VP V
-    hal_links_mtp_ok || return 1
-    gadget_is_bound || return 1
+    local V
     V=$(getprop vendor.usb.config 2>/dev/null) || return 1
-    [ -z "$V" ] || [ "$V" = "adb" ] || return 1
-    VID=$(cat "$G_DIR/idVendor" 2>/dev/null | tr -d '\r\n' | tr 'A-F' 'a-f')
-    PID=$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n' | tr 'A-F' 'a-f')
-    [ -n "$VID" ] && [ -n "$PID" ] && [ "$PID" != "0x9015" ] || return 1
-    if [ -n "$EXPECT_VP" ]; then
-        NOW_VP=$(printf '%s:%s' "$VID" "$PID")
-        [ "$NOW_VP" = "$(printf '%s' "$EXPECT_VP" | tr 'A-F' 'a-f')" ] || return 1
-    fi
-    return 0
+    [ "$V" = "$ISO_USB_ORIG_VENDOR" ] && hal_links_mtp_ok && hal_mtp_identity_ok &&
+        gadget_is_bound && [ "$(udc_state)" = configured ]
 }
 
-# 最终 MTP 恢复完整判据：物理拓扑 + LUN 全空 + Framework current_functions=MTP 且 applied=true。
-# $1 可选期望 VID:PID。
-hal_mtp_restored_ok() {
-    hal_mtp_topology_ok "${1:-}" || return 1
-    hal_all_luns_empty || return 1
-    hal_fw_restored_mtp_ok || return 1
-    return 0
-}
-
-# 临时 MTP 基线拓扑/属性/Framework 准入（不含 LUN 占用，便于预装后提交前复核）。
-# 预装前的入口额外叠加 hal_all_luns_empty。
 hal_mtp_baseline_supported() {
-    [ "$(getprop persist.sys.usb.config 2>/dev/null | tr -d '\r\n')" = "adb" ] || return 1
-    local PV V
-    PV=$(getprop persist.vendor.usb.config 2>/dev/null | tr -d '\r\n') || return 1
-    [ -z "$PV" ] || [ "$PV" = "adb" ] || return 1
-    V=$(getprop vendor.usb.config 2>/dev/null | tr -d '\r\n') || return 1
-    [ -z "$V" ] || [ "$V" = "adb" ] || return 1
-    hal_mtp_topology_ok || return 1
-    hal_silent_prop_supported || return 1
-    hal_fw_mtp_admission_ok || return 1
-    return 0
+    hal_mtp_policy_ok && [ "$FW_CUR" = MTP ] && [ "$FW_APP" = 1 ] && hal_mtp_topology_ok
 }
 
-# MTP 专用有界单次 Framework 请求：
-# - 前台同步执行，受 USB_DEADLINE_END 与 $2（厘秒）双重上限约束；
-# - 不创建 detached 脚本或 marker，不遗留脱离会话的迟到请求；
-# - 每个方向最多调用一次；退出码 0 只代表 Binder 请求已提交，拓扑结果由调用方轮询。
+hal_mtp_restored_ok() {
+    hal_mtp_topology_ok && hal_all_luns_empty && hal_mtp_policy_ok && [ "$FW_CUR" = MTP ] && [ "$FW_APP" = 1 ]
+}
+
+# 允许本次共享、纯 ADB 或仍在原 MTP 的中断现场，不在断线时重开文件传输。
+hal_mtp_recovery_allowed() {
+    hal_mtp_policy_ok && gadget_is_bound && [ "$(udc_state)" = configured ] || return 1
+    hal_links_ok 1 || hal_links_ok 0 || { hal_links_mtp_ok && hal_mtp_identity_ok; }
+}
+
 hal_svc_usb_once() {
-    local TARGET=$1 LIMIT_CS=$2 LEFT CAP SECS FRAC
-    case "$TARGET" in ""|mtp) ;; *) return 1 ;; esac
-    case "$LIMIT_CS" in ''|*[!0-9]*|0*) return 1 ;; esac
-    if [ -n "${USB_DEADLINE_END:-}" ]; then
-        LEFT=$(usb_deadline_left_cs) || return 1
-        [ "$LEFT" -gt 5 ] || return 1
-        [ "$LIMIT_CS" -gt "$LEFT" ] && LIMIT_CS=$LEFT
-    fi
-    CAP=$((LIMIT_CS - 5))
-    [ "$CAP" -lt 10 ] && CAP=10
-    SECS=$((CAP / 100))
-    FRAC=$((CAP % 100))
-    if command -v timeout >/dev/null 2>&1; then
-        if [ -n "$TARGET" ]; then
-            timeout "$(printf '%d.%02d' "$SECS" "$FRAC")" svc usb setFunctions "$TARGET" >/dev/null 2>&1
-        else
-            timeout "$(printf '%d.%02d' "$SECS" "$FRAC")" svc usb setFunctions >/dev/null 2>&1
-        fi
-    else
-        if [ -n "$TARGET" ]; then
-            svc usb setFunctions "$TARGET" >/dev/null 2>&1
-        else
-            svc usb setFunctions >/dev/null 2>&1
-        fi
-    fi
-    return $?
+    case "$1" in
+        mtp) hal_mtp_timed "$2" svc usb setFunctions mtp >/dev/null 2>&1 ;;
+        "")  hal_mtp_timed "$2" svc usb setFunctions >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
 }
 
-# 恢复会话基线为 MTP。参数：$1=normal|recover $2=ORIG_VENDOR（"" 或 adb） $3=EXPECTED_VIDPID（可选）
-# 不删除会话意图文件；由 Controller 在最终回读验收通过后统一清除（保证目标在关闭内不可变）。
+# 目标由 App 的同 boot 会话提供。脚本不删除记录，不回落到 Charging。
 restore_hal_mtp_mode() {
-    local MODE=${1:-normal} ORIG_V=${2:-} EXPECT_VP=${3:-}
-    case "$ORIG_V" in ""|adb) ;; *) return 1 ;; esac
-    local STABLE_CS=60 STABLE_END=-1 LEFT LIMIT_SVC
-
-    # 幂等成功：已经完整恢复时不做任何写入或 svc（0 次重枚举）。
-    if hal_mtp_restored_ok "$EXPECT_VP"; then
+    local STABLE_CS=60 STABLE_END=-1 LEFT LIMIT_SVC VC
+    if hal_mtp_restored_ok; then
         echo "[usb] phase=complete kind=mtp_idempotent" >&2
         return 0
     fi
 
-    hal_silent_prop_supported || return 1
-    # 只允许从「ISOdroid 共享态（ADB+MS）」或「物理已是 MTP+ADB 但未完全同步」恢复。
-    # 若出现 PTP / RNDIS / 其他未知链接（外部明确接管其他模式），绝不强行改回 MTP。
-    local HAS_FOREIGN=0 l T
-    for l in "$CONFIG_PATH"/*; do
-        [ -L "$l" ] || continue
-        T=$(readlink "$l" 2>/dev/null || true)
-        case "$T" in
-            */functions/ffs.adb|*/functions/adb|*/functions/"$FUNC_NAME"|*/functions/mtp.gs*|*/functions/ffs.mtp) ;;
-            *) HAS_FOREIGN=1 ;;
-        esac
-    done
-    [ "$HAS_FOREIGN" = "0" ] || { echo "[usb] phase=request skipped=external_mode" >&2; return 1; }
-
-    # 若 VID/PID 已被外部改成非期望且非共享的值，说明不是本次会话的恢复现场，不强行干预。
-    if [ -n "$EXPECT_VP" ] && hal_links_mtp_ok; then
-        local CVID CPID
-        CVID=$(cat "$G_DIR/idVendor" 2>/dev/null | tr -d '\r\n' | tr 'A-F' 'a-f')
-        CPID=$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n' | tr 'A-F' 'a-f')
-        [ "$CVID:$CPID" = "$(printf '%s' "$EXPECT_VP" | tr 'A-F' 'a-f')" ] || return 1
-    fi
-
-    # 必须在未锁屏状态派发 MTP 请求；脚本执行前重新核验，不依赖点击时的屏幕状态。
-    hal_fw_screen_unlocked_now || { echo "[usb] phase=request skipped=screen_locked" >&2; return 1; }
-
+    hal_silent_prop_supported && hal_mtp_recovery_allowed && hal_all_luns_empty || return 1
     LEFT=$(usb_deadline_left_cs) || return 1
     [ "$LEFT" -gt $((STABLE_CS + 40)) ] || return 1
-
-    # 仅当 vendor.usb.config 仍属于本次会话组合或基础值时才允许静默改回原始基础值；
-    # 若是外部写入的陌生厂商组合，绝不覆盖。
-    local VC
     VC=$(getprop vendor.usb.config 2>/dev/null) || return 1
-    case "$VC" in
-        ""|adb|mass_storage) ;;
-        *) echo "[usb] phase=request skipped=foreign_vendor_config value=$VC" >&2; return 1 ;;
-    esac
+    case "$VC" in ""|adb|mass_storage) ;; *) return 1 ;; esac
+    hal_silent_vendor "$VC" "$ISO_USB_ORIG_VENDOR" || return 1
 
-    if ! resetprop -n vendor.usb.config "$ORIG_V" >/dev/null 2>&1; then
-        echo "[usb] phase=request failed=resetprop_silent" >&2
-        return 1
-    fi
-    echo "[usb] phase=request source=silent_vendor target='$ORIG_V'" >&2
-
-    # 如果静默改完属性后物理拓扑与 Framework 已经完整恢复，就不必再发 svc。
-    if hal_mtp_restored_ok "$EXPECT_VP"; then
+    # 中断在静默写之后时，撤回覆盖即可，无需 Framework 再切一次。
+    if hal_mtp_restored_ok; then
         echo "[usb] phase=complete kind=mtp_after_silent_only" >&2
         return 0
     fi
+    hal_mtp_recovery_allowed && hal_all_luns_empty || return 1
+    VC=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    [ "$VC" = "$ISO_USB_ORIG_VENDOR" ] || return 1
 
     LEFT=$(usb_deadline_left_cs) || return 1
     LIMIT_SVC=$((LEFT - STABLE_CS - 20))
@@ -628,10 +538,10 @@ restore_hal_mtp_mode() {
         local NOW STEP LEFT_ALL
         NOW=$(usb_now_cs) || return 1
         [ "$NOW" -ge "$USB_DEADLINE_END" ] && break
-        if hal_mtp_topology_ok "$EXPECT_VP"; then
+        if hal_mtp_topology_ok; then
             [ "$STABLE_END" -lt 0 ] && STABLE_END=$((NOW + STABLE_CS))
             if [ "$NOW" -ge "$STABLE_END" ]; then
-                if hal_mtp_restored_ok "$EXPECT_VP"; then
+                if hal_mtp_restored_ok; then
                     echo "[usb] phase=complete kind=mtp_stable" >&2
                     return 0
                 fi
@@ -759,8 +669,10 @@ detect_udc_name() {
 
 # Initialize the USB gadget paths and metadata needed for all later operations.
 gadget_locate() {
-    ensure_modules
-    ensure_configfs
+    if [ "${1:-}" != readonly ]; then
+        ensure_modules
+        ensure_configfs
+    fi
     if ! detect_config_root; then
         echo "Error: ConfigFS usb_gadget not found"
         return 1

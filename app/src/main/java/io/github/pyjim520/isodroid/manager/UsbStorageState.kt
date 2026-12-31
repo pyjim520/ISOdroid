@@ -5,7 +5,6 @@ import io.github.pyjim520.isodroid.models.LunFact
 import io.github.pyjim520.isodroid.models.MountAssociation
 import io.github.pyjim520.isodroid.models.MountAssociationSet
 import io.github.pyjim520.isodroid.models.UsbGadgetSnapshot
-import io.github.pyjim520.isodroid.models.UnlockedUsbMode
 import kotlinx.serialization.InternalSerializationApi
 import java.util.UUID
 
@@ -141,27 +140,19 @@ data class UsbStorageState(
     val validAssociations: List<MountAssociation> = emptyList(),
     /** 仅记录本次进程中未完成的恢复；当前快照的残留由 recoveryRequired 判断。 */
     val recoveryPending: Boolean = false,
-    /** 当前 ROM 是否已探测到支持 `resetprop -n` 静默属性操作；由后端只读/无害探测提供。 */
+    /** 只读检查 resetprop 是否声明支持 -n；实际写入由脚本在用户操作中核验。 */
     val mtpSilentPropSupported: Boolean = false,
     /** 存在尚未核验完成的 MTP 恢复会话（用于驱动恢复按钮并阻止在异常态重新开启）。 */
     val mtpSessionPending: Boolean = false,
-    /** 本控制器正在执行 MTP 会话的开启或关闭切换窗口（内部瞬态标记）。 */
-    val mtpTransitionActive: Boolean = false
+    /** 经同一 boot 的会话与原始身份核实，静默准备后尚未发布共享。 */
+    val interruptedMtpPreparation: Boolean = false
 ) {
     /** 本应用正在共享：UDC 已绑定且受管链接存在。 */
     val isSharing: Boolean
         get() = snapshot?.isSharing == true
 
     val usbModeConflict: Boolean
-        get() {
-            if (!snapshotOk) return false
-            val s = snapshot ?: return false
-            if (mtpTransitionActive && s.halManaged && s.vendorUsbConfig == "mass_storage" &&
-                !s.managedLinkPresent && s.mtpLinkCount == 1 && !s.ptpLinkPresent && !s.otherFunctionPresent) {
-                return false
-            }
-            return s.usbModeConflict
-        }
+        get() = snapshotOk && snapshot?.usbModeConflict == true && !interruptedMtpPreparation
 
     /** 已绑定但主机尚未枚举（等待电脑）。 */
     val waitingForHost: Boolean
@@ -212,11 +203,7 @@ data class UsbStorageState(
     val isHalTemporaryMtpBaseline: Boolean
         get() {
             val s = snapshot ?: return false
-            return snapshotOk && s.isHalTemporaryMtpBaseline &&
-                s.unlockedMode == UnlockedUsbMode.NONE &&
-                s.fwCurrentFunctions == "MTP" && s.fwCurrentApplied == true &&
-                s.fwScreenLocked == false && s.fwAdbEnabled == true &&
-                mtpSilentPropSupported
+            return snapshotOk && s.isHalTemporaryMtpBaseline && mtpSilentPropSupported
         }
 
     /** 正常但不属于本轮支持范围的 USB 模式（如持久 MTP/PTP/厂商特殊组合）。 */
@@ -224,7 +211,7 @@ data class UsbStorageState(
         get() {
             val s = snapshot ?: return false
             return snapshotOk && s.halManaged && !isSharing && !recoveryRequired &&
-                !isHalSupportedBaseline && !isHalTemporaryMtpBaseline && !mtpSessionPending
+                !isHalSupportedBaseline && !isHalTemporaryMtpBaseline
         }
 }
 

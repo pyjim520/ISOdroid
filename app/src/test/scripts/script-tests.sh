@@ -167,8 +167,10 @@ mkbacking() {
     printf '%s' "$WORK/media/$1"
 }
 
-# 组装可执行的 read_gadget_state.sh（本身自包含，无需 common）
-mk_read() { ROOT_SUBST "$1" < "$SRC_DIR/read_gadget_state.sh" > "$2"; }
+# 与 RootManager 相同，快照与写脚本复用同一套 Framework 解析。
+mk_read() {
+    { ROOT_SUBST "$1" < "$SRC_DIR/gadget_common.sh"; ROOT_SUBST "$1" < "$SRC_DIR/read_gadget_state.sh"; } > "$2"
+}
 
 # 组装可执行的 turn_on_gadget.sh：先 common，再脚本（与生产一致）
 mk_on() {
@@ -1032,7 +1034,7 @@ case "$MODE" in
             printf 'mtp' > "$R/java_funcs"
             printf '1' > "$R/java_applied"
         else
-            DELAY=$(cat "$R/hal_delay" 2>/dev/null || echo 20)
+            DELAY=$(cat "$R/mtp_delay" 2>/dev/null || cat "$R/hal_delay" 2>/dev/null || echo 20)
             VT=$(cat "$R/vtime" 2>/dev/null || echo 0)
             N2=$(cat "$R/req_seq" 2>/dev/null || echo 0); N2=$((N2 + 1))
             echo "$N2" > "$R/req_seq"; echo "$N2" > "$R/latest_req"
@@ -1119,6 +1121,7 @@ if [ "$DEL" = "1" ]; then
     rm -f "$R/props/$K"
     exit 0
 fi
+if [ "$K" = "vendor.usb.config" ] && [ -f "$R/rp_no_effect" ]; then exit 0; fi
 OLD=""
 [ -f "$R/props/$K" ] && OLD=$(cat "$R/props/$K")
 printf '%s' "$V" > "$R/props/$K"
@@ -1132,6 +1135,7 @@ cat > "$WORK/halbin/dumpsys" <<'SHIM'
 #!/bin/sh
 [ "$1" = "usb" ] || { echo "USB MANAGER STATE (dumpsys usb):"; exit 0; }
 R=$FAKE_ROOT
+if [ -f "$R/custom_dump" ]; then cat "$R/custom_dump"; exit 0; fi
 if [ "$(cat "$R/dumpsys_fail" 2>/dev/null || echo 0)" = "1" ]; then
     # Truncated / partial output without closing handler brace
     printf 'USB MANAGER STATE (dumpsys usb):\n{\n  device_manager={\n    handler={\n      current_functions=MTP\n'
@@ -1142,7 +1146,7 @@ APP=$(cat "$R/java_applied" 2>/dev/null || echo 1)
 SL=$(cat "$R/java_screen_locked" 2>/dev/null || echo false)
 UL=$(cat "$R/unlocked_funcs" 2>/dev/null || echo "")
 printf 'USB MANAGER STATE (dumpsys usb):\n{\n  device_manager={\n    handler={\n'
-if [ "$CUR" = "mtp" ]; then echo "      current_functions=MTP"; fi
+case "$CUR" in mtp) echo "      current_functions=MTP" ;; "") ;; *) echo "      current_functions=$CUR" ;; esac
 [ "$APP" = "1" ] && echo "      current_functions_applied=true" || echo "      current_functions_applied=false"
 [ -n "$UL" ] && echo "      screen_unlocked_functions=$UL"
 echo "      screen_locked=$SL"
@@ -1796,6 +1800,8 @@ check "多阶段 HAL 关闭在分阶段拆链与重绑后 Success 且无残留�
 echo
 echo "=== 临时 MTP 基线：静默属性 + 单次 svc + 分层恢复 ==="
 
+export ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_ORIG_VENDOR=''
+
 # M01: 临时 MTP 正常开启 -> 1 次 svc、0 次 usbd/setprop、1 次 HAL/重枚举
 setup_hal_mtp_tree hal-m01-on
 mk_hal_on "$R" "$WORK/m01-on.sh"
@@ -1941,23 +1947,85 @@ OUT=$(ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID=
 check "M15 关闭前发现已锁屏时不派发恢复 svc" "Error: USB mode did not restore cleanly|0" \
     "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")"
 
+# 中断在静默写入后，MTP 保持原样：快照要能识别，显式恢复不重枚举。
+setup_hal_mtp_tree hal-interrupted
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+mk_read "$R" "$WORK/interrupted-read.sh"
+mk_hal_off "$R" "$WORK/interrupted-off.sh"
+OUT=$(sh "$WORK/interrupted-read.sh")
+check "静默准备中断仍可读到 Framework=MTP" "MTP" "$(printf '%s\n' "$OUT" | awk '/^EXT$/{n=NR+5} NR==n{print}')"
+OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/interrupted-off.sh" recover 500 2>&1)
+check "静默准备中断仅撤销覆盖，不派发 svc" "Success||0" "$(printf '%s\n' "$OUT" | tail -1)|$(cat "$R/props/vendor.usb.config")|$(cat "$R/svc_count")"
+check "只读探测和恢复均不写自定义调试属性" "0" "$(grep -c silent_probe "$R/resetprop.log" || true)"
+
+setup_hal_mtp_tree hal-inconsistent
+mk_hal_on "$R" "$WORK/inconsistent-on.sh"
+mk_hal_off "$R" "$WORK/inconsistent-off.sh"
+mk_read "$R" "$WORK/inconsistent-read.sh"
+printf 'handler={\ncurrent_functions=MTP\ncurrent_functions_applied=true\nscreen_locked=false\n}\n' > "$R/custom_dump"
+OUT=$(sh "$WORK/inconsistent-read.sh")
+check "无 device_manager 的孤立 handler 不能令快照通过准入" "0" "$(printf '%s\n' "$OUT" | awk '/^EXT$/{n=NR+4} NR==n{print}')"
+rm -f "$R/custom_dump"
+printf 'addressed' > "$R/class/udc/fake-udc/state"
+OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/inconsistent-off.sh" normal 300 2>&1)
+check "未 configured 时不报 MTP 恢复成功、不重开文件传输" "1|0" "$?|$(cat "$R/svc_count")"
+printf 'configured' > "$R/class/udc/fake-udc/state"
+OUT=$(ISO_USB_BASE_KIND=mtp ISO_USB_EXPECTED_VIDPID=0x2717:0xff40 SVC_SYNC=1 sh "$WORK/inconsistent-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "开启前 VID/PID 已变化，拒绝写入" "1|0|0" "$?|$(hal_rp_writes)|$(cat "$R/svc_count")"
+
+setup_hal_mtp_tree hal-ineffective
+mk_hal_on "$R" "$WORK/ineffective-on.sh"
+mk_hal_off "$R" "$WORK/ineffective-off.sh"
+touch "$R/rp_no_effect"
+OUT=$(ISO_USB_BASE_KIND=mtp SVC_SYNC=1 sh "$WORK/ineffective-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "静默写入返回零但未生效，不派发 svc，清理未发布介质" "1|0|" "$?|$(cat "$R/svc_count")|$(cat "$(LUN_DIR "$R" 0)/file")"
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/ineffective-off.sh" normal 300 2>&1)
+check "静默撤销未生效，不派发 svc" "1|0" "$?|$(cat "$R/svc_count")"
+
+setup_hal_tree hal-fw-foreign
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function2"
+mk_hal_off "$R" "$WORK/fw-foreign.sh"
+printf 'RNDIS' > "$R/java_funcs"
+OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/fw-foreign.sh" normal 300 2>&1)
+check "Framework 已切 RNDIS，物理仍是共享时不抢回" "1|0|0" "$?|$(hal_rp_writes)|$(cat "$R/svc_count")"
+printf '' > "$R/java_funcs"
+printf '0' > "$R/adb_enabled"
+OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/fw-foreign.sh" normal 300 2>&1)
+check "共享期间关闭调试，不按原 ADB 掩码恢复" "1|0|0" "$?|$(hal_rp_writes)|$(cat "$R/svc_count")"
+
+setup_hal_mtp_tree hal-async-adb
+printf 'adb' > "$R/props/vendor.usb.config"
+printf '80' > "$R/hal_delay"
+mk_hal_on "$R" "$WORK/async-adb-on.sh"
+mk_hal_off "$R" "$WORK/async-adb-off.sh"
+OUT=$(ISO_USB_ORIG_VENDOR=adb ISO_USB_BASE_KIND=mtp sh "$WORK/async-adb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "异步 MTP 开启：原厂商值 adb，单次 Framework 派发" "Success|1|1" "$(printf '%s\n' "$OUT" | tail -1)|$(cat "$R/svc_count")|$(cat "$R/hal_calls")"
+: > "$(LUN_DIR "$R" 0)/file"
+OUT=$(ISO_USB_ORIG_VENDOR=adb ISO_USB_RESTORE_KIND=mtp sh "$WORK/async-adb-off.sh" normal 800 2>&1)
+check "异步 MTP 关闭：恢复原厂商值 adb，开关各一次断连" "Success|adb|2|2|0" "$(printf '%s\n' "$OUT" | tail -1)|$(cat "$R/props/vendor.usb.config")|$(cat "$R/svc_count")|$(cat "$R/disconnects")|$(wc -l < "$R/setprop.log" | tr -d ' ')"
+
+setup_hal_mtp_tree hal-fw-ptp
+mk_hal_on "$R" "$WORK/fw-ptp-on.sh"
+echo "printf 'PTP' > '$R/java_funcs'" > "$R/overrides/10"
+OUT=$(ISO_USB_BASE_KIND=mtp SVC_SYNC=1 sh "$WORK/fw-ptp-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "物理共享中 Framework 变 PTP 不报成功、回滚不抢回" "1|1|1" "$?|$(cat "$R/svc_count")|$(hal_rp_writes)"
+
 # MTP 开启失败回滚：超时时先恢复 MTP 物理拓扑，再清本次预装介质（验证无循环依赖）
 setup_hal_mtp_tree hal-mtp-rb
 printf '2500' > "$R/hal_delay" # enable never converges within budget
 mk_hal_on "$R" "$WORK/mtp-rb-on.sh"
-# Make svc for mtp fast so rollback converges (custom svc)
-mkdir -p "$R/rbbin"
-sed "s/DELAY=\$(cat \"\$R\/hal_delay\" 2>\/dev\/null || echo 20)/if [ \"\$MODE\" = mtp ]; then DELAY=40; else DELAY=\$(cat \"\$R\/hal_delay\" 2>\/dev\/null || echo 20); fi/" \
-    "$WORK/halbin/svc" > "$R/rbbin/svc"
-chmod +x "$R/rbbin/svc"
-OUT=$(PATH="$R/rbbin:$PATH" ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_BUDGET_CS=1400 \
+printf '40' > "$R/mtp_delay"
+OUT=$(ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_BUDGET_CS=1400 \
     sh "$WORK/mtp-rb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
 check "MTP 开启失败回滚退出码与错误" "1|Error: Could not enable USB sharing through vendor USB HAL" \
     "$?|$(printf '%s\n' "$OUT" | tail -n1)"
 check "MTP 开启回滚后物理回到 MTP+ADB、原 PID 恢复、本次 LUN 已清空" "0x2717:0xff48|empty" \
     "$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")|$([ -z "$(cat "$(LUN_DIR "$R" 0)/file")" ] && echo empty || echo nonempty)"
 
-unset FAKE_ROOT ISO_UPTIME_FILE
+check "MTP 开启超时后只恢复一次且 Framework 已应用" "2|mtp|1" "$(cat "$R/svc_count")|$(cat "$R/java_funcs")|$(cat "$R/java_applied")"
+unset FAKE_ROOT ISO_UPTIME_FILE ISO_USB_EXPECTED_VIDPID ISO_USB_ORIG_VENDOR
 export PATH="$WORK/test-bin:$PATH"
 
 echo

@@ -18,6 +18,10 @@ trap 'usb_lock_release' EXIT
 trap 'exit 1' INT TERM
 
 HAL_MODE=$(usb_hal_mode) || { echo "Error: Could not verify USB state"; exit 1; }
+if [ "${ISO_USB_RESTORE_KIND:-}" = mtp ] && ! hal_mtp_target_valid; then
+    echo "Error: Could not verify USB state"
+    exit 1
+fi
 if [ "$HAL_MODE" = "hal" ]; then
     if [ -z "$BUDGET_CS" ]; then
         if [ "$STOP_MODE" = "recover" ]; then BUDGET_CS=500; else BUDGET_CS=800; fi
@@ -55,7 +59,7 @@ done
 if [ "$HAL_MODE" = "hal" ]; then
     if [ "${ISO_USB_RESTORE_KIND:-}" = "mtp" ]; then
         # 恢复目标来自会话记录（整个关闭操作内固定），不会把 MTP 回落到充电。
-        if restore_hal_mtp_mode "$STOP_MODE" "${ISO_USB_ORIG_VENDOR:-}" "${ISO_USB_EXPECTED_VIDPID:-}"; then
+        if restore_hal_mtp_mode; then
             echo "Success"
             exit 0
         fi

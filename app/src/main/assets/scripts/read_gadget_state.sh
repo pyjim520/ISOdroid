@@ -100,6 +100,7 @@ ADB_LINK=0
 TRANSFER_LINK=0
 OTHER_LINK=0
 MTP_LINK_COUNT=0
+FFS_ADB=0
 PTP_LINK=0
 for cfg_dir in "$G_DIR"/configs/*; do
     [ -d "$cfg_dir" ] || continue
@@ -110,9 +111,11 @@ for cfg_dir in "$G_DIR"/configs/*; do
         case "$RESOLVED" in
             */functions/mass_storage*) ;;
             */functions/ffs.adb|*/functions/adb)
+                case "$RESOLVED" in */functions/ffs.adb) FFS_ADB=1 ;; esac
                 if [ -d "$RESOLVED" ] && [ "$ADB_LINK" -eq 0 ]; then ADB_LINK=1; else OTHER_LINK=1; fi
                 continue ;;
-            */functions/mtp.gs*|*/functions/ffs.mtp)
+            */functions/mtp.gs*) TRANSFER_LINK=1; continue ;;
+            */functions/ffs.mtp)
                 TRANSFER_LINK=1
                 if [ -d "$RESOLVED" ]; then MTP_LINK_COUNT=$((MTP_LINK_COUNT + 1)); else OTHER_LINK=1; fi
                 continue ;;
@@ -233,61 +236,17 @@ FW_APP=""
 FW_UNLOCKED="UNKNOWN"
 FW_LOCKED=""
 FW_ADB=""
-if [ "$HAL_MANAGED" = "1" ] && [ "$LINK_PRESENT" = "0" ] && \
-   [ "$MTP_LINK_COUNT" -ge 1 ] && [ "$PTP_LINK" = "0" ] && [ "$OTHER_LINK" = "0" ] && \
-   [ "$VENDOR_USB_CFG" != "mass_storage" ]; then
-    if command -v dumpsys >/dev/null 2>&1; then
-        if command -v timeout >/dev/null 2>&1; then
-            DUMPSYS_OUT=$(timeout 2 dumpsys usb 2>/dev/null || true)
-        else
-            DUMPSYS_OUT=$(dumpsys usb 2>/dev/null || true)
-        fi
-        if [ -n "$DUMPSYS_OUT" ]; then
-            PARSED=$(printf '%s\n' "$DUMPSYS_OUT" | awk '
-                /^[[:space:]]*handler=\{/ { if (in_h) bad=1; in_h=1; found=1; next }
-                in_h && /^[[:space:]]*\}[[:space:]]*$/ { in_h=0; closed=1; next }
-                in_h {
-                    line=$0
-                    sub(/^[[:space:]]*/, "", line)
-                    eq=index(line, "=")
-                    if (eq == 0) next
-                    k=substr(line, 1, eq-1)
-                    v=substr(line, eq+1)
-                    if (k == "current_functions") { ncf++; cf=v }
-                    else if (k == "current_functions_applied") { nap++; app=v }
-                    else if (k == "screen_unlocked_functions") { nul++ }
-                    else if (k == "screen_locked") { nsl++; sl=v }
-                }
-                END {
-                    if (found && closed && !bad && ncf <= 1 && nap == 1 && nsl == 1 && nul <= 1 &&
-                        (app == "true" || app == "false") && (sl == "true" || sl == "false")) {
-                        printf "OK\n%s\n%s\n%d\n%s\n", (ncf == 0 ? "CHARGING" : cf), app, (nul == 0 ? 0 : 1), sl
-                    } else {
-                        printf "BAD\n"
-                    }
-                }
-            ')
-            if [ "$(printf '%s\n' "$PARSED" | sed -n '1p')" = "OK" ]; then
-                FW_CUR=$(printf '%s\n' "$PARSED" | sed -n '2p')
-                APP_RAW=$(printf '%s\n' "$PARSED" | sed -n '3p')
-                [ "$APP_RAW" = "true" ] && FW_APP=1 || FW_APP=0
-                UL_RAW=$(printf '%s\n' "$PARSED" | sed -n '4p')
-                [ "$UL_RAW" = "0" ] && FW_UNLOCKED="NONE" || FW_UNLOCKED="NON_ZERO"
-                FW_LOCKED=$(printf '%s\n' "$PARSED" | sed -n '5p')
-                if command -v settings >/dev/null 2>&1; then
-                    if command -v timeout >/dev/null 2>&1; then
-                        FW_ADB=$(timeout 2 settings get global adb_enabled 2>/dev/null | tr -d '\r\n' || true)
-                    else
-                        FW_ADB=$(settings get global adb_enabled 2>/dev/null | tr -d '\r\n' || true)
-                    fi
-                fi
-                if [ "$FW_ADB" = "0" ] || [ "$FW_ADB" = "1" ]; then
-                    FW_VALID=1
-                else
-                    FW_ADB=""
-                fi
-            fi
-        fi
+# 静默写完、svc 前中断时，vendor 已是 mass_storage，物理仍是 MTP。
+if [ "$HAL_MANAGED" = 1 ] && [ "$LINK_PRESENT" = 0 ] && [ "$FFS_ADB" = 1 ] &&
+    [ "$MTP_LINK_COUNT" = 1 ] && [ "$PTP_LINK" = 0 ] && [ "$OTHER_LINK" = 0 ]; then
+    if hal_read_framework && hal_read_adb; then
+        FW_VALID=1
+    else
+        FW_CUR=""
+        FW_APP=""
+        FW_UNLOCKED="UNKNOWN"
+        FW_LOCKED=""
+        FW_ADB=""
     fi
 fi
 

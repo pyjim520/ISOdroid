@@ -77,20 +77,15 @@ trap 'usb_lock_release' EXIT
 trap 'exit 1' INT TERM
 HAL_MODE=$(usb_hal_mode) || { echo "Error: Could not verify USB state"; exit 1; }
 HAL_BASE_KIND="charging"
-HAL_ORIG_VENDOR=""
 case "${ISO_USB_BASE_KIND:-}" in
     ""|charging) HAL_BASE_KIND="charging" ;;
-    mtp) HAL_BASE_KIND="mtp" ;;
+    mtp)
+        hal_mtp_target_valid || { echo "Error: Could not verify USB state"; exit 1; }
+        HAL_BASE_KIND="mtp" ;;
     *) echo "Error: Unsupported USB baseline (use charging mode with USB debugging enabled)"; exit 1 ;;
 esac
 if [ "$HAL_MODE" = "hal" ]; then
     usb_deadline_init "${ISO_USB_BUDGET_CS:-1000}" || exit 1
-    if [ "$HAL_BASE_KIND" = "mtp" ]; then
-        case "${ISO_USB_ORIG_VENDOR:-}" in
-            ""|adb) HAL_ORIG_VENDOR="${ISO_USB_ORIG_VENDOR:-}" ;;
-            *) echo "Error: Unsupported vendor USB composition override"; exit 1 ;;
-        esac
-    fi
     if [ "$(getprop persist.sys.usb.config 2>/dev/null | tr -d '\r\n')" != "adb" ]; then
         echo "Error: Unsupported USB baseline (use charging mode with USB debugging enabled)"
         exit 1
@@ -112,8 +107,8 @@ if [ "$HAL_MODE" = "hal" ]; then
     if [ "$HAL_BASE_KIND" = "mtp" ]; then
         # 严格临时 MTP 准入：MTP+ADB 物理拓扑、非锁屏、Framework=MTP applied、解锁偏好为 0、支持 resetprop -n。
         # 预检在预装任何介质之前完成，任何一项失败都是零 configfs 写入。
-        gadget_locate || exit 1
-        if ! hal_mtp_baseline_supported; then
+        gadget_locate readonly || exit 1
+        if ! hal_silent_prop_supported || ! hal_mtp_baseline_supported; then
             echo "Error: Switch USB mode to charging in system settings before enabling sharing"
             exit 1
         fi
@@ -214,7 +209,7 @@ if [ "$HAL_MODE" = "hal" ]; then
     fi
     # 未完成的上次请求不属于本次；只允许从已核验的空闲基线预装。
     if [ "$HAL_BASE_KIND" = "mtp" ]; then
-        if ! hal_mtp_baseline_supported || ! hal_all_luns_empty; then
+        if ! hal_mtp_topology_ok || ! hal_all_luns_empty; then
             echo "Error: Recover USB mode before enabling sharing"
             exit 1
         fi
@@ -434,9 +429,7 @@ if [ "$HAL_MODE" = "hal" ]; then
         fail_preinstall "Error: Could not verify USB state" "$@"
     fi
     if [ "$HAL_BASE_KIND" = "mtp" ]; then
-        # MTP 会话：提交前再次核验严格准入（含未锁屏、解锁默认偏好为 0、静默能力）与原始厂商值未变。
-        VC_NOW=$(getprop vendor.usb.config 2>/dev/null | tr -d '\r\n')
-        if [ "$VC_NOW" != "$HAL_ORIG_VENDOR" ] || ! hal_mtp_baseline_supported || ! hal_fw_screen_unlocked_now; then
+        if ! hal_mtp_baseline_supported; then
             fail_preinstall "Error: USB mode changed during preparation; aborted without overriding" "$@"
         fi
     elif ! hal_persist_supported || ! hal_base_topology_ok; then
@@ -449,7 +442,7 @@ if [ "$HAL_MODE" = "hal" ]; then
     fi
     if [ "$HAL_BASE_KIND" = "mtp" ]; then
         # 1) 静默准备厂商组合（失败绝不派 svc，也不回退普通 setprop）。
-        if ! resetprop -n vendor.usb.config mass_storage >/dev/null 2>&1; then
+        if ! hal_silent_vendor "$ISO_USB_ORIG_VENDOR" mass_storage; then
             fail_preinstall "Error: Could not set vendor USB composition" "$@"
         fi
         echo "[usb] phase=request source=silent_vendor target=mass_storage" >&2
@@ -517,24 +510,12 @@ if [ "$HAL_MODE" = "hal" ]; then
             echo "Error: A LUN still holds media (eject it before stopping)"
             exit 1
         fi
-        VC_RB=$(getprop vendor.usb.config 2>/dev/null || true)
-        # MTP 回滚起点可能是「尚未切换的 MTP+ADB」或「已切出的 ADB+MS」，两者皆合法；
-        # 但绝不允许 PTP / RNDIS / 其他陌生链接。
-        RB_LINKS_SAFE=1
-        for RB_L in "$CONFIG_PATH"/*; do
-            [ -L "$RB_L" ] || continue
-            RB_T=$(readlink "$RB_L" 2>/dev/null || echo "unreadable")
-            case "$RB_T" in
-                */functions/ffs.adb|*/functions/adb|*/functions/"$FUNC_NAME"|*/functions/mtp.gs*|*/functions/ffs.mtp) ;;
-                *) RB_LINKS_SAFE=0 ;;
-            esac
-        done
-        if [ "$VC_RB" != "mass_storage" ] || [ "$RB_LINKS_SAFE" != "1" ] || ! hal_fw_screen_unlocked_now; then
+        if ! hal_mtp_recovery_allowed; then
             echo "[usb] phase=rollback skipped=mode_changed_or_unverified" >&2
-        elif ! resetprop -n vendor.usb.config "$HAL_ORIG_VENDOR" >/dev/null 2>&1; then
+        elif ! hal_silent_vendor mass_storage "$ISO_USB_ORIG_VENDOR"; then
             echo "[usb] phase=rollback failed=resetprop_silent" >&2
         else
-            LEFT_RB=$(usb_deadline_left_cs || echo 0)
+            LEFT_RB=$(usb_deadline_left_cs) || LEFT_RB=0
             SVC_RB=$((LEFT_RB - 60))
             [ "$SVC_RB" -gt 200 ] && SVC_RB=200
             if [ "$SVC_RB" -ge 50 ]; then
@@ -547,7 +528,11 @@ if [ "$HAL_MODE" = "hal" ]; then
                 [ "$NOW" -ge "$HAL_ROLLBACK_END" ] && break
                 if hal_mtp_topology_ok; then
                     [ "$RB_STABLE" -lt 0 ] && RB_STABLE=$((NOW + 20))
-                    if [ "$NOW" -ge "$RB_STABLE" ]; then RB_TOPO_OK=1; break; fi
+                    # 旧 MTP 链接可能一直没拆过，不能把旧拓扑当成本轮 Framework 回调。
+                    if [ "$NOW" -ge "$RB_STABLE" ] && hal_mtp_baseline_supported; then
+                        RB_TOPO_OK=1
+                        break
+                    fi
                 else
                     RB_STABLE=-1
                 fi

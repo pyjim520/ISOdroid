@@ -2,9 +2,8 @@ package io.github.pyjim520.isodroid.manager
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
-import java.io.File
 
 class MtpSessionStoreTest {
 
@@ -13,7 +12,8 @@ class MtpSessionStoreTest {
         val session = StoredMtpSession("boot-123", "", "0x2717:0xff48")
         val text = AtomicFileMtpSessionStore.serialize(session)
         assertEquals(session, AtomicFileMtpSessionStore.parse(text))
-        assertTrue(text.contains("BASE_MODE") == false || true)
+        assertFalse(text.contains("BASE_MODE"))
+        assertNull(AtomicFileMtpSessionStore.parse(text + "ORIG_VENDOR_CONFIG=adb\n"))
     }
 
     @Test

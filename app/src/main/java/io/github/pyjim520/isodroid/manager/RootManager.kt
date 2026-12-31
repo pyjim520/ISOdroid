@@ -46,7 +46,7 @@ class RootManager(context: Context) {
     @Volatile
     private var cachedSilentPropSupport: Boolean? = null
 
-    /** 探测本机 root 的 resetprop -n 静默写属性能力（仅首次真正执行一次无害探测）。 */
+    /** 只读检查 resetprop 声明的选项；实际写入效果由启停脚本核验。 */
     suspend fun supportsSilentProp(): Boolean {
         cachedSilentPropSupport?.let { return it }
         if (!isRooted) return false
@@ -149,7 +149,7 @@ class RootManager(context: Context) {
 
         // 最终状态只从 stdout 的最后非空行解析；stderr 是诊断，不参与状态。
         val mtpPrefix = if (mtpBase != null) {
-            "ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='${mtpBase.origVendorConfig}' "
+            "ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='${mtpBase.origVendorConfig}' ISO_USB_EXPECTED_VIDPID='${mtpBase.expectedVidPid}' "
         } else {
             ""
         }

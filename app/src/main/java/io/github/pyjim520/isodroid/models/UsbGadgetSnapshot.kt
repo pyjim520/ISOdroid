@@ -101,30 +101,27 @@ data class UsbGadgetSnapshot(
      * 物理与属性上属于「临时 MTP + ADB」基线（尚未包含解锁默认偏好与锁屏判定）。
      * 用于快照读取后对这类候选做额外 Framework 只读复核，或在开启前刷新其扩展字段。
      */
-    val isHalTemporaryMtpPhysicalCandidate: Boolean
+    private val mtpTopologyOk: Boolean
         get() = halManaged && udcBound && !managedLinkPresent && udcState == "configured" &&
-            persistSysUsbConfig == "adb" &&
-            persistVendorUsbConfig in setOf("", "adb") &&
-            effectiveVendorConfig in setOf("", "adb") &&
+            persistSysUsbConfig == "adb" && persistVendorUsbConfig in setOf("", "adb") &&
             mtpLinkCount == 1 && transferLinkPresent && !ptpLinkPresent &&
             adbLinkPresent && !otherFunctionPresent &&
-            luns.none { it.hasMedia } &&
             idVendor != null && idProduct != null && idProduct !in SHARING_PIDS
 
-    /** 快照完整满足临时 MTP 基线准入（含已确认解锁偏好为 0）。 */
-    val isHalTemporaryMtpBaseline: Boolean
-        get() = isHalTemporaryMtpPhysicalCandidate && unlockedMode == UnlockedUsbMode.NONE
+    val isHalTemporaryMtpPhysicalCandidate: Boolean
+        get() = mtpTopologyOk && vendorUsbConfig in setOf("", "adb") && luns.none { it.hasMedia }
 
-    /** 恢复目标为 MTP 时的验收：只按已核验的原始 VID/PID 比对，绝不用于写回身份。 */
-    fun halMtpBaselineRestored(expectedVidPid: String? = null): Boolean {
-        val vidOk = expectedVidPid == null || vidPid.equals(expectedVidPid, ignoreCase = true)
-        return halManaged && udcBound && udcState == "configured" &&
-            !managedLinkPresent && mtpLinkCount == 1 && transferLinkPresent && !ptpLinkPresent &&
-            adbLinkPresent && !otherFunctionPresent &&
-            (vendorUsbConfig.isEmpty() || vendorUsbConfig == "adb") &&
-            idVendor != null && idProduct != null && idProduct !in SHARING_PIDS && vidOk &&
+    val isHalTemporaryMtpBaseline: Boolean
+        get() = isHalTemporaryMtpPhysicalCandidate && unlockedMode == UnlockedUsbMode.NONE &&
+            fwCurrentFunctions == "MTP" && fwCurrentApplied == true && fwScreenLocked == false && fwAdbEnabled == true
+
+    /** 静默设置组合后、Framework 切换前中断：物理上仍是原来的 MTP，预装介质尚未发布。 */
+    fun interruptedMtpPreparation(expectedVidPid: String): Boolean =
+        mtpTopologyOk && vendorUsbConfig == "mass_storage" && vidPid.equals(expectedVidPid, ignoreCase = true) &&
             fwCurrentFunctions == "MTP" && fwCurrentApplied == true
-    }
+
+    fun halMtpBaselineRestored(expectedVidPid: String): Boolean =
+        isHalTemporaryMtpBaseline && vidPid.equals(expectedVidPid, ignoreCase = true)
 
     companion object {
         val SHARING_PIDS: Set<String> = setOf("9015")
@@ -154,6 +151,10 @@ data class UsbGadgetSnapshot(
  * <vidPid>
  * <otherFunctionPresent: 0|1>
  * Success
+ * EXT
+ * <9 个附加字段，顺序见 read_gadget_state.sh>
+ * EndEXT
+ * Success
  * ```
  *
  * 设计取舍：字段数固定，路径字段不 trim（合法路径可含空格、引号、反斜杠、中文）。
@@ -173,12 +174,6 @@ object GadgetStateParser {
     /** 头部行数：udcBound、managedLinkPresent、udcState、lunCount。 */
     private const val HEADER_LINES = 4
 
-    /**
-     * 解析完整 stdout。
-     *
-     * 返回失败时携带可展示的原因：结构不符、布尔值非法、数量不匹配，或脚本自己
-     * 报出的 `Error: ...`。
-     */
     /** 扩展块内容；解析失败或缺失时返回 null（绝不因此让整个快照失败）。 */
     private data class ExtFacts(
         val mtpLinkCount: Int = 0,
@@ -197,7 +192,8 @@ object GadgetStateParser {
         while (idx < lines.size && lines[idx].isEmpty()) idx++
         if (lines.getOrNull(idx)?.trim() != "EXT") return null
         val extStart = idx
-        // EXT 与 EndEXT 之间固定 10 行（EndEXT 在 extStart + 11）
+        // 脚本在 EXT 后输出 9 个字段、EndEXT、Success。先验收完整边界再读字段。
+        if (lines.getOrNull(extStart + 10) != "EndEXT" || lines.getOrNull(extStart + 11) != TRAILER) return null
         val m = extStart + 1
         val mtpCount = lines[m].trim().toIntOrNull()?.takeIf { it >= 0 } ?: return null
         val ptpFlag = lines[m + 1].trim().toFlag() ?: return null

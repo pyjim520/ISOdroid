@@ -2,6 +2,7 @@ package io.github.pyjim520.isodroid.manager
 
 import android.util.AtomicFile
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 
 /** 开启临时 MTP 基线共享时写入的恢复目标参数。 */
@@ -35,6 +36,7 @@ data class StoredMtpSession(
 }
 
 interface MtpSessionStore {
+    /** 仅不存在时返回 null；不可读或损坏不能当成充电会话。 */
     fun read(): StoredMtpSession?
     fun write(session: StoredMtpSession)
     fun clear()
@@ -58,13 +60,13 @@ class AtomicFileMtpSessionStore(private val file: File) : MtpSessionStore {
     private val atomicFile = AtomicFile(file)
 
     override fun read(): StoredMtpSession? {
-        if (!file.exists()) return null
         val raw = try {
-            atomicFile.openRead().use { it.readBytes().toString(Charsets.UTF_8) }
-        } catch (_: Exception) {
+            atomicFile.openRead().bufferedReader().use { it.readText() }
+        } catch (e: FileNotFoundException) {
+            if (file.exists() || File(file.path + ".bak").exists()) throw e
             return null
         }
-        return parse(raw)
+        return parse(raw) ?: throw IOException("Invalid MTP recovery session")
     }
 
     override fun write(session: StoredMtpSession) {
@@ -80,29 +82,18 @@ class AtomicFileMtpSessionStore(private val file: File) : MtpSessionStore {
     }
 
     override fun clear() {
-        file.delete()
-        File(file.parentFile, file.name + ".bak").delete()
+        atomicFile.delete()
+        if (read() != null) throw IOException("Could not clear MTP recovery session")
     }
 
     companion object {
         fun parse(raw: String): StoredMtpSession? {
-            var boot: String? = null
-            var vc: String? = null
-            var vp: String? = null
-            for (line in raw.lineSequence()) {
-                val idx = line.indexOf('=')
-                if (idx <= 0) continue
-                val k = line.substring(0, idx)
-                val v = line.substring(idx + 1).trimEnd('\r')
-                when (k) {
-                    "BOOT_ID" -> boot = v
-                    "ORIG_VENDOR_CONFIG" -> vc = v
-                    "EXPECTED_VID_PID" -> vp = v
-                }
-            }
-            val b = boot?.takeIf { it.isNotBlank() && '\n' !in it } ?: return null
-            val v = vc?.takeIf { it.isEmpty() || it == "adb" } ?: return null
-            val p = vp?.takeIf { Regex("0x[0-9a-fA-F]{4}:0x[0-9a-fA-F]{4}").matches(it) } ?: return null
+            val lines = raw.trimEnd('\n', '\r').lines()
+            if (lines.size != 3 || !lines[0].startsWith("BOOT_ID=") ||
+                !lines[1].startsWith("ORIG_VENDOR_CONFIG=") || !lines[2].startsWith("EXPECTED_VID_PID=")) return null
+            val b = lines[0].substringAfter('=').takeIf { it.isNotBlank() } ?: return null
+            val v = lines[1].substringAfter('=').takeIf { it.isEmpty() || it == "adb" } ?: return null
+            val p = lines[2].substringAfter('=').takeIf { Regex("0x[0-9a-fA-F]{4}:0x[0-9a-fA-F]{4}").matches(it) } ?: return null
             return StoredMtpSession(b, v, p)
         }
 

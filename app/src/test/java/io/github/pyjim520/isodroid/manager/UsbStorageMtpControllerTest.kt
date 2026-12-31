@@ -197,7 +197,8 @@ class UsbStorageMtpControllerTest {
         val c2 = controller(b, store)
         assertEquals("Success", c2.stopSharing())
         assertNull("Controller 最终核验 MTP 后才删除会话文件", store.read())
-        assertTrue(c2.state.value.isHalTemporaryMtpBaseline || !c2.state.value.recoveryRequired)
+        assertTrue(c2.state.value.isHalTemporaryMtpBaseline)
+        assertFalse(c2.state.value.recoveryRequired)
         assertFalse(c2.state.value.recoveryPending)
     }
 
@@ -238,6 +239,92 @@ class UsbStorageMtpControllerTest {
     }
 
     @Test
+    fun unsuccessfulSessionReadbackBlocksStartBeforeDeviceWrites() = runBlocking {
+        val lost = object : MtpSessionStore by InMemoryMtpSessionStore() {
+            override fun write(session: StoredMtpSession) = Unit
+        }
+        val b = FakeBackend(mtpBaseline())
+        val c = controller(b, lost)
+        assertTrue(c.startSharing(listOf(diskItem())).startsWith("Error"))
+        assertTrue(b.log.isEmpty())
+        assertFalse(c.state.value.busy)
+    }
+
+    @Test
+    fun recoveryTargetIsReadOnceBeforeEjectAndNotReselected() = runBlocking {
+        var reads = 0
+        val session = StoredMtpSession(boot, "adb", mtpVidPid)
+        val b = FakeBackend(sharingFromMtp())
+        val data = InMemoryMtpSessionStore().apply { write(session) }
+        val store = object : MtpSessionStore by data {
+            override fun read(): StoredMtpSession? {
+                if (b.log.isEmpty()) reads++
+                return data.read()
+            }
+        }
+        b.turnOffHandler = { it.snap = mtpBaseline(vendor = "adb"); "Success" }
+        assertEquals("Success", controller(b, store).stopSharing())
+        assertEquals(1, reads)
+        assertEquals(session.toSpec(), b.offMtpArgs.single())
+    }
+
+    @Test
+    fun unreadableSessionOrUnknownBootNeverDispatchesChargingOrEjects() = runBlocking {
+        val unreadable = object : MtpSessionStore by InMemoryMtpSessionStore() {
+            override fun read(): StoredMtpSession? = throw java.io.IOException("read failed")
+        }
+        val saved = InMemoryMtpSessionStore().apply { write(StoredMtpSession(boot, "", mtpVidPid)) }
+        for (session in listOf(unreadable, saved)) {
+            val b = FakeBackend(sharingFromMtp())
+            val c = controller(b, session, bootProvider = { if (session === saved) "" else boot })
+            assertTrue(c.stopSharing().startsWith("Error"))
+            assertTrue(b.log.isEmpty())
+            assertFalse(c.state.value.snapshotOk)
+            assertFalse(c.state.value.busy)
+        }
+        assertNotNull(saved.read())
+    }
+
+    @Test
+    fun interruptedSilentPreparationCanBeCleanedOnlyWithMatchingSession() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply { write(StoredMtpSession(boot, "", mtpVidPid)) }
+        val b = FakeBackend(mtpBaseline(vendor = "mass_storage").copy(
+            luns = listOf(LunFact("0", "/a.iso", true, true))
+        ))
+        val unknown = controller(b)
+        unknown.refresh()
+        assertTrue(unknown.state.value.usbModeConflict)
+        val c = controller(b, store)
+        c.refresh()
+        assertFalse(c.state.value.usbModeConflict)
+        assertTrue(c.state.value.hasResidualMediaNotSharing)
+        assertTrue(b.log.isEmpty())
+        b.turnOffHandler = { it.snap = mtpBaseline(); "Success" }
+        assertEquals("Success", c.cleanupResidualAndRecover())
+        assertEquals(listOf("eject:0", "recoverOff"), b.log)
+        assertNotNull(b.offMtpArgs.single())
+        assertNull(store.read())
+    }
+
+    @Test
+    fun restoreRequiresOriginalVendorAndConfirmedFrameworkPolicy() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply { write(StoredMtpSession(boot, "adb", mtpVidPid)) }
+        val b = FakeBackend(mtpBaseline())
+        val c = controller(b, store)
+        for (s in listOf(mtpBaseline(), mtpBaseline(vendor = "adb", screenLocked = true),
+            mtpBaseline(vendor = "adb", unlocked = UnlockedUsbMode.NON_ZERO),
+            mtpBaseline(vendor = "adb").copy(fwAdbEnabled = false))) {
+            b.snap = s
+            c.refresh()
+            assertNotNull(store.read())
+        }
+        b.snap = mtpBaseline(vendor = "adb")
+        c.refresh()
+        assertNull(store.read())
+        assertTrue(b.log.isEmpty())
+    }
+
+    @Test
     fun bootIdChangeInvalidatesStoredMtpSession() = runBlocking {
         val store = InMemoryMtpSessionStore().apply {
             write(StoredMtpSession("old-boot", "", mtpVidPid))
@@ -247,7 +334,8 @@ class UsbStorageMtpControllerTest {
         val c = controller(b, store, bootProvider = { "new-boot" })
         // 旧 boot 会话作废，按普通充电路径处理（不会把 MTP 误当恢复目标）
         c.stopSharing()
-        assertTrue(b.offMtpArgs.all { it == null })
+        assertEquals(listOf<MtpRestoreSpec?>(null), b.offMtpArgs)
+        assertNull(store.read())
     }
 
     @Test
