@@ -72,7 +72,7 @@ interface FileOps {
 @OptIn(InternalSerializationApi::class)
 interface UsbBackend {
     /** 读取只读快照；失败必须返回 failure，不能伪造空状态。 */
-    suspend fun readSnapshot(): Result<UsbGadgetSnapshot>
+    suspend fun readSnapshot(timeoutMs: Long? = null): Result<UsbGadgetSnapshot>
 
     /**
      * 开启 gadget 并在**绑定前**预装这些镜像。
@@ -82,19 +82,27 @@ interface UsbBackend {
      *
      * @return "Success" / "Success:waiting-host" / "Error: ..."
      */
-    suspend fun turnOnGadget(selected: List<DiskItem>): String
+    suspend fun turnOnGadget(
+        selected: List<DiskItem>,
+        timeoutMs: Long? = null,
+        budgetCs: Long? = null
+    ): String
 
-    /** 关闭 gadget。 */
-    suspend fun turnOffGadget(): String
+    /** 关闭 gadget；recover=true 表示用户显式请求受控恢复（而非普通关闭）。 */
+    suspend fun turnOffGadget(
+        recover: Boolean = false,
+        timeoutMs: Long? = null,
+        budgetCs: Long? = null
+    ): String
 
     /** 把镜像装载到一个空闲 LUN；返回 "Success:<lunId>" 或 "Error: ..."。 */
-    suspend fun mountItem(item: DiskItem): String
+    suspend fun mountItem(item: DiskItem, timeoutMs: Long? = null): String
 
     /** 弹出指定 LUN。 */
-    suspend fun ejectItem(lunId: String): String
+    suspend fun ejectItem(lunId: String, timeoutMs: Long? = null): String
 
     /** 强制弹出指定 LUN（主机锁定时的兜底）。 */
-    suspend fun forceEjectItem(lunId: String): String
+    suspend fun forceEjectItem(lunId: String, timeoutMs: Long? = null): String
 }
 
 /**
@@ -124,19 +132,59 @@ data class UsbStorageState(
      */
     val unassociatedLuns: List<LunFact> = emptyList(),
     /** 本次核对通过、可用于判定装载状态的关联。 */
-    val validAssociations: List<MountAssociation> = emptyList()
+    val validAssociations: List<MountAssociation> = emptyList(),
+    /** 仅记录本次进程中未完成的恢复；当前快照的残留由 recoveryRequired 判断。 */
+    val recoveryPending: Boolean = false
 ) {
     /** 本应用正在共享：UDC 已绑定且受管链接存在。 */
     val isSharing: Boolean
-        get() = snapshot?.udcBound == true && snapshot.managedLinkPresent
+        get() = snapshot?.isSharing == true
+
+    val usbModeConflict: Boolean
+        get() = snapshotOk && snapshot?.usbModeConflict == true
 
     /** 已绑定但主机尚未枚举（等待电脑）。 */
     val waitingForHost: Boolean
-        get() = isSharing && snapshot?.udcState.isNullOrBlank()
+        get() = isSharing && snapshot?.udcState != "configured"
 
     /** 任一 LUN 是否真的有介质。 */
     val anyLunHasMedia: Boolean
         get() = snapshot?.luns?.any { it.hasMedia } == true
+
+    /** 恢复只处理无介质异常；有介质时必须保留安全弹出或正常关闭入口。 */
+    val recoveryRequired: Boolean
+        get() {
+            val s = snapshot ?: return false
+            if (!snapshotOk || anyLunHasMedia || s.systemModeActive) return false
+            if (recoveryPending) return true
+            if (s.managedLinkPresent) {
+                return !s.udcBound || (s.halManaged && s.vendorUsbConfig != "mass_storage")
+            }
+            return s.halManaged && s.vendorUsbConfig == "mass_storage"
+        }
+
+    /** 非共享态下是否存在未弹出的残留介质（无论是否有已关联记录）。 */
+    val hasResidualMediaNotSharing: Boolean
+        get() = snapshotOk && !isSharing && anyLunHasMedia
+
+    /**
+     * HAL V2 下当前是不是本轮支持并验证过的「仅充电 + USB 调试」基线。
+     * 非 HAL（Legacy）恒为 true，不施加 HAL 的限制。
+     */
+    val isHalSupportedBaseline: Boolean
+        get() {
+            val s = snapshot ?: return false
+            if (!s.halManaged) return true
+            return s.halBaseTopologyOk
+        }
+
+    /** 正常但不属于本轮支持范围的 USB 模式（如 MTP/PTP/厂商特殊组合）。 */
+    val unsupportedHalBaseline: Boolean
+        get() {
+            val s = snapshot ?: return false
+            return snapshotOk && s.halManaged && !isSharing && !recoveryRequired &&
+                !isHalSupportedBaseline
+        }
 }
 
 /**

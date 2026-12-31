@@ -106,11 +106,13 @@ class UsbStorageControllerTest {
         val log = mutableListOf<String>()
         var startedItems = emptyList<DiskItem>()
         var snapshotReads = 0
+        var lastSnapshotTimeoutMs: Long? = null
         val snapshotResponses = mutableListOf<Result<UsbGadgetSnapshot>>()
         var mountStarted: CompletableDeferred<Unit>? = null
         var mountGate: CompletableDeferred<Unit>? = null
 
-        override suspend fun readSnapshot(): Result<UsbGadgetSnapshot> {
+        override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> {
+            lastSnapshotTimeoutMs = timeoutMs
             snapshotReads++
             log += "snapshot"
             if (snapshotResponses.isNotEmpty()) return snapshotResponses.removeAt(0)
@@ -124,23 +126,58 @@ class UsbStorageControllerTest {
             }
         }
 
-        override suspend fun turnOnGadget(selected: List<DiskItem>): String {
+        override suspend fun turnOnGadget(
+            selected: List<DiskItem>,
+            timeoutMs: Long?,
+            budgetCs: Long?
+        ): String {
             startedItems = selected
+            lastTurnOnTimeoutMs = timeoutMs
+            lastTurnOnBudgetCs = budgetCs
             log += "turnOn:${selected.size}"
             return turnOnResult
         }
 
-        override suspend fun turnOffGadget(): String {
-            log += "turnOff"
+        var lastTurnOnTimeoutMs: Long? = null
+        var lastTurnOnBudgetCs: Long? = null
+        var lastOffTimeoutMs: Long? = null
+        var lastOffBudgetCs: Long? = null
+        var recoverOffCalls = 0
+        var afterRecoverSnapshot: Result<UsbGadgetSnapshot>? = null
+
+        val turnOffResultsQueue = mutableListOf<Pair<String, Result<UsbGadgetSnapshot>?>>()
+
+        override suspend fun turnOffGadget(
+            recover: Boolean,
+            timeoutMs: Long?,
+            budgetCs: Long?
+        ): String {
+            lastOffTimeoutMs = timeoutMs
+            lastOffBudgetCs = budgetCs
+            turnOffResultsQueue.removeFirstOrNull()?.let { (rResult, newSnap) ->
+                log += if (recover) "recoverOff" else "turnOff"
+                if (recover) recoverOffCalls++
+                if (newSnap != null) snapshot = newSnap
+                return rResult
+            }
+            log += if (recover) "recoverOff" else "turnOff"
+            if (recover) {
+                recoverOffCalls++
+                afterRecoverSnapshot?.let { snapshot = it }
+            }
             if (turnOffResult.startsWith("Success")) {
-                snapshot = Result.success(emptySnapshot())
+                if (recover && afterRecoverSnapshot != null) {
+                    // snapshot already updated by afterRecoverSnapshot
+                } else {
+                    snapshot = Result.success(emptySnapshot())
+                }
                 snapshotAfterMount = null
                 snapshotAfterTurnOn = null
             }
             return turnOffResult
         }
 
-        override suspend fun mountItem(item: DiskItem): String {
+        override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String {
             log += "mount:${item.name}"
             mountStarted?.complete(Unit)
             mountGate?.await()
@@ -148,7 +185,7 @@ class UsbStorageControllerTest {
         }
 
         var ejectThrow: Throwable? = null
-        override suspend fun ejectItem(lunId: String): String {
+        override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String {
             log += "eject:$lunId"
             ejectThrow?.let { throw it }
             val result = ejectResults.removeFirstOrNull() ?: "Success:$lunId"
@@ -156,7 +193,7 @@ class UsbStorageControllerTest {
             return result
         }
 
-        override suspend fun forceEjectItem(lunId: String): String {
+        override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String {
             log += "forceEject:$lunId"
             if (forceEjectResult.startsWith("Success")) clearMedia(lunId)
             return forceEjectResult
@@ -474,10 +511,10 @@ class UsbStorageControllerTest {
     @Test
 
     // T03
-    fun batchStartRecordsAssociationForEveryItemByLunIndex() = runBlocking {
+        fun batchStartRecordsAssociationForEveryItemByLunIndex() = runBlocking {
         // 脚本按顺序装入 LUN 0..n-1，关联必须按同样顺序建立。
-        val a = iso("a", "/a.iso")
-        val b = iso("b", "/b.iso")
+        val a = iso("a", "/storage/emulated/0/a.iso")
+        val b = iso("b", "/storage/emulated/0/b.iso")
         val h = harness(
             backend = FakeBackend(
                 snapshotAfterTurnOn = Result.success(
@@ -512,7 +549,7 @@ class UsbStorageControllerTest {
         val h = harness(
             backend = FakeBackend(
                 snapshotAfterTurnOn = Result.success(
-                    sharingSnapshot(LunFact("0", "/0/a.iso", true, true), LunFact("1", "", false, false))
+                    sharingSnapshot(LunFact("0", "/a.iso", true, true), LunFact("1", "", false, false))
                 )
             ),
             store = FakeStore(listOf(a, b)),
@@ -737,7 +774,7 @@ class UsbStorageControllerTest {
     fun stopDoesNotReportSuccessIfItsFinalVerificationFails() = runBlocking {
         val h = harness()
         h.backend.snapshotResponses += listOf(
-            Result.success(emptySnapshot()),
+            Result.success(sharingSnapshot(LunFact("0", "/a.iso", true, true))),
             Result.failure(IllegalStateException("last read failed"))
         )
         assertTrue(h.controller.stopSharing().startsWith("Error"))
@@ -1817,5 +1854,751 @@ class UsbStorageControllerTest {
 
         assertFalse(h.controller.state.value.busy)
         assertEquals("Error: nope", h.controller.state.value.lastError)
+    }
+
+    // ---------- HAL V2 基线分类、恢复入口与错误状态闭环 ----------
+
+    private fun halBaseSnapshot(
+        vendor: String = "",
+        linkPresent: Boolean = false,
+        udcBound: Boolean = true,
+        adbLink: Boolean = true,
+        transferLink: Boolean = false,
+        luns: List<LunFact> = emptyList(),
+        vidPid: String = "0x18d1:0x4e11"
+    ) = UsbGadgetSnapshot(
+        udcBound = udcBound,
+        managedLinkPresent = linkPresent,
+        udcState = if (udcBound) "configured" else "",
+        luns = luns,
+        vendorUsbConfig = vendor,
+        halManaged = true,
+        adbLinkPresent = adbLink,
+        transferLinkPresent = transferLink,
+        vidPid = vidPid
+    )
+
+    @Test
+    fun normalHalMtpModeIsUnsupportedBaselineNotRecoveryRequired() = runBlocking {
+        val mtp = halBaseSnapshot(
+            vendor = "",
+            linkPresent = false,
+            transferLink = true,
+            vidPid = "0x2717:0xff40"
+        )
+        val h = harness(backend = FakeBackend(snapshot = Result.success(mtp)))
+        h.controller.refresh()
+
+        val s = h.controller.state.value
+        assertFalse("正常系统 MTP 绝不能标为需要 ISOdroid 恢复", s.recoveryRequired)
+        assertFalse(s.isHalSupportedBaseline)
+        assertTrue(s.unsupportedHalBaseline)
+        // Normal stop in unsupported MTP mode must be a no-op (must not clear user's MTP).
+        assertEquals("Success", h.controller.stopSharing())
+        assertFalse("正常 MTP 下普通关闭不得调用 turnOff 去改系统模式", h.backend.log.contains("turnOff"))
+    }
+
+    @Test
+    fun failedHalCloseClearsBusyAndOffersWorkingRecoverUsbMode() = runBlocking {
+        val stuck = halBaseSnapshot(linkPresent = true, udcBound = true, vendor = "mass_storage")
+        val backend = FakeBackend(
+            snapshot = Result.success(stuck),
+            turnOffResult = "Error: USB mode did not restore cleanly"
+        )
+        // After explicit recover, device converges to clean charging baseline:
+        backend.afterRecoverSnapshot = Result.success(halBaseSnapshot())
+        val h = harness(backend = backend)
+
+        val r1 = h.controller.stopSharing()
+        assertTrue(r1.startsWith("Error"))
+        assertFalse("脚本失败后 busy 必须复位", h.controller.state.value.busy)
+        assertTrue("关闭失败但已停止且无残留介质时应保留可核验快照", h.controller.state.value.snapshotOk)
+        assertTrue("关闭失败未完成恢复时 recoveryRequired 必须为 true", h.controller.state.value.recoveryRequired)
+
+        // Switching off recovery button's action calls backend turnOffGadget(recover=true)
+        backend.turnOffResult = "Success"
+        val r2 = h.controller.recoverUsbMode()
+        assertEquals("Success", r2)
+        assertEquals(1, backend.recoverOffCalls)
+        assertFalse(h.controller.state.value.recoveryRequired)
+        assertFalse(h.controller.state.value.busy)
+    }
+
+    @Test
+    fun halCloseNotReportedSuccessWhenVendorOverrideStillPresent() = runBlocking {
+        val stillOverridden = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = false)
+        val realBackend = object : UsbBackend {
+            override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(stillOverridden)
+            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?): String = "Success"
+            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?): String = "Success"
+            override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = "Success:0"
+            override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
+            override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
+        }
+        val c = UsbStorageController(
+            backend = realBackend,
+            store = FakeStore(),
+            associations = FakeAssociations(),
+            fileOps = FakeFileOps(),
+            maxDevices = { 2 },
+            bootId = { BOOT }
+        )
+        val r = c.stopSharing()
+        assertTrue(r.startsWith("Error"))
+        assertTrue(c.state.value.recoveryRequired)
+        assertFalse(c.state.value.busy)
+    }
+
+    @Test
+    fun startSharingRefusedWhenRecoveryRequiredOrUnsupportedBaseline() = runBlocking {
+        val item = iso("a", "/a.iso", selected = true)
+        // Recovery required (leftover managed link, no media):
+        val stuck = halBaseSnapshot(linkPresent = true)
+        val b1 = FakeBackend(snapshot = Result.success(stuck))
+        val h1 = harness(backend = b1, store = FakeStore(listOf(item)))
+        assertTrue(h1.controller.startSharing(listOf(item)).startsWith("Error"))
+        assertFalse(b1.log.any { it.startsWith("turnOn") })
+
+        // Normal MTP baseline:
+        val mtp = halBaseSnapshot(transferLink = true, vidPid = "0x2717:0xff40")
+        val b2 = FakeBackend(snapshot = Result.success(mtp))
+        val h2 = harness(backend = b2, store = FakeStore(listOf(item)))
+        assertTrue(h2.controller.startSharing(listOf(item)).startsWith("Error"))
+        assertFalse(b2.log.any { it.startsWith("turnOn") })
+    }
+
+
+    // ---------- R01 热插拔与自动补救严格规则回归测试 ----------
+
+    @Test
+    fun T01_ejectingLastImageInHalSharingKeepsSwitchAndNeverShowsRecovery() = runBlocking {
+        val item = iso("a", "/storage/emulated/0/a.iso", selected = true)
+        val started = halBaseSnapshot(
+            linkPresent = true, udcBound = true, vendor = "mass_storage",
+            luns = listOf(LunFact("0", "/storage/emulated/0/a.iso", true, true)),
+            vidPid = "0x05c6:0x9015"
+        )
+        val backend = FakeBackend(snapshot = Result.success(started))
+        val assocStore = FakeAssociations().apply {
+            set = MountAssociationSet(
+                bootId = BOOT,
+                associations = listOf(
+                    MountAssociation(item.id, "/storage/emulated/0/a.iso", "g1", "mass_storage.0", "0",
+                        listOf("/storage/emulated/0/a.iso"), true, true, BOOT)
+                )
+            )
+        }
+        val h = harness(backend = backend, store = FakeStore(listOf(item)), associations = assocStore)
+        h.controller.refresh()
+        assertTrue("开启后的正常共享不得产生 recoveryRequired", !h.controller.state.value.recoveryRequired)
+        assertFalse(h.controller.state.value.recoveryPending)
+
+        val r = h.controller.ejectSelected(item)
+        assertEquals("Success:0", r)
+        val s = h.controller.state.value
+        assertTrue("弹出最后一个镜像后仍是正常共享", s.isSharing)
+        assertFalse("正常空共享绝不能显示恢复入口", s.recoveryRequired)
+        assertFalse(s.recoveryPending)
+        assertFalse(backend.log.contains("turnOff") || backend.log.contains("recoverOff"))
+    }
+
+    @Test
+    fun T03_adbLinkPresentButUdcUnboundIsNotConsideredRestored() = runBlocking {
+        val notBound = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = false, adbLink = true)
+        val backend = FakeBackend(snapshot = Result.success(notBound))
+        val realB = object : UsbBackend {
+            override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(notBound)
+            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?): String = "Success"
+            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?): String = "Error: USB mode did not restore cleanly"
+            override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = "Success:0"
+            override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
+            override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
+        }
+        val c = UsbStorageController(realB, FakeStore(), FakeAssociations(), FakeFileOps(), { 2 }, { BOOT })
+        val r = c.recoverUsbMode()
+        assertTrue("UDC 未绑定时不得判恢复成功", r.startsWith("Error"))
+        assertFalse(c.state.value.busy)
+    }
+
+    @Test
+    fun T05_vendorMassStorageWithoutLinksAfterRestartOffersRecoveryAndSucceeds() = runBlocking {
+        val leftoverVendor = halBaseSnapshot(vendor = "mass_storage", linkPresent = false, udcBound = false)
+        val restored = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true)
+        val backend = FakeBackend(snapshot = Result.success(leftoverVendor))
+                backend.turnOffResultsQueue += "Success" to Result.success(restored)
+        val h = harness(backend = backend)
+        h.controller.refresh()
+        assertTrue("App 重启后残留 vendor=mass_storage 即使链接没了也要识别恢复需求", h.controller.state.value.recoveryRequired)
+
+        assertEquals("Success", h.controller.recoverUsbMode())
+        assertFalse(h.controller.state.value.recoveryRequired)
+        assertEquals(1, backend.recoverOffCalls)
+    }
+
+    @Test
+    fun T06_requestedImageAButKernelReportsBIsRejectedNotAssociated() = runBlocking {
+        val a = iso("a", "/storage/emulated/0/a.iso", selected = true)
+        val afterTurnOn = sharingSnapshot(LunFact("0", "/storage/emulated/0/b.iso", true, true))
+        val b = FakeBackend(snapshotAfterTurnOn = Result.success(afterTurnOn))
+        val h = harness(backend = b, store = FakeStore(listOf(a)))
+        val r = h.controller.startSharing(listOf(a))
+        assertTrue(r.startsWith("Error"))
+        assertTrue("请求 A 回读 B 绝不能建立 A 的关联", h.associations.set.associations.isEmpty())
+    }
+
+    @Test
+    fun T07_requestedStoragePathAndKernelFuseZeroPathAreRecognizedAsSameFile() = runBlocking {
+        val a = iso("a", "/storage/emulated/0/a.iso", selected = true)
+        val afterTurnOn = sharingSnapshot(LunFact("0", "/0/a.iso", true, true))
+        val b = FakeBackend(snapshotAfterTurnOn = Result.success(afterTurnOn))
+        val h = harness(backend = b, store = FakeStore(listOf(a)))
+        val r = h.controller.startSharing(listOf(a))
+        assertEquals("Success", r)
+        assertEquals(a.id, h.associations.set.associations.single().itemId)
+    }
+
+    @Test
+    fun closeErrorButReadOnlySnapshotAlreadyCleanReturnsSuccessWithZeroRecovery() = runBlocking {
+        val sharing = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true)
+        val clean = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true)
+        val backend = FakeBackend(snapshot = Result.success(sharing))
+        backend.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(clean)
+        val h = harness(backend = backend)
+
+        assertEquals("Success", h.controller.stopSharing())
+        assertEquals("脚本 Error 但最终快照已恢复时，绝不能触发补救写入", 1, backend.log.count { it == "turnOff" })
+        assertEquals(0, backend.recoverOffCalls)
+        assertFalse(h.controller.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun closeFirstReadDirtyButSecondReadCleanReturnsSuccessWithZeroRecovery() = runBlocking {
+        val sharing = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true)
+        val mid = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = false)
+        val clean = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true)
+        val backend = FakeBackend(snapshot = Result.success(sharing))
+        val h = harness(backend = backend)
+        backend.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(mid)
+        h.backend.snapshotResponses += listOf(
+            Result.success(sharing),
+            Result.success(mid),
+            Result.success(clean)
+        )
+        assertEquals("Success", h.controller.stopSharing())
+        assertEquals(1, backend.log.count { it == "turnOff" })
+        assertEquals(0, backend.recoverOffCalls)
+    }
+
+    @Test
+    fun halPersistentFailureTriggersExactlyOneAutoRemedyAndStops() = runBlocking {
+        val sharing = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true)
+        val stuckAfterFirst = halBaseSnapshot(vendor = "", linkPresent = true, udcBound = false)
+        val backend = FakeBackend(snapshot = Result.success(sharing))
+        backend.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(stuckAfterFirst)
+        backend.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(stuckAfterFirst)
+        val h = harness(backend = backend)
+
+        val r = h.controller.stopSharing()
+        assertTrue(r.startsWith("Error"))
+        assertEquals(1, backend.log.count { it == "turnOff" })
+        assertEquals("自动补救最多执行一次，失败后不得继续重试", 1, backend.recoverOffCalls)
+        assertTrue(h.controller.state.value.recoveryRequired)
+        assertFalse(h.controller.state.value.busy)
+    }
+
+    @Test
+    fun hostLockedMediaNeverRunsTurnOffOrRemedy() = runBlocking {
+        val sharing = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true,
+            luns = listOf(LunFact("0", "/a.iso", true, true)))
+        val b = FakeBackend(snapshot = Result.success(sharing), ejectResults = mutableListOf("Error: Host locked this LUN"))
+        val h = harness(backend = b)
+        assertTrue(h.controller.stopSharing().startsWith("Error"))
+        assertFalse(b.log.contains("turnOff"))
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun explicitRecoverFailureDoesNotNestAnotherAutoRetry() = runBlocking {
+        val broken = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = false)
+        val b = FakeBackend(snapshot = Result.success(broken), turnOffResult = "Error: USB mode did not restore cleanly")
+        val h = harness(backend = b)
+        assertTrue(h.controller.recoverUsbMode().startsWith("Error"))
+        assertEquals(1, b.recoverOffCalls)
+        assertEquals(0, b.log.count { it == "turnOff" })
+    }
+
+    @Test
+    fun legacyCloseFailureDoesNotAutoRemedy() = runBlocking {
+        val legacySharing = UsbGadgetSnapshot(true, true, "configured", listOf(LunFact("0", "/a.iso", true, true)), halManaged = false)
+        val legacyBroken = UsbGadgetSnapshot(false, true, "", emptyList(), halManaged = false)
+        val b = FakeBackend(snapshot = Result.success(legacySharing))
+        b.turnOffResultsQueue += "Error: USB config did not restore cleanly" to Result.success(legacyBroken)
+        val h = harness(backend = b)
+        val r = h.controller.stopSharing()
+        assertTrue(r.startsWith("Error"))
+        assertEquals("Legacy 关闭失败不得额外触发自动拓扑补救", 1, b.log.count { it == "turnOff" })
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun cleanupResidualWhileSharingEjectsOnlyUnclaimedWithoutTouchingTurnOff() = runBlocking {
+        val itemA = iso("a", "/a.iso", selected = true)
+        val snap = sharingSnapshot(LunFact("0", "/a.iso", true, true), LunFact("1", "/extra.iso", true, true))
+            .copy(halManaged = true, vendorUsbConfig = "mass_storage")
+        val b = FakeBackend(snapshot = Result.success(snap))
+        val assocStore = FakeAssociations().apply {
+            set = MountAssociationSet(
+                bootId = BOOT,
+                associations = listOf(
+                    MountAssociation(itemA.id, "/a.iso", "g1", "mass_storage.0", "0", listOf("/a.iso"), true, true, BOOT)
+                )
+            )
+        }
+        val h = harness(backend = b, store = FakeStore(listOf(itemA)), associations = assocStore)
+        assertEquals("Success", h.controller.cleanupResidualAndRecover())
+        assertEquals(listOf("eject:1"), b.log.filter { it.startsWith("eject:") })
+        assertFalse("正在共享时清理额外残留绝不能关闭共享", b.log.contains("turnOff") || b.log.contains("recoverOff"))
+        assertTrue(h.controller.state.value.isSharing)
+    }
+
+    @Test
+    fun cleanupResidualWhenNotSharingEjectsAllThenRecoversIfAnomaly() = runBlocking {
+        val dirty = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = false,
+            luns = listOf(LunFact("0", "/x.iso", true, true)))
+        val clean = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true)
+        val b = FakeBackend(snapshot = Result.success(dirty))
+        b.turnOffResultsQueue += "Success" to Result.success(clean)
+        val h = harness(backend = b)
+        assertEquals("Success", h.controller.cleanupResidualAndRecover())
+        assertTrue("必须先弹出残留介质", b.log.contains("eject:0"))
+        assertEquals(1, b.recoverOffCalls)
+        assertFalse(h.controller.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun refreshAndStartupPerformZeroUsbWrites() = runBlocking {
+        val normal = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true)
+        val b = FakeBackend(snapshot = Result.success(normal))
+        val h = harness(backend = b)
+        h.controller.refresh()
+        h.controller.refresh()
+        assertTrue(b.log.none { it.startsWith("turnOn") || it.startsWith("turnOff") || it.startsWith("recoverOff") || it.startsWith("eject") })
+    }
+
+    // ---------- 第三轮审查回归测试 N01–N14 ----------
+
+    @Test
+    fun N01_halStartPassesSharedRemainingBudgetNotNullOrLegacy60s() = runBlocking {
+        val item = iso("a", "/a.iso", selected = true)
+        val clean = halBaseSnapshot()
+        val started = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true,
+            luns = listOf(LunFact("0", "/a.iso", true, true)), vidPid = "0x05c6:0x9015")
+        val b = FakeBackend(snapshot = Result.success(clean), snapshotAfterTurnOn = Result.success(started))
+        val h = harness(backend = b, store = FakeStore(listOf(item)))
+        val r = h.controller.startSharing(listOf(item))
+        assertEquals("Success", r)
+        val t = b.lastTurnOnTimeoutMs
+        assertTrue("HAL 开启必须传非空超时，实际=$t", t != null && t in 1L..15_000L)
+        assertTrue("HAL 开启不得回退 Legacy 60s", t!! < 60_000L)
+        val cs = b.lastTurnOnBudgetCs
+        assertTrue("HAL 开启必须传共享脚本预算 budgetCs，实际=$cs", cs != null && cs in 1L..1500L)
+    }
+
+    @Test
+    fun N01b_legacyStartUsesLegacyBudgetNotHal15s() = runBlocking {
+        val item = iso("a", "/a.iso", selected = true)
+        val clean = UsbGadgetSnapshot(false, false, "", emptyList(), halManaged = false)
+        val started = sharingSnapshot(LunFact("0", "/a.iso", true, true))
+        val b = FakeBackend(snapshot = Result.success(clean), snapshotAfterTurnOn = Result.success(started))
+        val h = harness(backend = b, store = FakeStore(listOf(item)))
+        assertEquals("Success", h.controller.startSharing(listOf(item)))
+        assertEquals(60_000L, b.lastTurnOnTimeoutMs)
+    }
+
+    @Test
+    fun N05_closeFailsWithUdcStillBoundAndLinkLeftoverAndVendorEmptyIsRemediedAndOffersEntry() = runBlocking {
+        val sharing = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true)
+        val stuck = halBaseSnapshot(vendor = "", linkPresent = true, udcBound = true)
+        val clean = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true)
+        val b = FakeBackend(snapshot = Result.success(sharing), turnOffResult = "Error: USB mode did not restore cleanly")
+        b.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(stuck)
+        b.turnOffResultsQueue += "Success" to Result.success(clean)
+        val h = harness(backend = b)
+
+        val r1 = h.controller.stopSharing()
+        // With enough budget the one auto-remedy succeeds immediately; to test fallback entry,
+        // run a variant where recover also fails once:
+        assertEquals("Success", r1)
+        assertFalse(h.controller.state.value.recoveryRequired)
+        assertEquals("恰好触发 1 次受控恢复补救，不能无限重试", 1, b.recoverOffCalls)
+
+        // Now variant where recovery also fails -> recoveryRequired entry must remain visible
+        // even though UDC is bound and link is still present, and refresh must not wipe it.
+        val stuckB = FakeBackend(snapshot = Result.success(sharing), turnOffResult = "Error: USB mode did not restore cleanly")
+        stuckB.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(stuck)
+        stuckB.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(stuck)
+        val h2 = harness(backend = stuckB)
+        val rFail = h2.controller.stopSharing()
+        assertTrue(rFail.startsWith("Error"))
+        assertEquals(1, stuckB.recoverOffCalls)
+        assertTrue("关闭失败残留链接时即使 UDC 绑定 sharing=true 也必须有恢复入口", h2.controller.state.value.recoveryRequired)
+        h2.controller.refresh()
+        assertTrue("只读 refresh 不得抹掉真实失败标记", h2.controller.state.value.recoveryRequired)
+        // Explicit manual recover works and does NOT nest another auto-remedy:
+        stuckB.afterRecoverSnapshot = Result.success(clean)
+        stuckB.turnOffResult = "Success"
+        assertEquals("Success", h2.controller.recoverUsbMode())
+        assertFalse(h2.controller.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun N06_closeEndsWithOnlyAdbLinkButPidFf48TriggersOneAutoRemedy() = runBlocking {
+        val sharing = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true)
+        val pidMismatch = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true, adbLink = true, vidPid = "0x18d1:0xff48")
+        val clean = halBaseSnapshot(vendor = "", linkPresent = false, udcBound = true, vidPid = "0x18d1:0x4e11")
+        val b = FakeBackend(snapshot = Result.success(sharing))
+        b.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to Result.success(pidMismatch)
+        b.turnOffResultsQueue += "Success" to Result.success(clean)
+        val h = harness(backend = b)
+        assertEquals("Success", h.controller.stopSharing())
+        assertEquals("无链接但 PID=ff48 错位必须在本次关闭内补救恰好一次", 1, b.recoverOffCalls)
+    }
+
+    @Test
+    fun N07_legacyCloseScriptErrorNeverOverriddenToSuccessEvenWhenLinksGone() = runBlocking {
+        val legacySharing = UsbGadgetSnapshot(true, true, "configured", listOf(LunFact("0", "/a.iso", true, true)), halManaged = false)
+        val linksGoneUnbound = UsbGadgetSnapshot(false, false, "", emptyList(), halManaged = false)
+        val b = FakeBackend(snapshot = Result.success(legacySharing))
+        b.turnOffResultsQueue += "Error: USB config did not restore cleanly" to Result.success(linksGoneUnbound)
+        val h = harness(backend = b)
+        val r = h.controller.stopSharing()
+        assertTrue("Legacy 脚本报错绝不可改判 Success", r.startsWith("Error"))
+        assertEquals(0, b.recoverOffCalls)
+        assertTrue(h.controller.state.value.recoveryRequired)
+        h.controller.refresh()
+        assertTrue("链接消失不能清除 Legacy 恢复失败记录", h.controller.state.value.recoveryRequired)
+        assertEquals(0, b.recoverOffCalls)
+        b.turnOffResultsQueue += "Success" to Result.success(UsbGadgetSnapshot(true, false, "configured", emptyList()))
+        assertEquals("Success", h.controller.recoverUsbMode())
+        assertEquals(1, b.recoverOffCalls)
+        assertFalse(h.controller.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun legacyUnboundAfterEarlyCloseErrorAllowsManualRetryOnly() = runBlocking {
+        for (error in listOf("Error: ConfigFS usb_gadget not found", "Error: Another USB operation is still in progress")) {
+            val b = FakeBackend(snapshot = Result.success(sharingSnapshot()))
+            b.turnOffResultsQueue += error to Result.success(emptySnapshot())
+            val c = harness(backend = b).controller
+            assertEquals(error, c.stopSharing())
+            assertTrue(c.state.value.recoveryRequired)
+            c.refresh()
+            assertTrue(c.state.value.recoveryRequired)
+            assertEquals(0, b.recoverOffCalls)
+            b.turnOffResultsQueue += "Success" to Result.success(UsbGadgetSnapshot(true, false, "configured", emptyList()))
+            assertEquals("Success", c.recoverUsbMode())
+            assertEquals(1, b.recoverOffCalls)
+            assertFalse(c.state.value.recoveryRequired)
+        }
+    }
+
+    @Test
+    fun failedCloseAndFailedReadDeferRecoveryUntilTrustedRefresh() = runBlocking {
+        val error = "Error: ConfigFS usb_gadget not found"
+        val b = FakeBackend(snapshot = Result.success(sharingSnapshot()))
+        b.turnOffResultsQueue += error to Result.failure(IllegalStateException("configfs unavailable"))
+        val c = harness(backend = b).controller
+
+        assertTrue(c.stopSharing().startsWith("Error"))
+        assertFalse(c.state.value.snapshotOk)
+        assertFalse(c.state.value.recoveryRequired)
+        c.refresh()
+        assertFalse(c.state.value.recoveryRequired)
+        b.snapshot = Result.success(emptySnapshot())
+        c.refresh()
+        assertTrue("重新核验确认 UDC 未绑定后应允许手动恢复", c.state.value.recoveryRequired)
+        assertEquals(0, b.recoverOffCalls)
+        b.turnOffResultsQueue += "Success" to Result.success(UsbGadgetSnapshot(true, false, "configured", emptyList()))
+        assertEquals("Success", c.recoverUsbMode())
+        assertEquals(1, b.recoverOffCalls)
+        assertFalse(c.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun failedSecondHalReadNeverWritesOnRefresh() = runBlocking {
+        val b = FakeBackend(turnOffResult = "Error: USB mode did not restore cleanly")
+        val unbound = halBaseSnapshot(udcBound = false)
+        b.snapshotResponses += listOf(
+            Result.success(halBaseSnapshot(vendor = "mass_storage", linkPresent = true)),
+            Result.success(unbound),
+            Result.failure(IllegalStateException("second read failed"))
+        )
+        val c = harness(backend = b).controller
+        assertEquals("Error: Could not verify USB state", c.stopSharing())
+        assertFalse(c.state.value.snapshotOk)
+        assertFalse(c.state.value.recoveryRequired)
+        b.snapshot = Result.success(unbound)
+        c.refresh()
+        assertTrue(c.state.value.recoveryRequired)
+        b.snapshot = Result.success(halBaseSnapshot())
+        c.refresh()
+        assertFalse(c.state.value.recoveryRequired)
+        assertEquals(0, b.recoverOffCalls)
+        assertEquals(1, b.log.count { it == "turnOff" })
+    }
+
+    @Test
+    fun healthyLegacyRefreshDiscardsUnverifiedEarlyCloseFailure() = runBlocking {
+        val b = FakeBackend(snapshot = Result.success(sharingSnapshot()))
+        b.turnOffResultsQueue += "Error: Another USB operation is still in progress" to
+            Result.failure(IllegalStateException("lost snapshot"))
+        val c = harness(backend = b).controller
+        assertTrue(c.stopSharing().startsWith("Error"))
+        b.snapshot = Result.success(UsbGadgetSnapshot(true, false, "configured", emptyList(), adbLinkPresent = true))
+        c.refresh()
+        assertFalse(c.state.value.recoveryRequired)
+        b.snapshot = Result.success(emptySnapshot())
+        c.refresh()
+        assertFalse(c.state.value.recoveryRequired)
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun legacyIdleWithoutFailedCloseDoesNotRequestRecovery() = runBlocking {
+        val b = FakeBackend(snapshot = Result.success(emptySnapshot()))
+        val c = harness(backend = b).controller
+        c.refresh()
+        assertFalse(c.state.value.recoveryRequired)
+        assertEquals("Success", c.stopSharing())
+        assertTrue(b.log.all { it == "snapshot" })
+    }
+
+    @Test
+    fun N08_legacyResidualCleanupGetsLegacyBudgetNotCappedAt8s() = runBlocking {
+        val cleanLegacy = UsbGadgetSnapshot(true, false, "configured", emptyList(), halManaged = false)
+        // Force recoveryRequired pending via non-sharing managed link after eject:
+        val dirtyLink = UsbGadgetSnapshot(false, true, "", listOf(LunFact("0", "/x.iso", true, true)), halManaged = false)
+        val b2 = FakeBackend(snapshot = Result.success(dirtyLink), ejectResults = mutableListOf("Success:0"))
+        b2.turnOffResultsQueue += "Success" to Result.success(cleanLegacy)
+        val h2 = harness(backend = b2)
+        val r = h2.controller.cleanupResidualAndRecover()
+        assertEquals("Success", r)
+        assertEquals(1, b2.recoverOffCalls)
+        assertEquals(60_000L, b2.lastOffTimeoutMs)
+    }
+
+    @Test
+    fun N10_explicitRecoverDoesNotEjectNewlyAppearedMediaAndReportsRefreshedState() = runBlocking {
+        val noMediaBroken = halBaseSnapshot(vendor = "", linkPresent = true, udcBound = false)
+        val withNewMedia = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true,
+            luns = listOf(LunFact("0", "/new.iso", true, true)), vidPid = "0x05c6:0x9015")
+        val b = FakeBackend(snapshot = Result.success(noMediaBroken))
+        b.snapshotResponses += listOf(Result.success(noMediaBroken), Result.success(withNewMedia))
+        b.snapshot = Result.success(withNewMedia)
+        val h = harness(backend = b)
+        h.controller.refresh()
+        // Simulate new media appearing while waiting for lock / before recover:
+        b.snapshot = Result.success(withNewMedia)
+        b.snapshotResponses.clear()
+        b.snapshotResponses += listOf(Result.success(withNewMedia))
+        val r = h.controller.recoverUsbMode()
+        assertTrue("获得锁后发现新介质应停止恢复并提示，实际=$r", r.startsWith("Error"))
+        assertFalse("恢复分支绝不可弹出刚出现的有效介质", b.log.any { it.startsWith("eject:") })
+        assertFalse(h.controller.state.value.recoveryRequired)
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun N12_singleMountRequestedAReportsBIsRejected() = runBlocking {
+        val itemA = iso("a", "/storage/emulated/0/a.iso", selected = false)
+        val b = FakeBackend(
+            snapshot = Result.success(sharingSnapshot()),
+            mountResult = "Success:0",
+            snapshotAfterMount = Result.success(sharingSnapshot(LunFact("0", "/storage/emulated/0/b.iso", true, true)))
+        )
+        val h = harness(backend = b, store = FakeStore(listOf(itemA)))
+        val r = h.controller.mountSelected(itemA)
+        assertEquals("Error: Could not confirm the image was mounted", r)
+        assertTrue("单项挂载请求 A 回读 B 不得建立关联", h.associations.set.associations.isEmpty())
+    }
+
+    @Test
+    fun N12b_singleMountFuseAliasIsAccepted() = runBlocking {
+        val itemA = iso("a", "/storage/emulated/0/a.iso", selected = false)
+        val b = FakeBackend(
+            snapshot = Result.success(sharingSnapshot()),
+            mountResult = "Success:0",
+            snapshotAfterMount = Result.success(sharingSnapshot(LunFact("0", "/0/a.iso", true, true)))
+        )
+        val h = harness(backend = b, store = FakeStore(listOf(itemA)))
+        assertEquals("Success:0", h.controller.mountSelected(itemA))
+        assertEquals(1, h.associations.set.associations.size)
+    }
+
+    @Test
+    fun exhaustedStopDoesNotStartANewFifteenSecondSnapshot() = runBlocking {
+        val b = FakeBackend(snapshot = Result.success(halBaseSnapshot(vendor = "mass_storage", linkPresent = true)))
+        var now = 0L
+        val c = UsbStorageController(b, FakeStore(), FakeAssociations(), FakeFileOps(), { 1 }, { BOOT },
+            nanoTime = { now.also { now = 14_200_000_000L } })
+        assertTrue(c.stopSharing().startsWith("Error"))
+        assertEquals(800L, b.lastSnapshotTimeoutMs)
+        assertEquals(listOf("snapshot", "snapshot"), b.log)
+        assertFalse(c.state.value.busy)
+    }
+
+    @Test
+    fun staleRecoveryNeverStopsNormalEmptySharingOrMtp() = runBlocking {
+        for (fresh in listOf(halBaseSnapshot(vendor = "mass_storage", linkPresent = true),
+            halBaseSnapshot(transferLink = true), sharingSnapshot())) {
+            val b = FakeBackend(snapshot = Result.success(fresh))
+            assertEquals("Success", harness(backend = b).controller.recoverUsbMode())
+            assertEquals(listOf("snapshot"), b.log)
+        }
+    }
+
+    @Test
+    fun closeDuringSystemMtpSwitchDoesNotOfferRecoveryOrRetry() = runBlocking {
+        val b = FakeBackend(snapshot = Result.success(halBaseSnapshot(vendor = "mass_storage", linkPresent = true)))
+        b.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to
+            Result.success(halBaseSnapshot(transferLink = true, vidPid = "0x2717:0xff48"))
+        val c = harness(backend = b).controller
+        c.stopSharing()
+        assertFalse(c.state.value.recoveryRequired)
+        assertTrue(c.state.value.unsupportedHalBaseline)
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun noSecondWriterAfterTimeoutOrBusyLock() = runBlocking {
+        for (error in listOf("Error: Script timed out after 7500ms", "Error: Another USB operation is still in progress")) {
+            val b = FakeBackend(snapshot = Result.success(halBaseSnapshot(vendor = "mass_storage", linkPresent = true)))
+            b.turnOffResultsQueue += error to Result.success(halBaseSnapshot(linkPresent = true))
+            val c = harness(backend = b).controller
+            assertEquals(error, c.stopSharing())
+            assertEquals(0, b.recoverOffCalls)
+            assertTrue(c.state.value.recoveryRequired)
+        }
+    }
+
+    @Test
+    fun hotPlugWhilePendingDoesNotMakeCleanupEjectAssociatedMedia() = runBlocking {
+        val item = iso("a", "/a.iso", selected = true)
+        val snap = halBaseSnapshot(linkPresent = true, vendor = "", luns = listOf(
+            LunFact("0", "/a.iso", true, true), LunFact("1", "/extra.iso", true, true)
+        ))
+        val assoc = FakeAssociations()
+        val b = FakeBackend(snapshot = Result.success(snap))
+        b.snapshotResponses += Result.success(snap.copy(luns = emptyList()))
+        val c = harness(backend = b, store = FakeStore(listOf(item)), associations = assoc).controller
+        c.refresh()
+        assertTrue(c.state.value.recoveryRequired)
+        assoc.record(MountAssociation(item.id, "/a.iso", "g1", "mass_storage.0", "0", listOf("/a.iso"), true, true, BOOT))
+        b.log.clear()
+        assertEquals("Success", c.cleanupResidualAndRecover())
+        assertEquals(listOf("snapshot", "eject:1", "snapshot"), b.log)
+        assertEquals("0", c.lunIdOf(item))
+        assertFalse(c.state.value.recoveryRequired)
+    }
+
+    @Test
+    fun foreignFunctionAfterCloseNeverTriggersReconfiguration() = runBlocking {
+        val b = FakeBackend(snapshot = Result.success(halBaseSnapshot(vendor = "mass_storage", linkPresent = true)))
+        b.turnOffResultsQueue += "Error: USB mode did not restore cleanly" to
+            Result.success(halBaseSnapshot().copy(otherFunctionPresent = true))
+        val c = harness(backend = b).controller
+        assertTrue(c.stopSharing().startsWith("Error"))
+        assertEquals(0, b.recoverOffCalls)
+        assertFalse(c.state.value.recoveryRequired)
+        assertTrue(c.state.value.unsupportedHalBaseline)
+    }
+
+    @Test
+    fun firstReadShowingMtpBlocksAutomaticWriteEvenIfSecondIsTransientlyEmpty() = runBlocking {
+        val b = FakeBackend(turnOffResult = "Error: USB mode did not restore cleanly")
+        b.snapshotResponses += listOf(
+            Result.success(halBaseSnapshot(vendor = "mass_storage", linkPresent = true)),
+            Result.success(halBaseSnapshot(transferLink = true)),
+            Result.success(halBaseSnapshot(udcBound = false, adbLink = false))
+        )
+        val c = harness(backend = b).controller
+        assertTrue(c.stopSharing().startsWith("Error"))
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun missingHalFactsCannotMakeFailedCloseLookLikeLegacySuccess() = runBlocking {
+        val b = FakeBackend(snapshot = Result.success(halBaseSnapshot(vendor = "mass_storage", linkPresent = true)))
+        b.turnOffResultsQueue += "Success" to Result.success(emptySnapshot())
+        assertTrue(harness(backend = b).controller.stopSharing().startsWith("Error"))
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun legacyFailedRestoreIsRetiredWhenSystemTransferResumes() = runBlocking {
+        val b = FakeBackend(snapshot = Result.success(sharingSnapshot()))
+        b.turnOffResultsQueue += "Error: USB config did not restore cleanly" to Result.success(emptySnapshot())
+        val c = harness(backend = b).controller
+        assertTrue(c.stopSharing().startsWith("Error"))
+        assertTrue(c.state.value.recoveryRequired)
+        b.snapshot = Result.success(UsbGadgetSnapshot(true, false, "configured", emptyList(), transferLinkPresent = true))
+        c.refresh()
+        assertFalse(c.state.value.recoveryRequired)
+        assertEquals("Success", c.recoverUsbMode())
+        assertEquals(0, b.recoverOffCalls)
+    }
+
+    @Test
+    fun mixedHalSnapshotsAllowRefreshButNeverEjectOrRecompose() = runBlocking {
+        for (vendor in listOf("mass_storage", "mtp", "")) {
+            for (bound in listOf(true, false)) {
+                val mixed = halBaseSnapshot(vendor = vendor, linkPresent = true, transferLink = true, udcBound = bound,
+                    luns = listOf(LunFact("0", "/live.iso", true, true)))
+                val b = FakeBackend(snapshot = Result.success(mixed))
+                val c = harness(backend = b).controller
+                c.refresh()
+                assertTrue(c.state.value.usbModeConflict)
+                assertFalse(c.state.value.recoveryRequired)
+                assertEquals("Error: USB mode conflict", c.stopSharing())
+                assertEquals("Error: USB mode conflict", c.cleanupResidualAndRecover())
+                assertEquals("Error: USB mode conflict", c.ejectUnassociatedMedia())
+                assertEquals("Error: USB mode conflict", c.recoverUsbMode())
+                assertTrue(b.log.all { it == "snapshot" })
+                assertFalse(c.state.value.busy)
+            }
+        }
+    }
+
+    @Test
+    fun transferWithStaleVendorWaitsForClearEvidenceBeforeOfferingRecovery() = runBlocking {
+        val mixed = halBaseSnapshot(vendor = "mass_storage", transferLink = true)
+        val b = FakeBackend(snapshot = Result.success(mixed))
+        val c = harness(backend = b).controller
+        c.refresh()
+        assertTrue(c.state.value.usbModeConflict)
+        assertFalse(c.state.value.recoveryRequired)
+        b.snapshot = Result.success(mixed.copy(transferLinkPresent = false))
+        c.refresh()
+        assertFalse(c.state.value.usbModeConflict)
+        assertTrue(c.state.value.recoveryRequired)
+        assertFalse(c.state.value.recoveryPending)
+        // 共享链接稍后自行就绪时，旧快照不能导致「恢复」误关正常的空共享。
+        b.snapshot = Result.success(mixed.copy(transferLinkPresent = false, managedLinkPresent = true))
+        assertEquals("Success", c.recoverUsbMode())
+        assertFalse(c.state.value.recoveryRequired)
+        assertEquals(listOf("snapshot", "snapshot", "snapshot"), b.log)
+    }
+
+    @Test
+    fun turnOffPassesBudgetCsMatchingProcessTimeoutMargin() = runBlocking {
+        val sharing = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = true)
+        val clean = halBaseSnapshot()
+        val b = FakeBackend(snapshot = Result.success(sharing))
+        b.turnOffResultsQueue += "Success" to Result.success(clean)
+        val h = harness(backend = b)
+        assertEquals("Success", h.controller.stopSharing())
+        val t = b.lastOffTimeoutMs!!
+        val cs = b.lastOffBudgetCs!!
+        assertTrue("脚本内部预算必须小于进程超时以留出收尾余量：cs=$cs timeoutMs=$t", cs * 10L < t)
     }
 }

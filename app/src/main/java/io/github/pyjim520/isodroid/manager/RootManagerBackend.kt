@@ -13,26 +13,44 @@ import kotlinx.serialization.InternalSerializationApi
 @OptIn(InternalSerializationApi::class)
 class RootManagerBackend(private val rootManager: RootManager) : UsbBackend, FileOps {
 
-    override suspend fun readSnapshot(): Result<UsbGadgetSnapshot> =
-        rootManager.readGadgetSnapshot()
+    override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> =
+        rootManager.readGadgetSnapshot(timeoutMs ?: RootManager.USB_SNAPSHOT_TIMEOUT_MS)
 
-    override suspend fun turnOnGadget(selected: List<DiskItem>): String =
-        rootManager.turnOnApp(selected)
+    override suspend fun turnOnGadget(
+        selected: List<DiskItem>,
+        timeoutMs: Long?,
+        budgetCs: Long?
+    ): String = rootManager.turnOnApp(
+        selected = selected,
+        timeoutMs = timeoutMs ?: RootManager.USB_LEGACY_TURN_TIMEOUT_MS,
+        budgetCs = budgetCs
+    )
 
-    override suspend fun turnOffGadget(): String = rootManager.turnOffApp()
+    override suspend fun turnOffGadget(
+        recover: Boolean,
+        timeoutMs: Long?,
+        budgetCs: Long?
+    ): String = rootManager.turnOffApp(
+        recover = recover,
+        timeoutMs = timeoutMs ?: RootManager.USB_LEGACY_TURN_TIMEOUT_MS,
+        budgetCs = budgetCs
+    )
 
-    override suspend fun mountItem(item: DiskItem): String = rootManager.mountItem(
+    override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = rootManager.mountItem(
         filePath = item.path ?: "",
         displayName = item.name,
         mode = item.mode,
         readOnly = item.readOnly,
         cdrom = item.cdrom,
-        imagePath = item.imageName
+        imagePath = item.imageName,
+        timeoutMs = timeoutMs ?: RootManager.USB_LUN_SCRIPT_TIMEOUT_MS
     )
 
-    override suspend fun ejectItem(lunId: String): String = rootManager.ejectItem(lunId)
+    override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String =
+        rootManager.ejectItem(lunId, timeoutMs ?: RootManager.USB_LUN_SCRIPT_TIMEOUT_MS)
 
-    override suspend fun forceEjectItem(lunId: String): String = rootManager.forceEjectItem(lunId)
+    override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String =
+        rootManager.forceEjectItem(lunId, timeoutMs ?: RootManager.USB_LUN_SCRIPT_TIMEOUT_MS)
 
     // ---- FileOps ----
 
