@@ -1,6 +1,29 @@
 #!/system/bin/sh
 # Restore Android USB mode after disabling mass_storage.
 
+# $1: "normal" or "recover" (HAL only distinguishes recover; Legacy always runs its 2 rounds)
+# $2: optional HAL budget in centiseconds (Controller passes remaining shared budget)
+STOP_MODE=${1:-normal}
+case "$STOP_MODE" in
+    normal|recover) ;;
+    *) STOP_MODE=normal ;;
+esac
+BUDGET_CS=${2:-}
+
+usb_lock_acquire "turn_off" || {
+    echo "Error: Another USB operation is still in progress"
+    exit 1
+}
+trap 'usb_lock_release' EXIT
+trap 'exit 1' INT TERM
+
+HAL_MODE=$(usb_hal_mode) || { echo "Error: Could not verify USB state"; exit 1; }
+if [ "$HAL_MODE" = "hal" ]; then
+    if [ -z "$BUDGET_CS" ]; then
+        if [ "$STOP_MODE" = "recover" ]; then BUDGET_CS=500; else BUDGET_CS=800; fi
+    fi
+    usb_deadline_init "$BUDGET_CS" || exit 1
+fi
 gadget_locate || exit 1
 
 # Prevent init's mtp/mtp,adb ramdump rules from re-mounting ramdump into LUN 0 during restore.
@@ -28,13 +51,21 @@ for ld in "$FUNC_PATH"/lun "$FUNC_PATH"/lun.*; do
     echo "" > "$ld/inquiry_string" 2>/dev/null || true
 done
 
-# Return the system to the user's pre-sharing USB base mode via the official UsbDeviceManager
-# service so MtpService / notifications / USB_STATE match the selected mode on all ROMs.
-if restore_user_usb_mode; then
+# Return the system to the expected base USB mode.
+if [ "$HAL_MODE" = "hal" ]; then
+    if restore_hal_usb_mode "$STOP_MODE"; then
+        echo "Success"
+        exit 0
+    fi
+    gadget_dump_state
+    echo "Error: USB mode did not restore cleanly"
+    exit 1
+fi
+
+if restore_legacy_usb_mode; then
     echo "Success"
     exit 0
 fi
-
 gadget_dump_state
 echo "Error: USB config did not restore cleanly"
 exit 1

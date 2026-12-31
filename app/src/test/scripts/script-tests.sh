@@ -759,84 +759,807 @@ check "mkntfs 失败后清理临时文件" "no" "$([ -f "$NC" ] && echo yes || e
 unset FAKE_NTFS_MODE FAKE_LOG
 
 echo
-echo "=== HAL 管理模式 (sys.usb.configfs=2)：开启走官方通道，不手动建链、不改 VID/PID ==="
+echo "=== HAL 管理模式 (sys.usb.configfs=2)：异步 usbd/HAL 事件模型 + 单次切换状态机 ==="
+
+# 异步 HAL 模型说明：
+# - /proc/uptime 替身返回虚拟时钟 $FAKE_ROOT/vtime（单位：厘秒整数直接输出 secs.cs）；
+# - mock sleep <秒> 把 vtime 增加对应厘秒，并驱动到期 HAL 任务执行；
+# - mock setprop 写属性并记 setprop.log，若为 vendor.usb.config 则按 SIM_SAME_VALUE_TRIGGER
+#   决定「同值是否仍触发 action」，并模拟 usbd -> HAL 异步延迟（SIM_HAL_DELAY_CS）；
+# - HAL 每次真实执行都会 hal_calls++、若主机在线则 disconnects++，清链接并按组合重建；
+# - mock svc 记 svc_count，模拟 UsbDeviceManager：HAL 模式下无业务路径调用它。
+
 mkdir -p "$WORK/halbin"
-cat > "$WORK/halbin/getprop" <<'SHIM'
+
+cat > "$WORK/halbin/hal_step" <<'SHIM'
 #!/bin/sh
-if [ "$1" = "sys.usb.configfs" ]; then echo 2; exit 0; fi
-if [ -f "$FAKE_HAL_PROPS/$1" ]; then cat "$FAKE_HAL_PROPS/$1"; exit 0; fi
+# Usage: hal_step <root>
+R=$1
+VT=$(cat "$R/vtime" 2>/dev/null || echo 0)
+G="$R/usb_gadget/g1"
+CFG="$G/configs/b.1"
+# Find earliest due pending HAL task in $R/queue/* (file content: due_cs:target:reqid)
+CHANGED=1
+while [ "$CHANGED" = "1" ]; do
+    CHANGED=0
+    for q in "$R"/queue/*; do
+        [ -f "$q" ] || continue
+        DUE=$(cut -d: -f1 "$q")
+        case "$DUE" in ''|*[!0-9]*) DUE=0 ;; esac
+        if [ "$DUE" -le "$VT" ]; then
+            SPEC=$(cat "$q")
+            rm -f "$q"
+            TARGET=$(printf '%s' "$SPEC" | cut -d: -f2)
+            REQID=$(printf '%s' "$SPEC" | cut -d: -f3)
+            # If a newer request superseded this one, older one may be interrupted:
+            LATEST=$(cat "$R/latest_req" 2>/dev/null || echo 0)
+            if [ "$REQID" -lt "$LATEST" ]; then
+                # Interrupted monitor: fall back to adb only
+                EFF="fallback_adb"
+            else
+                EFF="$TARGET"
+            fi
+
+            # Record disconnect if UDC currently bound and host attached
+            UDC_NOW=$(cat "$G/UDC" 2>/dev/null)
+            HOST_ATT=$(cat "$R/host_attached" 2>/dev/null || echo 1)
+            if [ -n "$UDC_NOW" ] && [ "$HOST_ATT" = "1" ]; then
+                printf '%s\n' "$(( $(cat "$R/disconnects" 2>/dev/null || echo 0) + 1 ))" > "$R/disconnects"
+            fi
+            printf '%s\n' "$(( $(cat "$R/hal_calls" 2>/dev/null || echo 0) + 1 ))" > "$R/hal_calls"
+            echo "" > "$G/UDC"
+
+            for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+
+            case "$EFF" in
+                mass_storage)
+                    if [ "$(cat "$R/sim_comp_fail" 2>/dev/null || echo 0)" = "1" ]; then
+                        printf '0x18d1' > "$G/idVendor"
+                        printf '0x4e11' > "$G/idProduct"
+                        ln -s "../../functions/ffs.adb" "$CFG/function0"
+                        CHANGED=1
+                        break
+                    fi
+                    # Vendor composition combination (default pid 0x9015, overridable by SIM_SHARE_PID)
+                    SPID=$(cat "$R/share_pid" 2>/dev/null || echo "0x9015")
+                    SVPID=$(cat "$R/share_vid" 2>/dev/null || echo "0x05c6")
+                    printf '%s' "$SVPID" > "$G/idVendor"
+                    printf '%s' "$SPID" > "$G/idProduct"
+                    ln -s "../../functions/mass_storage.0" "$CFG/function2"
+                    ln -s "../../functions/ffs.adb" "$CFG/function1"
+                    ;;
+                base_adb|fallback_adb)
+                    printf '0x18d1' > "$G/idVendor"
+                    printf '0x4e11' > "$G/idProduct"
+                    ln -s "../../functions/ffs.adb" "$CFG/function0"
+                    ;;
+                mtp|fallback_mtp)
+                    printf '0x2717' > "$G/idVendor"
+                    printf '0xff40' > "$G/idProduct"
+                    ln -s "../../functions/ffs.mtp" "$CFG/function0"
+                    case "$EFF" in fallback_mtp) ln -s "../../functions/ffs.adb" "$CFG/function1" ;; esac
+                    ;;
+            esac
+
+            # Bind UDC (HAL binds after composing; host attachment governs state)
+            UD=$(ls "$R/class/udc" 2>/dev/null | head -n1)
+            printf '%s' "$UD" > "$G/UDC"
+            printf 'configured' > "$R/class/udc/$UD/state"
+            CHANGED=1
+            break
+        fi
+    done
+done
+SHIM
+chmod +x "$WORK/halbin/hal_step"
+
+cat > "$WORK/halbin/sleep" <<'SHIM'
+#!/bin/sh
+# Advance virtual clock by decimal seconds; fire HAL tasks and scheduled overrides in timestamp order.
+R=$FAKE_ROOT
+ARG=$1
+[ -z "$ARG" ] && ARG=0
+INT=${ARG%%.*}
+if [ "$INT" = "$ARG" ]; then FR=0; else FR=${ARG#*.}; fi
+FR="${FR}00"
+FR=${FR%"${FR#??}"}
+CS=$((INT * 100 + FR))
+CUR=$(cat "$R/vtime" 2>/dev/null || echo 0)
+NEXT=$((CUR + CS))
+
+while true; do
+    EARLIEST=-1
+    for q in "$R"/queue/* "$R"/overrides/*; do
+        [ -f "$q" ] || continue
+        BN=$(basename "$q")
+        case "$q" in
+            */overrides/*) D=$BN ;;
+            *) D=$(cut -d: -f1 "$q") ;;
+        esac
+        case "$D" in ''|*[!0-9]*) continue ;; esac
+        if [ "$D" -le "$NEXT" ] && { [ "$EARLIEST" -lt 0 ] || [ "$D" -lt "$EARLIEST" ]; }; then
+            EARLIEST=$D
+        fi
+    done
+    [ "$EARLIEST" -lt 0 ] && break
+    echo "$EARLIEST" > "$R/vtime"
+    echo "$((EARLIEST / 100)).$(printf '%02d' $((EARLIEST % 100))) 0.00" > "$R/uptime"
+
+    # Execute overrides scheduled at or before EARLIEST first
+    for o in "$R"/overrides/*; do
+        [ -f "$o" ] || continue
+        OD=$(basename "$o")
+        case "$OD" in ''|*[!0-9]*) continue ;; esac
+        if [ "$OD" -le "$EARLIEST" ]; then
+            mv "$o" "$o.done"
+            R="$R" FAKE_ROOT="$R" sh "$o.done"
+        fi
+    done
+    hal_step "$R"
+done
+echo "$NEXT" > "$R/vtime"
+echo "$((NEXT / 100)).$(printf '%02d' $((NEXT % 100))) 0.00" > "$R/uptime"
+hal_step "$R"
+
+# Update UDC host enumeration state
+G="$R/usb_gadget/g1"
+UDC=$(cat "$G/UDC" 2>/dev/null)
+if [ -n "$UDC" ]; then
+    if [ "$(cat "$R/host_enumerates" 2>/dev/null || echo 1)" = "1" ]; then
+        printf 'configured' > "$R/class/udc/fake-udc/state"
+    else
+        printf 'addressed' > "$R/class/udc/fake-udc/state"
+    fi
+fi
 exit 0
 SHIM
+chmod +x "$WORK/halbin/sleep"
+
+cat > "$WORK/halbin/getprop" <<'SHIM'
+#!/bin/sh
+R=$FAKE_ROOT
+if [ -f "$R/props/$1" ]; then cat "$R/props/$1"; fi
+exit 0
+SHIM
+
 cat > "$WORK/halbin/setprop" <<'SHIM'
 #!/bin/sh
-printf '%s' "$2" > "$FAKE_HAL_PROPS/$1"
+R=$FAKE_ROOT
+printf 'setprop:%s=%s\n' "$1" "$2" >> "$R/setprop.log"
+OLD=""
+[ -f "$R/props/$1" ] && OLD=$(cat "$R/props/$1")
+printf '%s' "$2" > "$R/props/$1"
+[ "$1" = "vendor.usb.config" ] || exit 0
+# Persist sync simulation OFF by default (vendor.usb.config is event-driven, not synced).
+if [ "$OLD" = "$2" ] && [ "$(cat "$R/same_value_trigger" 2>/dev/null || echo 1)" != "1" ]; then
+    exit 0
+fi
+# Trigger usbd after SIM_HAL_DELAY_CS (default 20cs = 0.2s); 0 = async but near-immediate
+DELAY=$(cat "$R/hal_delay" 2>/dev/null || echo 20)
+VT=$(cat "$R/vtime" 2>/dev/null || echo 0)
+DUE=$((VT + DELAY))
+# Determine usbd mask from persist.sys.usb.config (usbd_main.c):
+PERSIST=$(cat "$R/props/persist.sys.usb.config" 2>/dev/null)
+if [ "$PERSIST" = "adb" ]; then USBD_MASK=1; else USBD_MASK=4; fi
+
+# If current USBD_EFFECTIVE action is a base action, it reads vendor.usb.config.
+N=$(cat "$R/req_seq" 2>/dev/null || echo 0); N=$((N + 1)); echo "$N" > "$R/req_seq"
+echo "$N" > "$R/latest_req"
+if [ "$USBD_MASK" = "1" ]; then
+    # param_2 == 1: HAL reads effective vendor config (vendor non-empty else persist.vendor)
+    EFF_V="$2"
+    if [ -z "$EFF_V" ]; then EFF_V=$(cat "$R/props/persist.vendor.usb.config" 2>/dev/null); fi
+    case "$EFF_V" in
+        ""|adb) TARGET="base_adb" ;;
+        mass_storage) TARGET="mass_storage" ;;
+        mtp) TARGET="mtp" ;;
+        *) TARGET="base_adb" ;;
+    esac
+else
+    # param_2 == 4: ignores vendor.usb.config and links pure MTP (no ADB)
+    TARGET="mtp"
+fi
+mkdir -p "$R/queue"
+printf '%s:%s:%s\n' "$DUE" "$TARGET" "$N" > "$R/queue/$DUE.$N"
+# Kick hal_step immediately in case DUE <= now
+hal_step "$R"
+exit 0
 SHIM
-# svc stub for HAL tests is provided by $WORK/test-bin/svc above; keep PATH with halbin first for getprop/setprop.
+
+cat > "$WORK/halbin/svc" <<'SHIM'
+#!/bin/sh
+R=$FAKE_ROOT
+N=$(cat "$R/svc_count" 2>/dev/null || echo 0)
+echo "$((N + 1))" > "$R/svc_count"
+exit 0
+SHIM
+
+cat > "$WORK/halbin/setsid" <<'SHIM'
+#!/bin/sh
+exec "$@"
+SHIM
+
 chmod +x "$WORK/halbin/"*
 
 setup_hal_tree() {
     R="$WORK/$1"
     make_tree "$R" no
-    mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" "$R/usb_gadget/g1/functions/ffs.mtp" "$R/usb_gadget/g1/functions/ffs.ptp"
+    add_lun "$R" 0 ""
+    mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" "$R/usb_gadget/g1/functions/ffs.mtp" "$R/usb_gadget/g1/functions/ffs.ptp" \
+             "$R/queue" "$R/overrides" "$R/props"
     printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
-    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
-    export FAKE_ROOT="$R" FAKE_HAL_PROPS="$R/props"
-    mkdir -p "$FAKE_HAL_PROPS"
-    : > "$R/hal_marker"
-    printf '2' > "$R/prop_sys.usb.configfs"
-    printf '%s' "$2" > "$FAKE_HAL_PROPS/vendor.usb.config"
+    printf '0x18d1' > "$R/usb_gadget/g1/idVendor"
+    printf '0x4e11' > "$R/usb_gadget/g1/idProduct"
+    printf 'fake-udc' > "$R/usb_gadget/g1/configs/b.1/.keep" 2>/dev/null || true
+    rm -f "$R/usb_gadget/g1/configs/b.1/.keep"
+    ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function0"
+    printf 'configured' > "$R/class/udc/fake-udc/state"
+    export FAKE_ROOT="$R"
+    printf '2' > "$R/props/sys.usb.configfs"
+    printf 'adb' > "$R/props/persist.sys.usb.config"
+    printf 'adb' > "$R/props/sys.usb.config"
+    printf 'adb' > "$R/props/sys.usb.state"
+    printf '' > "$R/props/vendor.usb.config"
+    printf '' > "$R/props/persist.vendor.usb.config"
+    printf '0' > "$R/vtime"
+    printf '0.00 0.00\n' > "$R/uptime"
+    export ISO_UPTIME_FILE="$R/uptime"
+    printf '0' > "$R/hal_calls"
+    printf '0' > "$R/disconnects"
+    printf '0' > "$R/svc_count"
+    printf '1' > "$R/hal_delay"
+    printf '1' > "$R/same_value_trigger"
+    printf '1' > "$R/host_enumerates"
+    printf '1' > "$R/host_attached"
+    : > "$R/setprop.log"
 }
 
-# Case H1: user baseline is MTP before enabling -> enable loads ISO via HAL, disable restores MTP
-setup_hal_tree hal-mtp "mtp"
-ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
-ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function1"
-mk_on "$R" "$WORK/hal-on.sh"
-mk_off "$R" "$WORK/hal-off.sh"
+export PATH="$WORK/halbin:$PATH"
+
+mk_hal_on() { mk_on "$1" "$2"; }
+mk_hal_off() { mk_off "$1" "$2"; }
+
+hal_reset_metrics() {
+    printf '0' > "$R/hal_calls"
+    printf '0' > "$R/disconnects"
+    printf '0' > "$R/svc_count"
+    : > "$R/setprop.log"
+}
+
+hal_ms_prop_writes() { grep -c 'setprop:vendor.usb.config=mass_storage' "$R/setprop.log" || true; }
+hal_empty_prop_writes() { grep -c "setprop:vendor.usb.config=''" "$R/setprop.log" || true; }
+# setprop writes $2 without quotes in log, count empty value lines:
+hal_clear_prop_writes() { grep -c '^setprop:vendor.usb.config=$' "$R/setprop.log" || true; }
+
 H_ISO=$(mkbacking hal.iso)
-OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "HAL 开启共享返回 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "HAL 开启后 PID 由系统置为 0x9015" "0x9015" "$(cat "$R/usb_gadget/g1/idProduct")"
-check "HAL 使用 function0/function2 官方命名而非 f1/f2" "no" "$([ -L "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
-check "HAL 开启期间 serialnumber 未被脚本覆写" "ORIG_SERIAL" "$([ -f "$R/usb_gadget/g1/strings/0x409/serialnumber" ] && cat "$R/usb_gadget/g1/strings/0x409/serialnumber" || true)"
-check "HAL 开启期间 ISO 已写入 LUN" "$H_ISO" "$(cat "$(LUN_DIR "$R" 0)/file")"
-echo "" > "$(LUN_DIR "$R" 0)/file"
-OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-off.sh" 2>&1)
-check "HAL 关闭恢复用户开启前的 MTP 模式" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "HAL 关闭后 PID 恢复为 MTP 的 0xff48" "0xff48" "$(cat "$R/usb_gadget/g1/idProduct")"
-check "HAL 关闭后 ffs.mtp 链接存在" "yes" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'ffs.mtp' | sed 's/1$/yes/;s/0$/no/')"
-check "HAL 关闭后 mass_storage 链接已移除" "no" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -q 'mass_storage' && echo yes || echo no)"
 
-# Case H2: charging (ADB-only) baseline -> restored to charging, NOT MTP
-setup_hal_tree hal-chg ""
+# ---------- H01/H02：charging 开启 1 次 HAL 切换、关闭 1 次 HAL 切换、svc=0 ----------
+setup_hal_tree hal-h01
+mk_hal_on "$R" "$WORK/hal-on.sh"
+mk_hal_off "$R" "$WORK/hal-off.sh"
+OUT=$(sh "$WORK/hal-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H01 HAL 充电基线开启 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H01 开启仅写 1 次 mass_storage" "1" "$(hal_ms_prop_writes)"
+check "H01 开启仅发生 1 次 HAL 调用" "1" "$(cat "$R/hal_calls")"
+check "H01 开启仅发生 1 次断连" "1" "$(cat "$R/disconnects")"
+check "H01 开启未调用 svc" "0" "$(cat "$R/svc_count")"
+check "H01 开启后脚本未覆盖 serialnumber" "ORIG_SERIAL" "$(cat "$R/usb_gadget/g1/strings/0x409/serialnumber")"
+check "H01 开启后无身份快照文件" "no" "$([ -f "$R/tmp/.isodroid_usb_state_g1" ] && echo yes || echo no)"
+check "H01 LUN 已装载镜像" "$H_ISO" "$(cat "$(LUN_DIR "$R" 0)/file")"
+
+echo "" > "$(LUN_DIR "$R" 0)/file"
+hal_reset_metrics
+OUT=$(sh "$WORK/hal-off.sh" 2>&1)
+check "H02 HAL 关闭返回 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H02 关闭仅写 1 次空厂商属性" "1" "$(hal_clear_prop_writes)"
+check "H02 关闭仅发生 1 次 HAL 调用" "1" "$(cat "$R/hal_calls")"
+check "H02 关闭仅发生 1 次断连" "1" "$(cat "$R/disconnects")"
+check "H02 关闭未调用 svc" "0" "$(cat "$R/svc_count")"
+check "H02 关闭后 PID 为 HAL 设置的 0x4e11" "0x4e11" "$(cat "$R/usb_gadget/g1/idProduct")"
+check "H02 关闭后 ADB 链接存在" "yes" "$([ -L "$R/usb_gadget/g1/configs/b.1/function0" ] && echo yes || echo no)"
+
+# ---------- 幂等开启（相同镜像）与不同镜像拒绝（H14/H24） ----------
+OUT=$(sh "$WORK/hal-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+hal_reset_metrics
+OUT=$(sh "$WORK/hal-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H14 相同镜像重复开启幂等 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H14 幂等开启 0 次 HAL 调用、0 次属性写入" "0/0" "$(cat "$R/hal_calls")/$(wc -l < "$R/setprop.log" | tr -d ' ')"
+OTHER_ISO=$(mkbacking other.iso)
+OUT=$(sh "$WORK/hal-on.sh" 1 "" "" "" 1 "$(tuple "$OTHER_ISO" other.iso 1 1)" 2>&1)
+check "H24 共享 A 时请求开启 B 拒绝假幂等" "Error: USB sharing is already active with different media" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H24 不同镜像拒绝时未改拓扑" "0" "$(cat "$R/hal_calls")"
+# restore off for next test
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(sh "$WORK/hal-off.sh" 2>&1)
+
+# ---------- H03/H04：usbd/HAL 延迟 4.2s 收敛也不触发 svc 或第二轮重发 ----------
+setup_hal_tree hal-slow
+printf '420' > "$R/hal_delay"
+mk_hal_on "$R" "$WORK/hal-slow-on.sh"
+OUT=$(sh "$WORK/hal-slow-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H04 HAL 4.2 秒后收敛仍开启 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H04 延迟收敛不补 svc" "0" "$(cat "$R/svc_count")"
+check "H04 延迟收敛仅写 1 次属性、1 次 HAL 调用" "1/1" "$(hal_ms_prop_writes)/$(cat "$R/hal_calls")"
+
+# ---------- H15：主机未连接/不枚举时返回 Success:waiting-host 且不反复绑定 ----------
+setup_hal_tree hal-nohost
+printf '0' > "$R/host_enumerates"
+mk_hal_on "$R" "$WORK/hal-nohost-on.sh"
+OUT=$(sh "$WORK/hal-nohost-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H15 主机未枚举时返回 Success:waiting-host" "Success:waiting-host" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H15 仅 1 次 HAL 调用，不反复补绑" "1" "$(cat "$R/hal_calls")"
+
+# ---------- H22：vendor.usb.config='adb' 且基础拓扑正常 -> 幂等关闭 0 次切换 ----------
+setup_hal_tree hal-adb-off
+printf 'adb' > "$R/props/vendor.usb.config"
+mk_hal_off "$R" "$WORK/hal-adb-off.sh"
+OUT=$(sh "$WORK/hal-adb-off.sh" 2>&1)
+check "H22 vendor=adb 基础拓扑关闭幂等 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H22 幂等关闭 0 次 HAL 调用、0 次属性写入" "0/0" "$(cat "$R/hal_calls")/$(wc -l < "$R/setprop.log" | tr -d ' ')"
+
+# ---------- H21：vendor 为空但 persist.vendor 为特殊组合 -> 拒绝开启且零拓扑副作用 ----------
+setup_hal_tree hal-persist-special
+printf 'diag,adb' > "$R/props/persist.vendor.usb.config"
+mk_hal_on "$R" "$WORK/hal-ps-on.sh"
+OUT=$(sh "$WORK/hal-ps-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H21 persist.vendor 特殊组合拒绝开启" "Error: Unsupported vendor USB composition override" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H21 拒绝时未写属性、未调 HAL、未装载 LUN" "0/0/no" "$(wc -l < "$R/setprop.log" | tr -d ' ')/$(cat "$R/hal_calls")/$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
+
+# ---------- 不支持基线零副作用拒绝（MTP 链接 / persist.sys.usb.config 非 adb） ----------
+setup_hal_tree hal-mtp-base
+rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
+mk_hal_on "$R" "$WORK/hal-mtp-base-on.sh"
+OUT=$(sh "$WORK/hal-mtp-base-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "HAL 开启预检拒绝 MTP 运行基线" "Error: Switch USB mode to charging in system settings before enabling sharing" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "HAL 拒绝 MTP 基线时零副作用（未调 HAL、未装 LUN）" "0/no" "$(cat "$R/hal_calls")/$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
+
+setup_hal_tree hal-no-adb-prop
+printf 'none' > "$R/props/persist.sys.usb.config"
+mk_hal_on "$R" "$WORK/hal-noadb-on.sh"
+OUT=$(sh "$WORK/hal-noadb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "HAL 拒绝 persist.sys.usb.config!=adb" "Error: Unsupported USB baseline (use charging mode with USB debugging enabled)" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# ---------- H11/H12：关闭恢复态核验拒绝 FF48 只有 ADB、拒绝无 ADB 链接 / 未绑定 UDC ----------
+setup_hal_tree hal-bad-pid
+mk_hal_off "$R" "$WORK/hal-badp-off.sh"
+# vendor 已为空，PID=0xff48 却只有 ADB：idempotent 判据和轮询判据都必须拒绝
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+printf '0xff48' > "$R/usb_gadget/g1/idProduct"
+OUT=$(sh "$WORK/hal-badp-off.sh" 2>&1)
+check "H11 PID=ff48 只有 ADB 时禁止判充电恢复成功" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# H12：UDC 绑定但没有 ADB 链接（链接为空目录）时禁止判充电正常（外部手工写入假就绪状态，USB 属性轮询超时后最终核验仍拒绝）
+setup_hal_tree hal-no-adb-link
+mk_hal_off "$R" "$WORK/hal-noadb-link-off.sh"
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+# Physical topology currently has mass_storage and is missing ADB; HAL delay is 25s (beyond 10s budget)
+# so vendor clear enqueues a rebuild that does not land before deadline -> must NOT report Success.
+rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function2"
+printf '0x9015' > "$R/usb_gadget/g1/idProduct"
+printf '2500' > "$R/hal_delay"
+OUT=$(sh "$WORK/hal-noadb-link-off.sh" 2>&1)
+check "H12 链接未解除且超 deadline 时禁止判恢复成功" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+setup_hal_tree hal-bound-empty
+mk_hal_off "$R" "$WORK/hal-bound-empty-off.sh"
+rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+OUT=$(sh "$WORK/hal-bound-empty-off.sh" 2>&1)
+check "H12b UDC 已绑定但链接为空时禁止判充电正常" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# ---------- H23：非 0x9015 的合法共享组合（自定义 PID 0xabcd）只要拓扑正确即可成功 ----------
+setup_hal_tree hal-custom-pid
+printf '0xabcd' > "$R/share_pid"
+mk_hal_on "$R" "$WORK/hal-cpid-on.sh"
+OUT=$(sh "$WORK/hal-cpid-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H23 非 9015 合法共享 PID 拓扑正确可开启" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+
+# ---------- H20：同值 setprop 不触发新 usbd 时脚本不反复重写、不死等 ----------
+setup_hal_tree hal-same-no-trigger
+printf '0' > "$R/same_value_trigger"
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+# No mass_storage link: a stale request must not receive any new backing.
+mk_hal_on "$R" "$WORK/hal-h20-on.sh"
+OUT=$(sh "$WORK/hal-h20-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H20 属性已设但拓扑未收敛时不重写 mass_storage（0 次写入）" "0" "$(hal_ms_prop_writes)"
+check "H20 属性已设但非本请求所有权时不擅自清空他人属性" "0" "$(hal_clear_prop_writes)"
+check "H20 有限时间内退出未调用 svc" "0" "$(cat "$R/svc_count")"
+check "H20 旧属性无链接时不预装介质" "no" "$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
+
+# ---------- H19/H26：回滚期间厂商属性被外部改写为特殊组合时不覆盖外部修改 ----------
+setup_hal_tree hal-rollback-external
+printf '2000' > "$R/hal_delay"
+# Schedule external change of vendor.usb.config to diag,adb at 300cs (during enable window) so rollback sees non-owned override
+mkdir -p "$R/overrides"
+cat > "$R/overrides/300" <<EOF
+printf 'diag,adb' > "$R/props/vendor.usb.config"
+EOF
+mk_hal_on "$R" "$WORK/hal-h26-on.sh"
+OUT=$(sh "$WORK/hal-h26-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "H26 回滚期间外部改写厂商属性时脚本不覆盖" "diag,adb" "$(cat "$R/props/vendor.usb.config")"
+contains "H26 记录失去厂商组合所有权的原因" "skipped=override_changed" "$OUT"
+
+# 已观测到外部接管，即使随后又出现相同属性，也不能撤销新请求。
+setup_hal_tree hal-override-returns
+printf '2000' > "$R/hal_delay"
+echo "printf 'diag,adb' > '$R/props/vendor.usb.config'" > "$R/overrides/20"
+echo "printf 'mass_storage' > '$R/props/vendor.usb.config'" > "$R/overrides/40"
+mk_hal_on "$R" "$WORK/hal-override-returns.sh"
+OUT=$(sh "$WORK/hal-override-returns.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+RC=$?
+"$WORK/halbin/sleep" 0.40
+check "外部接管后又改回同值，旧操作退出且不再清属性" "1/0/mass_storage" "$RC/$(hal_clear_prop_writes)/$(cat "$R/props/vendor.usb.config")"
+
+# ---------- 正常开启失败后回滚：厂商组合创建失败回退 ADB，开启收敛超时后撤销属性并清 LUN ----------
+setup_hal_tree hal-rollback-clean
+printf '1' > "$R/sim_comp_fail"
+printf '300' > "$R/hal_delay"  # 3s to run, takes effect at 3s (fallback to base_adb without mass_storage)
+mk_hal_on "$R" "$WORK/hal-rb-on.sh"
+OUT=$(sh "$WORK/hal-rb-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "开启收敛失败返回明确错误" "Error: Could not enable USB sharing through vendor USB HAL" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "开启失败回滚后厂商属性已清空" "" "$(cat "$R/props/vendor.usb.config")"
+B_AFTER=$(cat "$(LUN_DIR "$R" 0)/file" 2>/dev/null)
+MS_LEFT=$(ls -l "$R/usb_gadget/g1/configs/b.1/" 2>/dev/null | grep -c 'mass_storage' || true)
+ADB_LEFT=$(ls -l "$R/usb_gadget/g1/configs/b.1/" 2>/dev/null | grep -c 'ffs.adb' || true)
+UDC_RB=$(cat "$R/usb_gadget/g1/UDC")
+check "开启失败回滚后共享链接消失、ADB 恢复、UDC 已绑定、LUN 已清空" "0/0/1/fake-udc/no" "$(cat "$R/svc_count")/$MS_LEFT/$ADB_LEFT/$UDC_RB/$([ -n "$B_AFTER" ] && echo yes || echo no)"
+
+# ---------- recover 模式：属性已是 base 但链接残留时，受控属性切换让 HAL 拆链，且闭环成功 ----------
+setup_hal_tree hal-recover-stuck
+# Stuck state: property "" but mass_storage link present and UDC bound, no media
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function2"
+printf '0x9015' > "$R/usb_gadget/g1/idProduct"
+mk_hal_off "$R" "$WORK/hal-rec-on.sh"
+# Normal close (no recover arg) on "" property -> only waits (0 property writes), times out with Error:
+OUT=$(sh "$WORK/hal-rec-on.sh" normal 2>&1)
+check "常规关闭对纯链接残留不盲目重写属性、返回失败" "Error: USB mode did not restore cleanly" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "常规关闭 0 次属性写入、0 次 svc" "0/0" "$(wc -l < "$R/setprop.log" | tr -d ' ')/$(cat "$R/svc_count")"
+# Explicit recover arg -> triggers one vendor base toggle -> HAL cleans link -> Success
+hal_reset_metrics
+OUT=$(sh "$WORK/hal-rec-on.sh" recover 2>&1)
+check "受控恢复触发一次有效切换并成功恢复" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "受控恢复后链接已清除且无残留介质" "0/no" "$([ -L "$R/usb_gadget/g1/configs/b.1/function2" ] && echo 1 || echo 0)/$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
+check "受控恢复只调用 0 次 svc、仅 1 次 HAL" "0/1" "$(cat "$R/svc_count")/$(cat "$R/hal_calls")"
+
+# ---------- 只读快照附加字段验证 ----------
+setup_hal_tree hal-read-snap
+mk_read "$R" "$WORK/hal-read.sh"
+OUT=$(sh "$WORK/hal-read.sh" 2>&1)
+check "只读快照末尾 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+TOTAL_LINES=$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')
+check "只读快照 halManaged=1" "1" "$(printf '%s\n' "$OUT" | sed -n "$((TOTAL_LINES - 5))p")"
+check "只读快照 vidPid 为 0x18d1:0x4e11" "0x18d1:0x4e11" "$(printf '%s\n' "$OUT" | sed -n "$((TOTAL_LINES - 2))p")"
+printf 'none' > "$R/usb_gadget/g1/UDC"
+mkdir -p "$R/usb_gadget/g1/functions/gsi.rndis"
+ln -s "../../functions/gsi.rndis" "$R/usb_gadget/g1/configs/b.1/function1"
+OUT=$(sh "$WORK/hal-read.sh" 2>&1)
+check "UDC=none 不是绑定，额外功能必须可见" "0/1" "$(printf '%s\n' "$OUT" | sed -n '2p')/$(printf '%s\n' "$OUT" | tail -n2 | head -n1)"
+mk_hal_off "$R" "$WORK/hal-foreign-off.sh"
+OUT=$(sh "$WORK/hal-foreign-off.sh" recover 2>&1)
+check "显式恢复不覆盖外部 RNDIS 组合" "0" "$(wc -l < "$R/setprop.log" | tr -d ' ')"
+
+# ---------- 锁：活锁进程存活时不接管（H29） ----------
+setup_hal_tree hal-live-lock
+mkdir -p "$R/tmp/.isodroid_usb.lock"
+/usr/bin/sleep 300 >/dev/null 2>&1 &
+LOCK_PID=$!
+# Use gadget_common's own usb_proc_start_id to format owner metadata identically
+START_ID=$(ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh" | sh -c 'source /dev/stdin 2>/dev/null || . /dev/stdin' 2>/dev/null; echo ok >/dev/null)
+START_ID=$(sh -c ". <(cat '$SRC_DIR/gadget_common.sh' | sed 's#/data/local/tmp#$R/tmp#g'); usb_proc_start_id $LOCK_PID" 2>/dev/null || awk '{print $22}' "/proc/$LOCK_PID/stat")
+printf 'PID=%s\nSTART=%s\nOP=test\nAT=0\nTOKEN=owner:1\n' "$LOCK_PID" "$START_ID" > "$R/tmp/.isodroid_usb.lock/owner"
+mk_hal_off "$R" "$WORK/hal-lock-off.sh"
+OUT=$(sh "$WORK/hal-lock-off.sh" 2>&1)
+check "H29 持锁进程存活时拒绝并发写（即使锁龄过期）" "Error: Another USB operation is still in progress" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "H29 活锁未被第二进程删除" "yes" "$([ -d "$R/tmp/.isodroid_usb.lock" ] && echo yes || echo no)"
+kill "$LOCK_PID" 2>/dev/null || true
+wait "$LOCK_PID" 2>/dev/null || true
+
+# 陈旧锁（进程已退出）允许回收并继续：
+sleep 0.05 >/dev/null 2>&1 &
+DEAD_PID=$!
+wait "$DEAD_PID" 2>/dev/null || true
+printf 'PID=%s\nSTART=999999999\nOP=dead\nAT=0\nTOKEN=owner:dead\n' "$DEAD_PID" > "$R/tmp/.isodroid_usb.lock/owner"
+printf '' > "$R/props/vendor.usb.config"
 ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function0"
-printf '0x4e11' > "$R/usb_gadget/g1/idProduct"
-mk_on "$R" "$WORK/hal-on2.sh"
-mk_off "$R" "$WORK/hal-off2.sh"
-OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-on2.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
-check "仅充电态开启共享成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-echo "" > "$(LUN_DIR "$R" 0)/file"
-export FAKE_SVC_COUNT_FILE="$R/svc_count"
-printf '0' > "$FAKE_SVC_COUNT_FILE"
-OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-off2.sh" 2>&1)
-unset FAKE_SVC_COUNT_FILE
-check "仅充电态关闭恢复成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "关闭后不擅自进入 MTP，保持仅充电 PID 0x4e11" "0x4e11" "$(cat "$R/usb_gadget/g1/idProduct")"
-check "关闭后不添加 mtp 链接" "0" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'ffs.mtp')"
-check "HAL 仅充电基线恢复未额外调用 svc（避免二次重枚举）" "0" "$(cat "$R/svc_count")"
+OUT=$(sh "$WORK/hal-lock-off.sh" 2>&1)
+check "陈旧死锁可被回收且操作正常完成" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
 
-# Case H3: PTP baseline -> restored to PTP
-setup_hal_tree hal-ptp ""
-ln -s "../../functions/ffs.ptp" "$R/usb_gadget/g1/configs/b.1/function0"
-ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function1"
-printf '0xff18' > "$R/usb_gadget/g1/idProduct"
-mk_on "$R" "$WORK/hal-on3.sh"
-mk_off "$R" "$WORK/hal-off3.sh"
-OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-on3.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+# ---------- 时钟小数 .08/.09 解析正确（H30） ----------
+# Use ISO_UPTIME_FILE override pointed at fake file to test leading-zero parsing without shell arithmetic octal issues.
+printf '12345.09 456.78\n' > "$R/fake_uptime"
+common_test=$(ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh")
+UP=$(ISO_UPTIME_FILE="$R/fake_uptime" sh -c "$common_test
+usb_now_cs")
+check "H30 /proc/uptime 小数 .09 解析为厘秒整数 1234509" "1234509" "$UP"
+printf '12345.08 456.78\n' > "$R/fake_uptime"
+UP2=$(ISO_UPTIME_FILE="$R/fake_uptime" sh -c "$common_test
+usb_now_cs")
+check "H30 /proc/uptime 小数 .08 解析为厘秒整数 1234508" "1234508" "$UP2"
+
+# ---------- N11/R07：预装或提交前外部介入时，绝不清理非本次安装槽位 ----------
+setup_hal_tree hal-rb-slots
+printf '7' > "$R/props/max_devices_hint"
+mkdir -p "$R/usb_gadget/g1/functions/mass_storage.0/lun.1"
+printf '/other/slot1.iso' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.1/file"
+printf '1' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.1/ro"
+printf '0' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.1/cdrom"
+mk_hal_on "$R" "$WORK/hal-slots-on.sh"
+ISO_SLOT=$(mkbacking slot.iso)
+OUT=$(sh "$WORK/hal-slots-on.sh" 8 "" "" "" 1 "$(tuple "$ISO_SLOT" slot.iso 1 1)" 2>&1)
+check "非本次槽位有残留介质时拒绝启动且不修改拓扑" "yes/0" "$([ -n "$(cat "$R/usb_gadget/g1/functions/mass_storage.0/lun.1/file")" ] && echo yes || echo no)/$(cat "$R/hal_calls")"
+
+# N11：只在第 0 槽位装好后注入外部介质。断言真正经过了预装和清理，而非提前退出。
+setup_hal_tree hal-n11
+for idx in {1..7}; do add_lun "$R" "$idx" ""; done
+mkdir -p "$R/n11bin"
+cat > "$R/n11bin/cat" <<'SHIM'
+#!/bin/sh
+F="$FAKE_ROOT/usb_gadget/g1/functions/mass_storage.0"
+if [ "$1" = "$F/lun.5/file" ] && [ -s "$F/lun.0/file" ] && [ ! -f "$FAKE_ROOT/injected" ]; then
+    /bin/cat "$F/lun.0/file" > "$FAKE_ROOT/injected"
+    printf '/external/other.iso' > "$F/lun.5/file"
+fi
+exec /bin/cat "$@"
+SHIM
+chmod +x "$R/n11bin/cat"
+mk_hal_on "$R" "$WORK/hal-n11-on.sh"
+OUT=$(PATH="$R/n11bin:$PATH" sh "$WORK/hal-n11-on.sh" 8 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "N11 外部介质在预装成功后注入" "$H_ISO" "$(cat "$R/injected")"
+check "N11 提交前发现外部介质，中止且不改拓扑" "1/0" "$(printf '%s\n' "$OUT" | grep -c '^Error: LUN 5 still holds media')/$(hal_ms_prop_writes)"
+check "N11 只清本次第 0 槽，保留外部第 5 槽" "|/external/other.iso" "$(cat "$(LUN_DIR "$R" 0)/file")|$(cat "$(LUN_DIR "$R" 5)/file")"
+
+# 在提交前读取已写好的槽位时切换 backing；不得把替换进来的镜像发布或弹出。
+setup_hal_tree hal-precommit-replaced
+mkdir -p "$R/replacebin"
+cat > "$R/replacebin/cat" <<'SHIM'
+#!/bin/sh
+F="$FAKE_ROOT/usb_gadget/g1/functions/mass_storage.0/lun.0/file"
+if [ "$1" = "$F" ] && [ -s "$F" ]; then printf '/external/b.iso' > "$F"; fi
+exec /bin/cat "$@"
+SHIM
+chmod +x "$R/replacebin/cat"
+mk_hal_on "$R" "$WORK/hal-precommit-replaced.sh"
+OUT=$(PATH="$R/replacebin:$PATH" sh "$WORK/hal-precommit-replaced.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "预装后同槽换片：拒绝发布且不清新介质" "1|0|/external/b.iso" "$?|$(hal_ms_prop_writes)|$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# 在开启窗口结束前 0.2 秒才完成绑定，尚未满足稳定窗口，不能强拆已发布的可写盘。
+setup_hal_tree hal-late-rw
+printf '480' > "$R/hal_delay"
+mk_hal_on "$R" "$WORK/hal-late-rw.sh"
+OUT=$(sh "$WORK/hal-late-rw.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" late.img 0 0)" 2>&1)
+check "可写盘已发布时提示安全弹出，不自动断开" "1|1|0|$H_ISO" "$?|$(hal_ms_prop_writes)|$(hal_clear_prop_writes)|$(cat "$(LUN_DIR "$R" 0)/file")"
+
+setup_hal_tree hal-ro-flipped
+echo "printf '1' > '$(LUN_DIR "$R" 0)/ro'" > "$R/overrides/20"
+mk_hal_on "$R" "$WORK/hal-ro-flipped.sh"
+OUT=$(sh "$WORK/hal-ro-flipped.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" late.img 0 0)" 2>&1)
+RC=$?
+check "已发布可写盘被改成只读，不自动断开或清空" "1|1|0|1|$H_ISO" "$RC|$(hal_ms_prop_writes)|$(hal_clear_prop_writes)|$(cat "$(LUN_DIR "$R" 0)/ro")|$(cat "$(LUN_DIR "$R" 0)/file")"
+contains "写保护变动提示先弹出" "kept_media=writable_or_unknown" "$OUT"
+
+setup_hal_tree hal-rollback-no-udc
+printf '1' > "$R/sim_comp_fail"
+echo "printf '1000' > '$R/hal_delay'" > "$R/overrides/100"
+mk_hal_on "$R" "$WORK/hal-rollback-no-udc.sh"
+OUT=$(sh "$WORK/hal-rollback-no-udc.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "共享链接已消失但 UDC 未重绑，保留介质" "1|$H_ISO" "$(hal_clear_prop_writes)|$(cat "$(LUN_DIR "$R" 0)/file")"
+contains "回滚未稳定不能谎报共享链接仍在" "kept_media=base_topology_not_stable" "$OUT"
+
+# 同槽被外部替换后，回滚不能按索引清掉新介质。
+setup_hal_tree hal-same-slot
+printf '1' > "$R/sim_comp_fail"
+cat > "$R/overrides/100" <<EOF
+printf '/external/new.iso' > "$(LUN_DIR "$R" 0)/file"
+EOF
+mk_hal_on "$R" "$WORK/hal-replaced.sh"
+OUT=$(sh "$WORK/hal-replaced.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "同槽替换：已提交并撤销覆盖且不弹掉新镜像" "1/1//external/new.iso" "$(hal_ms_prop_writes)/$(hal_clear_prop_writes)/$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# 空属性和 mass_storage 残留覆盖两种恢复路径都不得覆盖系统模式。
+for VC in "" mass_storage; do
+    setup_hal_tree "hal-recover-mtp-$VC"
+    printf '%s' "$VC" > "$R/props/vendor.usb.config"
+    ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function1"
+    mk_hal_off "$R" "$WORK/hal-mtp-off.sh"
+    OUT=$(sh "$WORK/hal-mtp-off.sh" recover 2>&1)
+    check "恢复遇到 MTP 不得写属性 (vendor=$VC)" "0" "$(wc -l < "$R/setprop.log" | tr -d ' ')"
+done
+setup_hal_tree hal-no-debug-recover
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+printf 'none' > "$R/props/persist.sys.usb.config"
+mk_hal_off "$R" "$WORK/hal-no-debug-off.sh"
+OUT=$(sh "$WORK/hal-no-debug-off.sh" recover 2>&1)
+check "恢复前 USB 调试已关闭，不得清属性触发纯 MTP" "0" "$(wc -l < "$R/setprop.log" | tr -d ' ')"
+
+# ---------- N04/R07：真实开启失败回滚：LUN 仍有预装介质时也能在 0.8s 恢复后快速清槽位（不等满窗口） ----------
+setup_hal_tree hal-real-rollback
+for idx in {1..7}; do add_lun "$R" "$idx" ""; done
+# 1200cs 总预算：第 699cs 取消过期请求，700cs 触发回滚，模拟 0.8s 后恢复。
+cat > "$R/overrides/699" <<EOF
+rm -f "$R/queue"/*
+printf '80' > "$R/hal_delay"
+echo "" > "$R/usb_gadget/g1/UDC"
+EOF
+mk_hal_on "$R" "$WORK/hal-rr-on.sh"
+printf '1050' > "$R/hal_delay"
+OUT=$(ISO_USB_BUDGET_CS=1200 sh "$WORK/hal-rr-on.sh" 8 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+RC_RR=$?
+# Inspect rollback phase timestamps from virtual clock and stderr log:
+VT_END=$(cat "$R/vtime")
+# Final LUN 0 must be empty and slot 1 untouched (empty), PID restored to charging PID:
+check "N04 开启超时回滚后脚本退出非零且报 Error" "1/Error: Could not enable USB sharing through vendor USB HAL" "$RC_RR/$(printf '%s\n' "$OUT" | tail -n1)"
+check "N04 回滚后本次预装的槽位0介质已清空" "empty" "$([ -z "$(cat "$(LUN_DIR "$R" 0)/file")" ] && echo empty || echo nonempty)"
+check "N04 回滚最终基础拓扑恢复（PID=0x4e11 且无 mass_storage 链接）" "0x4e11/no" "$(cat "$R/usb_gadget/g1/idProduct")/$([ -n "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep mass_storage || true)" ] && echo yes || echo no)"
+check "N04 恢复后稳定 0.2s 才完成且未耗尽窗口" "yes" "$([ "$VT_END" -ge 800 ] && [ "$VT_END" -lt 1100 ] && echo yes || echo no)"
+
+# ---------- R10：锁 owner 元数据发布失败时不执行 USB 操作、不留永久锁 ----------
+setup_hal_tree hal-lock-pub-fail
+# Simulate mv failure by making lock dir read-only via fake mv shim on PATH
+mkdir -p "$R/fakebin"
+cat > "$R/fakebin/mv" <<'SHIM'
+#!/bin/sh
+case "$3" in */.isodroid_usb.lock/owner) exit 1 ;; esac
+exec /bin/mv "$@"
+SHIM
+chmod +x "$R/fakebin/mv"
+printf '' > "$R/props/vendor.usb.config"
+mk_hal_off "$R" "$WORK/hal-lockfail-off.sh"
+OUT=$(PATH="$R/fakebin:$PATH" sh "$WORK/hal-lockfail-off.sh" 2>&1)
+check "R10 owner 发布失败时拒绝执行并返回明确错误" "Error: Another USB operation is still in progress" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "R10 失败后未遗留锁目录、未产生拓扑写入" "no/0" "$([ -d "$R/tmp/.isodroid_usb.lock" ] && echo yes || echo no)/$(cat "$R/hal_calls")"
+
+# ---------- N13/R08：/proc/uptime 不可读时立即 exit 1（绝非被 timeout 杀的 124），0 次属性写入 ----------
+setup_hal_tree hal-bad-clock
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+mk_hal_off "$R" "$WORK/hal-badclock-off.sh"
+OUT=$(ISO_UPTIME_FILE="$R/nonexistent_uptime_file" timeout 20 sh "$WORK/hal-badclock-off.sh" 2>&1)
+RC_CLOCK=$?
+check "N13 时钟读取失败精确退出码为 1（非 0 非 124 超时杀死）" "1" "$RC_CLOCK"
+check "N13 错误信息包含 Monotonic clock unavailable" "yes" "$(printf '%s' "$OUT" | grep -q 'Monotonic clock unavailable' && echo yes || echo no)"
+check "N13 时钟失败后 USB 属性写入次数为 0" "0" "$(wc -l < "$R/setprop.log" | tr -d ' ')"
+
+# ---------- N02：准备阶段已耗尽预算时绝不提交 mass_storage 属性 ----------
+setup_hal_tree hal-no-budget
+mk_hal_on "$R" "$WORK/hal-nobudget-on.sh"
+mk_hal_off "$R" "$WORK/hal-invalid-off.sh"
+OUT=$(ISO_USB_BUDGET_CS=bad sh "$WORK/hal-nobudget-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "HAL 开启拒绝非数字预算" "1|Error: Invalid USB budget" "$?|$OUT"
+OUT=$(sh "$WORK/hal-invalid-off.sh" recover 08 2>&1)
+check "HAL 恢复拒绝可能被当作八进制的预算" "1|Error: Invalid USB budget" "$?|$OUT"
+OUT=$(ISO_USB_BUDGET_CS=0 sh "$WORK/hal-nobudget-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "HAL 零预算在预装前退出" "1|Error: Invalid USB budget" "$?|$OUT"
+check "HAL 零预算未触碰 LUN" "no" "$([ -e "$(LUN_DIR "$R" 0)/removable" ] && echo yes || echo no)"
+OUT=$(sh "$WORK/hal-invalid-off.sh" recover 0 2>&1)
+check "HAL 恢复拒绝零预算" "1|Error: Invalid USB budget" "$?|$OUT"
+check "预算参数错误不触发 HAL" "0" "$(cat "$R/hal_calls")"
+# Give a script budget (500cs) below the minimum required to run enable (>=650cs) plus rollback reserve.
+OUT=$(ISO_USB_BUDGET_CS=500 sh "$WORK/hal-nobudget-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "N02 预算不足以覆盖稳定窗口时绝不提交 mass_storage" "0" "$(hal_ms_prop_writes)"
+check "N02 预算不足时不触发任何 HAL 切换" "0" "$(cat "$R/hal_calls")"
+
+# ---------- R06：预装期间外部改写厂商属性后，提交前复核拒绝覆盖 ----------
+setup_hal_tree hal-precheck-race
+# Override getprop to flip vendor.usb.config after preinstall reads, before commit.
+mkdir -p "$R/racebin"
+cat > "$R/racebin/getprop" <<SHIM
+#!/bin/sh
+if [ "\$1" = "vendor.usb.config" ]; then
+    N=\$(cat "$R/vc_reads" 2>/dev/null || echo 0); N=\$((N + 1)); echo "\$N" > "$R/vc_reads"
+    # First read is precheck (VC), second read is VC_NOW in idem (or early checks), final read before setprop:
+    if [ "\$N" -ge 4 ]; then printf 'diag,adb'; exit 0; fi
+fi
+exec "$WORK/halbin/getprop" "\$@"
+SHIM
+chmod +x "$R/racebin/getprop"
+mk_hal_on "$R" "$WORK/hal-race-on.sh"
+OUT=$(PATH="$R/racebin:$PATH" sh "$WORK/hal-race-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+# Check either race was detected and aborted, or if pre-check itself rejected: must not write mass_storage
+MS_WRITES=$(hal_ms_prop_writes)
+check "R06 外部厂商组合在提交前出现时绝不覆盖写入 mass_storage" "0" "$MS_WRITES"
+check "R06 已走提交前复核并清除本次介质" "Error: USB mode changed during preparation; aborted without overriding|" "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# ---------- 8.5 多阶段异步 HAL 模拟：UNBIND -> 清链 -> COMPOSE -> BIND 拆成独立虚拟时间事件 ----------
+setup_hal_tree hal-multistage
+cat > "$R/ms_hal_event.sh" <<'SHIM'
+#!/bin/sh
+# Usage: ms_hal_event.sh <root> <stage>
+R=$1; STAGE=$2
+G="$R/usb_gadget/g1"; CFG="$G/configs/b.1"
+case "$STAGE" in
+    unbind)
+        printf '%s\n' "$(( $(cat "$R/hal_calls") + 1 ))" > "$R/hal_calls"
+        echo "" > "$G/UDC"
+        printf 'unbind' > "$R/last_stage"
+        ;;
+    cleanlinks)
+        for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+        printf 'cleanlinks' > "$R/last_stage"
+        ;;
+    compose)
+        TARGET=$(cat "$R/ms_target")
+        if [ "$TARGET" = "mass_storage" ]; then
+            printf '0x9015' > "$G/idProduct"
+            ln -s "../../functions/mass_storage.0" "$CFG/function2"
+            ln -s "../../functions/ffs.adb" "$CFG/function1"
+        else
+            printf '0x4e11' > "$G/idProduct"
+            ln -s "../../functions/ffs.adb" "$CFG/function0"
+        fi
+        printf 'compose' > "$R/last_stage"
+        ;;
+    bind)
+        UD=$(ls "$R/class/udc" | head -n1)
+        printf '%s' "$UD" > "$G/UDC"
+        printf 'configured' > "$R/class/udc/$UD/state"
+        printf 'bind' > "$R/last_stage"
+        ;;
+esac
+SHIM
+mkdir -p "$R/msbin" "$R/ms_events"
+cat > "$R/msbin/setprop" <<SHIM
+#!/bin/sh
+R=$R
+[ "\$1" = "vendor.usb.config" ] || { printf '%s' "\$2" > "$R/props/\$1"; exit 0; }
+printf 'setprop:%s=%s\n' "\$1" "\$2" >> "$R/setprop.log"
+OLD=\$(cat "$R/props/\$1" 2>/dev/null)
+printf '%s' "\$2" > "$R/props/\$1"
+[ "\$OLD" = "\$2" ] && exit 0
+case "\$2" in mass_storage) TGT=mass_storage ;; *) TGT=base_adb ;; esac
+echo "\$TGT" > "$R/ms_target"
+VT=\$(cat "$R/vtime")
+# Stage delays: unbind at +10cs, cleanlinks at +20cs, compose at +35cs, bind at +50cs
+for spec in "10:unbind" "20:cleanlinks" "35:compose" "50:bind"; do
+    D=\${spec%%:*}; S=\${spec##*:}
+    mkdir -p "$R/ms_events/\$((VT+D))"
+    printf '%s\n' "\$S" >> "$R/ms_events/\$((VT+D))/stages"
+done
+exit 0
+SHIM
+cat > "$R/msbin/sleep" <<SHIM
+#!/bin/sh
+R=$R
+ARG=\${1:-0}; INT=\${ARG%%.*}; FR=\${ARG#*\$INT}; FR=\${FR#.}
+FR="\${FR}00"; FR=\${FR%"\${FR#??}"}
+CS=\$((INT * 100 + \${FR:-0}))
+NEXT=\$((\$(cat "$R/vtime") + CS))
+# Fire events in due order up to NEXT
+while true; do
+    EARLIEST=""
+    for d in "$R/ms_events"/*; do
+        [ -d "\$d" ] || continue
+        BN=\$(basename "\$d")
+        if [ "\$BN" -le "\$NEXT" ] && { [ -z "\$EARLIEST" ] || [ "\$BN" -lt "\$EARLIEST" ]; }; then
+            EARLIEST="\$BN"
+        fi
+    done
+    [ -z "\$EARLIEST" ] && break
+    echo "\$EARLIEST" > "$R/vtime"
+    echo "\$((EARLIEST / 100)).\$(printf '%02d' \$((EARLIEST % 100))) 0.00" > "$R/uptime"
+    while read -r ST; do
+        [ -n "\$ST" ] && sh "$R/ms_hal_event.sh" "\$R" "\$ST"
+    done < "$R/ms_events/\$EARLIEST/stages"
+    rm -rf "$R/ms_events/\$EARLIEST"
+done
+echo "\$NEXT" > "$R/vtime"
+echo "\$((NEXT / 100)).\$(printf '%02d' \$((NEXT % 100))) 0.00" > "$R/uptime"
+exit 0
+SHIM
+chmod +x "$R/msbin/"*
+mk_hal_on "$R" "$WORK/ms-on.sh"
+mk_hal_off "$R" "$WORK/ms-off.sh"
+# Multi-stage start: must converge to Success only after all 4 stages complete.
+OUT=$(PATH="$R/msbin:$PATH" sh "$WORK/ms-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "多阶段 HAL 开启（UNBIND→清链→COMPOSE→BIND 分 4 个时间点）最终 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "多阶段 HAL 开启结束时最后阶段为 bind 且镜像已装载" "bind/yes" "$(cat "$R/last_stage")/$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
+# Multi-stage stop: must converge cleanly after link removal + bind.
 echo "" > "$(LUN_DIR "$R" 0)/file"
-OUT=$(PATH="$WORK/halbin:$PATH" sh "$WORK/hal-off3.sh" 2>&1)
-check "PTP 模式关闭恢复成功" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
-check "关闭后恢复为 PTP PID 0xff18" "0xff18" "$(cat "$R/usb_gadget/g1/idProduct")"
+OUT=$(PATH="$R/msbin:$PATH" sh "$WORK/ms-off.sh" normal 800 2>&1)
+check "多阶段 HAL 关闭在分阶段拆链与重绑后 Success 且无残留链接" "Success/no" "$(printf '%s\n' "$OUT" | tail -n1)/$([ -n "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep mass_storage || true)" ] && echo yes || echo no)"
+
+unset FAKE_ROOT ISO_UPTIME_FILE
+export PATH="$WORK/test-bin:$PATH"
 
 echo
 echo "=== 传统 init 模式 (configfs=1)：从 PTP+ADB 开启，关闭恢复 PTP+ADB 而非写死 MTP ==="
