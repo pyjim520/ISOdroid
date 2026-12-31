@@ -689,6 +689,14 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
         onResult(controller.stopSharing())
     }
 
+    fun recoverUsbMode(onResult: (String) -> Unit) = viewModelScope.launch {
+        onResult(controller.recoverUsbMode())
+    }
+
+    fun cleanupResidualAndRecover(onResult: (String) -> Unit) = viewModelScope.launch {
+        onResult(controller.cleanupResidualAndRecover())
+    }
+
     fun mountItem(item: DiskItem, onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.mountSelected(item)) }
 

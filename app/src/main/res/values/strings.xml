@@ -124,6 +124,16 @@
     <string name="msg_err_read_lun">Could not read LUN media before stopping</string>
     <string name="msg_err_lun_eject_first">A LUN still holds media (eject it before stopping)</string>
     <string name="msg_err_usb_restore">USB mode could not be restored cleanly</string>
+    <string name="msg_err_switch_charging">Switch USB mode to charging in system settings before enabling sharing</string>
+    <string name="msg_err_baseline_adb">Enable USB debugging and charging mode before using USB sharing</string>
+    <string name="msg_err_vendor_override">Another vendor USB composition is active and cannot be overridden safely</string>
+    <string name="msg_err_recover_first">Recover USB mode before enabling sharing</string>
+    <string name="msg_err_already_sharing">USB sharing is already active with different media</string>
+    <string name="msg_err_usb_busy_other">Another USB operation is still in progress</string>
+    <string name="msg_err_usb_budget">USB operation timed out. Refresh to check the device state.</string>
+    <string name="msg_err_usb_changed">USB mode changed during setup. Check the system USB settings before retrying.</string>
+    <string name="msg_err_usb_clock">USB operation stopped because the device clock could not be read.</string>
+    <string name="msg_err_script_timeout">Operation timed out (limit %1$s ms)</string>
 
     <!-- gadget_common.sh -->
     <string name="msg_err_no_configfs">ConfigFS usb_gadget not found</string>
@@ -196,6 +206,10 @@
     <string name="action_refresh">Refresh</string>
     <string name="status_usb_unverified">USB state could not be verified. Refresh to retry.</string>
     <string name="status_residual_media">Sharing is off, but a LUN still holds media</string>
+    <string name="status_usb_recovery_required">USB mode has not been restored cleanly</string>
+    <string name="action_recover_usb_mode">Recover USB mode</string>
+    <string name="action_cleanup_residual_and_recover">Clean up and recover</string>
+    <string name="status_usb_switch_charging">Switch USB mode to charging in system settings first</string>
     <string name="action_clear_residual_media">Eject remaining media</string>
     <string name="action_eject">Eject</string>
     <string name="title_create_disk">Create disk image</string>
@@ -238,4 +252,10 @@
     <string name="status_log_saved_to_downloads">Saved to Download folder</string>
     <string name="label_redact_dirs">Hide folder names</string>
     <string name="action_close">Close</string>
+    <string name="msg_err_lun_flags">The read-only or CD-ROM setting did not take effect.</string>
+    <string name="msg_err_invalid_usb_budget">Invalid USB timeout value.</string>
+    <string name="status_usb_mode_conflict">USB sharing and another USB mode are active together. Check the system USB settings, then refresh.</string>
+    <string name="msg_err_media_occupied">Media is still loaded. Stop sharing or clear the remaining media first.</string>
+    <string name="msg_err_start_unverified">Could not verify the USB state after starting sharing. Refresh to check again.</string>
+    <string name="msg_err_unconfirmed_images">Could not verify that %1$s of the %2$s selected images were loaded.</string>
 </resources>

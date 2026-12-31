@@ -10,6 +10,10 @@ import io.github.pyjim520.isodroid.R
 object ScriptMessages {
 
     private val selectionLimit = Regex("Error: Selection exceeds LUN limit \\(([0-9]+)\\)")
+    private val occupiedLun = Regex("""Error: LUN ([0-9]+) still holds media \(turn USB sharing off, then on\)""")
+    private val lunFlagFailure = Regex("Error: LUN [0-9]+ flags did not take effect")
+    private val scriptTimeout = Regex("Error: Script timed out after ([0-9]+)ms")
+    private val unconfirmedImages = Regex("Error: Could not confirm ([0-9]+) of ([0-9]+) images")
     /** A message that carries a value after a fixed prefix. */
     private class Prefixed(val prefix: String, val res: Int)
 
@@ -20,7 +24,6 @@ object ScriptMessages {
         Prefixed("Error: Backing file not found: ", R.string.msg_err_backing_not_found),
         Prefixed("Error: Could not execute script - ", R.string.msg_err_exec_failed),
         Prefixed("Error: Could not install ", R.string.msg_err_install_failed),
-        Prefixed("Error: LUN ", R.string.msg_err_lun_still_holds),
         Prefixed("Error: Could not set read-only flag on LUN ", R.string.msg_err_ro_flag),
         Prefixed("Error: Could not set cdrom flag on LUN ", R.string.msg_err_cdrom_flag)
     )
@@ -38,6 +41,28 @@ object ScriptMessages {
         "Error: Could not set up mass_storage (toggle off and retry)" to R.string.msg_err_setup_mass_storage,
         "Error: Bind did not stick (unplug cable, enable, replug)" to R.string.msg_err_bind_not_stick,
         "Error: Could not enable USB sharing through system USB service" to R.string.msg_err_enable_usb_service,
+        "Error: Could not enable USB sharing through vendor USB HAL" to R.string.msg_err_enable_usb_service,
+        "Error: USB mode did not restore cleanly" to R.string.msg_err_usb_restore,
+        "Error: Switch USB mode to charging in system settings before enabling sharing" to R.string.msg_err_switch_charging,
+        "Error: Unsupported USB baseline (use charging mode with USB debugging enabled)" to R.string.msg_err_baseline_adb,
+        "Error: Unsupported vendor USB composition override" to R.string.msg_err_vendor_override,
+        "Error: Recover USB mode before enabling sharing" to R.string.msg_err_recover_first,
+        "Error: USB sharing is already active with different media" to R.string.msg_err_already_sharing,
+        "Error: Another USB operation is still in progress" to R.string.msg_err_usb_busy_other,
+        "Error: Could not verify USB state" to R.string.status_usb_unverified,
+        "Error: A LUN still holds media (turn USB sharing off first)" to R.string.msg_err_media_occupied,
+        "Error: Could not verify USB state after starting sharing" to R.string.msg_err_start_unverified,
+        "Error: USB mode conflict" to R.string.status_usb_mode_conflict,
+        "Error: Invalid USB budget" to R.string.msg_err_invalid_usb_budget,
+        "Error: Could not confirm USB sharing has stopped" to R.string.msg_err_usb_restore,
+        "Error: LUN flags did not match the requested values" to R.string.msg_err_lun_flags,
+        "Error: Media is now mounted; eject it before recovery" to R.string.msg_err_lun_eject_first,
+        "Error: USB operation timed out; refresh to verify state" to R.string.msg_err_usb_budget,
+        "Error: USB operation timed out before enabling sharing" to R.string.msg_err_usb_budget,
+        "Error: Not enough budget left to enable USB sharing safely" to R.string.msg_err_usb_budget,
+        "Error: USB mode changed during preparation; aborted without overriding" to R.string.msg_err_usb_changed,
+        "Error: Could not set vendor USB composition" to R.string.msg_err_enable_usb_service,
+        "Error: Monotonic clock unavailable" to R.string.msg_err_usb_clock,
         "Error: Could not enable USB sharing on legacy USB stack" to R.string.msg_err_enable_legacy_stack,
 
         // turn_off_gadget.sh
@@ -110,6 +135,16 @@ object ScriptMessages {
 
         selectionLimit.matchEntire(msg)?.let {
             return context.getString(R.string.msg_err_selection_limit, it.groupValues[1])
+        }
+        occupiedLun.matchEntire(msg)?.let {
+            return context.getString(R.string.msg_err_lun_still_holds, it.groupValues[1])
+        }
+        unconfirmedImages.matchEntire(msg)?.let {
+            return context.getString(R.string.msg_err_unconfirmed_images, it.groupValues[1], it.groupValues[2])
+        }
+        if (lunFlagFailure.matches(msg)) return context.getString(R.string.msg_err_lun_flags)
+        scriptTimeout.matchEntire(msg)?.let {
+            return context.getString(R.string.msg_err_script_timeout, it.groupValues[1])
         }
 
         for (rule in prefixed) {
