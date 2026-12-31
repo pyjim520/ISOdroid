@@ -99,7 +99,21 @@ android {
     }
 }
 
+// Only javac needs these signatures. app_process uses the device's actual boot-classpath AIDL.
+val compileGadgetStubs by tasks.registering(JavaCompile::class) {
+    source(fileTree("src/gadgetStubs/java") { include("**/*.java") })
+    classpath = files(android.bootClasspath)
+    destinationDirectory.set(layout.buildDirectory.dir("gadget-stubs/classes"))
+    options.release.set(11)
+}
+val gadgetStubsJar by tasks.registering(Jar::class) {
+    from(compileGadgetStubs)
+    archiveFileName.set("gadget-stubs.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("gadget-stubs"))
+}
+
 dependencies {
+    debugCompileOnly(files(gadgetStubsJar))
     implementation(libs.androidx.core.ktx)
     implementation(libs.material)
     implementation(libs.androidx.activity)
