@@ -597,25 +597,78 @@ fi
 # and overwrites mass_storage. Align UsbDeviceManager to the charging baseline first via the
 # official service, then compose f1=ADB + f2=mass_storage atomically while unbound.
 PRE_BASE=$(saved_hal_base_mode)
-charging_prop_settled() {
-    local C
-    C=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
-    case "$C" in mtp|mtp,*|ptp|ptp,*|""|none) return 1 ;; esac
-    [ "$(getprop sys.usb.ffs.ready 2>/dev/null | tr -d '\r\n')" = "1" ]
-}
+PRE_SYSCFG=$(saved_legacy_sys_cfg)
+PRE_HAS_ADB=0
+case "$PRE_SYSCFG" in *adb*) PRE_HAS_ADB=1 ;; esac
 
-if [ "$PRE_BASE" != "charging" ] || ! charging_prop_settled; then
-    hal_svc_usb ""
-    TENTHS=60
-    while [ "$TENTHS" -gt 0 ]; do
-        if charging_prop_settled; then
-            # Allow pending init property triggers from the adbd restart to finish.
-            sleep 1.5 2>/dev/null || sleep 1
-            charging_prop_settled && break
+# 有线 ADB 基线保持原有对齐路径；无 ADB 基线充电与真 MTP 共享同一 mtp 字符串，需按 Framework 目标判定。
+if [ "$PRE_HAS_ADB" = "1" ] || [ -z "$PRE_SYSCFG" ]; then
+    charging_prop_settled() {
+        local C
+        C=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+        case "$C" in mtp|mtp,*|ptp|ptp,*|""|none) return 1 ;; esac
+        [ "$(getprop sys.usb.ffs.ready 2>/dev/null | tr -d '\r\n')" = "1" ]
+    }
+    if [ "$PRE_BASE" != "charging" ] || ! charging_prop_settled; then
+        hal_svc_usb ""
+        TENTHS=60
+        while [ "$TENTHS" -gt 0 ]; do
+            if charging_prop_settled; then
+                # Allow pending init property triggers from the adbd restart to finish.
+                sleep 1.5 2>/dev/null || sleep 1
+                charging_prop_settled && break
+            fi
+            sleep 0.2 2>/dev/null || sleep 1
+            TENTHS=$((TENTHS - 1))
+        done
+    fi
+else
+    no_adb_charge_prop_settled() {
+        local C S
+        C=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+        S=$(getprop sys.usb.state 2>/dev/null | tr -d '\r\n')
+        [ -n "$C" ] && [ "$C" != "none" ] && [ "$C" = "$S" ] || return 1
+        [ "$(getprop sys.usb.ffs.ready 2>/dev/null | tr -d '\r\n')" = "1" ]
+    }
+    no_adb_needs_charge_align() {
+        no_adb_charge_prop_settled || return 0
+        local F APPLIED DUMP
+        DUMP=$(dumpsys usb 2>/dev/null) || DUMP=""
+        if printf '%s\n' "$DUMP" | grep -q 'handler='; then
+            F=$(printf '%s\n' "$DUMP" | grep -m1 'current_functions=' | tr 'A-Z' 'a-z')
+            case "$F" in
+                "") F=charging ;;
+                *current_functions=mtp) F=mtp ;;
+                *current_functions=ptp) F=ptp ;;
+                *current_functions=?*) F="${F#*current_functions=}" ;;
+                *) F=charging ;;
+            esac
+        else
+            F="unreadable"
         fi
-        sleep 0.2 2>/dev/null || sleep 1
-        TENTHS=$((TENTHS - 1))
-    done
+        APPLIED=$(printf '%s\n' "$DUMP" | grep -m1 'current_functions_applied=' | tr -d ' ')
+        # mCurrentFunctions 在 setUsbConfig 完成前就会改写，必须同时确认 applied 已恢复 true。
+        [ "$APPLIED" != "current_functions_applied=true" ] && return 0
+        if [ "$F" != "unreadable" ]; then
+            case "$F" in mtp|ptp) return 0 ;; esac
+            return 1
+        fi
+        case "$PRE_BASE" in mtp|ptp) return 0 ;; esac
+        return 1
+    }
+
+    if no_adb_needs_charge_align; then
+        legacy_no_adb_svc_once "" || true
+        TENTHS=50
+        while [ "$TENTHS" -gt 0 ]; do
+            if ! no_adb_needs_charge_align; then
+                sleep 1.5 2>/dev/null || sleep 1
+                ! no_adb_needs_charge_align && break
+            fi
+            sleep 0.2 2>/dev/null || sleep 1
+            TENTHS=$((TENTHS - 1))
+        done
+    fi
 fi
 
 manual_relink() {

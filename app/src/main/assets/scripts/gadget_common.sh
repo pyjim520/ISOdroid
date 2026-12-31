@@ -85,15 +85,238 @@ hal_svc_usb() {
     return "$RC"
 }
 
+saved_legacy_sys_cfg() {
+    local BF KIND A
+    BF=$(usb_state_backup_file 2>/dev/null || true)
+    [ -n "$BF" ] && [ -f "$BF" ] || return 0
+    while IFS="$(printf '\t')" read -r KIND A _; do
+        if [ "$KIND" = "SYSCFG" ]; then echo "$A"; return 0; fi
+    done < "$BF"
+}
+
+saved_legacy_links() {
+    local BF KIND A
+    BF=$(usb_state_backup_file 2>/dev/null || true)
+    [ -n "$BF" ] && [ -f "$BF" ] || return 0
+    while IFS="$(printf '\t')" read -r KIND A _; do
+        if [ "$KIND" = "BASELINKS" ]; then echo "$A"; return 0; fi
+    done < "$BF"
+}
+
+# Bounded synchronous svc call with stdio detached from the caller's pipes.
+legacy_no_adb_svc_once() {
+    local T="${1:-}"
+    local TO_CMD=""
+    command -v timeout >/dev/null 2>&1 && TO_CMD="timeout 8"
+    if [ -n "$T" ]; then
+        $TO_CMD svc usb setFunctions "$T" </dev/null >/dev/null 2>&1
+    else
+        $TO_CMD svc usb setFunctions </dev/null >/dev/null 2>&1
+    fi
+}
+
+# Prints "charging" (mCurrentFunctions=0, no current_functions= line in dump), "mtp", "ptp",
+# or another lowercase token for other non-zero function sets. Returns 2 only when dumpsys
+# itself fails or handler block is unreadable.
+legacy_fw_current_mode() {
+    local D T
+    D=$(dumpsys usb 2>/dev/null) || return 2
+    printf '%s\n' "$D" | grep -q 'handler=' || return 2
+    T=$(printf '%s\n' "$D" | grep -m1 'current_functions=' | tr 'A-Z' 'a-z') || true
+    case "$T" in
+        "") echo charging ;;
+        *current_functions=mtp) echo mtp ;;
+        *current_functions=ptp) echo ptp ;;
+        *current_functions=?*) echo "${T#*current_functions=}" ;;
+        *current_functions=*) echo charging ;;
+        *) return 2 ;;
+    esac
+}
+
+# Read-only check of no-ADB Legacy baseline topology, VID/PID and Framework target.
+legacy_no_adb_topology_ok() {
+    local ORIG_LINKS="$1" SAVED_PID="$2" SVC_ARG="$3" ORIG_SYSCFG="${4:-}" SAVED_VID="${5:-}"
+    local CUR_LINKS="" l UDC_CUR FW_T CUR_PID CUR_VID
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        case "$CUR_LINKS" in
+            "") CUR_LINKS="$(basename "$(readlink "$l" 2>/dev/null)")" ;;
+            *) CUR_LINKS="$CUR_LINKS,$(basename "$(readlink "$l" 2>/dev/null)")" ;;
+        esac
+    done
+    [ "$ORIG_LINKS" = "$CUR_LINKS" ] || return 1
+    if [ -z "$ORIG_LINKS" ] && [ "$ORIG_SYSCFG" = "none" ]; then
+        [ "$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')" = "none" ] || return 1
+    fi
+    CUR_PID=$(cat "$G_DIR/idProduct" 2>/dev/null | tr -d '\r\n')
+    CUR_VID=$(cat "$G_DIR/idVendor" 2>/dev/null | tr -d '\r\n')
+    if [ -n "$SAVED_VID" ]; then [ "$CUR_VID" = "$SAVED_VID" ] || return 1; fi
+    [ "$CUR_PID" = "$SAVED_PID" ] || return 1
+    our_link_present && return 1
+    FW_T=$(legacy_fw_current_mode) || return 1
+    if [ -n "$SVC_ARG" ]; then [ "$FW_T" = "$SVC_ARG" ] || return 1
+    else [ "$FW_T" = "charging" ] || return 1; fi
+    UDC_CUR=$(cat "$UDC_FILE" 2>/dev/null | tr -d '\r\n')
+    case "$UDC_CUR" in ""|none|"(none)") UDC_CUR="" ;; esac
+
+    if [ -n "$ORIG_LINKS" ]; then [ -n "$UDC_CUR" ] || return 1
+    else [ -z "$UDC_CUR" ] || return 1; fi
+    return 0
+}
+
+# Legacy 下开启前未开 USB 调试时，按记录的原链接集合精确还原链接与 VID/PID。
+legacy_restore_no_adb_links() {
+    local WANT_LINKS="$1" l OLD_IFS ITEM
+    echo "" > "$UDC_FILE" 2>/dev/null || true
+    poll_until_success 15 gadget_is_unbound >/dev/null 2>&1 || sleep 0.3 2>/dev/null || sleep 1
+    for l in "$CONFIG_PATH"/*; do [ -L "$l" ] && rm -f "$l" 2>/dev/null || true; done
+    if [ -n "$WANT_LINKS" ]; then
+        OLD_IFS="$IFS"
+        IFS=','
+        local SLOT=1
+        for ITEM in $WANT_LINKS; do
+            case "$ITEM" in
+                mtp.gs0|ffs.mtp|ptp.gs1|ffs.ptp)
+                    [ -d "$G_DIR/functions/$ITEM" ] && ln -s "$G_DIR/functions/$ITEM" "$CONFIG_PATH/f$SLOT" 2>/dev/null
+                    SLOT=$((SLOT + 1))
+                    ;;
+            esac
+        done
+        IFS="$OLD_IFS"
+    fi
+    restore_saved_vids_and_strings
+    if [ -z "$WANT_LINKS" ]; then
+        echo "" > "$UDC_FILE" 2>/dev/null || true
+    elif [ -z "$(cat "$UDC_FILE" 2>/dev/null | tr -d '\r\n')" ]; then
+        bind_gadget >/dev/null 2>&1 || true
+    fi
+}
+
 # Restore USB mode on Legacy (sys.usb.configfs=1) ROMs through the official UsbDeviceManager
-# service (svc usb). Kept identical to the legacy behavior verified on Mi 10 Ultra (cas).
+# service (svc usb).
 restore_legacy_usb_mode() {
-    local PROP_MODE TRY TENTHS
+    local PROP_MODE TRY TENTHS ORIG_SYSCFG ORIG_LINKS OLD_IFS l
     PROP_MODE=$(saved_hal_base_mode)
+    ORIG_SYSCFG=$(saved_legacy_sys_cfg)
+    ORIG_LINKS=$(saved_legacy_links)
     if [ -z "$PROP_MODE" ]; then
         # No snapshot (e.g. cleaning up residual media from an interrupted run): do not
         # force a different mode than what the user currently has.
         PROP_MODE=$(detect_base_function_mode)
+    fi
+
+    # USB 调试关闭的基线（sys.usb.config 不含 adb）：按快照记录的 Framework 目标（mtp/ptp/charging）
+    # 与链接集合精确还原。若共享期间用户打开了 USB 调试（adb_enabled=1），交回通用恢复路径。
+    if [ -n "$ORIG_SYSCFG" ] &&
+       { case "$ORIG_SYSCFG" in *adb*) false ;; *) true ;; esac; } &&
+       [ "$(settings get global adb_enabled 2>/dev/null | tr -d '\r\n')" != "1" ]; then
+        local LINKS_KNOWN=1 ITEM_L
+        OLD_IFS="$IFS"; IFS=','
+        for ITEM_L in $ORIG_LINKS; do
+            case "$ITEM_L" in mtp.gs0|ffs.mtp|ptp.gs1|ffs.ptp|"") ;; *) LINKS_KNOWN=0 ;; esac
+        done
+        IFS="$OLD_IFS"
+
+        if [ "$LINKS_KNOWN" = "1" ]; then
+            local SVC_ARG SAVED_PID SAVED_VID FW_T
+            case "$PROP_MODE" in
+                mtp) SVC_ARG=mtp ;;
+                ptp) SVC_ARG=ptp ;;
+                *) SVC_ARG="" ;;
+            esac
+            SAVED_PID=$(grep -m1 '^PID' "$(usb_state_backup_file)" 2>/dev/null | cut -f2)
+            SAVED_VID=$(grep -m1 '^VID' "$(usb_state_backup_file)" 2>/dev/null | cut -f2)
+
+            if [ -n "$SVC_ARG" ]; then
+                # 无 ADB 下充电（假 MTP）也会拉起一个不带存储目录的 MtpServer（广播 mtp=true, unlocked=false），
+                # 旧 sServerHolder 未销毁前重新 startService 不会挂载存储。必须先解绑并保持解绑，让旧 MtpServer
+                # 的 read 报错退出并在 OnServerTerminated 回调里清空 sServerHolder；随后干净对齐物理链接与
+                # VID/PID 并绑回 UDC，经固定静默窗口等待连接枚举与断连防抖落定后，再发最后一次 svc 切到目标，
+                # 此后不再触碰 UDC。
+                clear_managed_ms_links
+                echo "" > "$UDC_FILE" 2>/dev/null || true
+                TENTHS=0
+                while [ "$TENTHS" -lt 20 ]; do
+                    local M_TH
+                    M_TH=$(ps -T -A -o COMM 2>/dev/null | grep -c '^MtpServer$')
+                    [ "$M_TH" = "0" ] && break
+                    sleep 0.1 2>/dev/null || sleep 1
+                    TENTHS=$((TENTHS + 1))
+                done
+                # 额外留 1.5s 给 DISCONNECTED 后的 Framework 充电重设与 init 规则执行完毕
+                sleep 1.5 2>/dev/null || sleep 1
+                # 仍处于解绑状态：删除残留链接、按快照建链、恢复身份后再绑 UDC（此时 Framework 已是充电 0，重绑不会打乱目标）
+                for l in "$CONFIG_PATH"/*; do [ -L "$l" ] && rm -f "$l" 2>/dev/null || true; done
+                if [ -n "$ORIG_LINKS" ]; then
+                    local SLOT=1 ITEM_L OLD_IFS2
+                    OLD_IFS2="$IFS"; IFS=','
+                    for ITEM_L in $ORIG_LINKS; do
+                        case "$ITEM_L" in
+                            mtp.gs0|ffs.mtp|ptp.gs1|ffs.ptp)
+                                [ -d "$G_DIR/functions/$ITEM_L" ] && ln -s "$G_DIR/functions/$ITEM_L" "$CONFIG_PATH/f$SLOT" 2>/dev/null || true
+                                SLOT=$((SLOT + 1))
+                                ;;
+                        esac
+                    done
+                    IFS="$OLD_IFS2"
+                    restore_saved_vids_and_strings
+                    restore_saved_strings
+                    bind_gadget >/dev/null 2>&1 || true
+                    # 等绑定后内核枚举与 Framework 连接状态稳定
+                    sleep 2.5 2>/dev/null || sleep 2
+                else
+                    restore_saved_vids_and_strings
+                    restore_saved_strings
+                fi
+                legacy_no_adb_svc_once "$SVC_ARG" || true
+                TENTHS=60
+                while [ "$TENTHS" -gt 0 ]; do
+                    if legacy_no_adb_topology_ok "$ORIG_LINKS" "$SAVED_PID" "$SVC_ARG" "$ORIG_SYSCFG" "$SAVED_VID"; then
+                        restore_saved_vids_and_strings
+                        restore_saved_strings
+                        rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
+                        return 0
+                    fi
+                    sleep 0.2 2>/dev/null || sleep 1
+                    TENTHS=$((TENTHS - 1))
+                done
+                restore_saved_vids_and_strings
+                restore_saved_strings
+                return 1
+            fi
+
+            # 充电目标：先确保 Framework mCurrentFunctions 已是 0（若仍是 MTP/PTP 则发一次充电 svc）。
+            FW_T=$(legacy_fw_current_mode) || FW_T="unreadable"
+            case "$FW_T" in
+                mtp|ptp)
+                    legacy_no_adb_svc_once "" || true
+                    TENTHS=25
+                    while [ "$TENTHS" -gt 0 ]; do
+                        FW_T=$(legacy_fw_current_mode) || FW_T="unreadable"
+                        [ "$FW_T" != "mtp" ] && [ "$FW_T" != "ptp" ] && break
+                        sleep 0.2 2>/dev/null || sleep 1
+                        TENTHS=$((TENTHS - 1))
+                    done
+                    case "$FW_T" in mtp|ptp|unreadable) return 1 ;; esac
+                    ;;
+            esac
+            legacy_restore_no_adb_links "$ORIG_LINKS"
+            restore_saved_strings
+            # 原基线为纯 none（零链接未绑定）时同步还原属性字符串，避免残留 mtp 触发下次重连自动拉链。
+            if [ "$ORIG_SYSCFG" = "none" ] && [ -z "$ORIG_LINKS" ]; then
+                setprop sys.usb.config none 2>/dev/null || true
+            fi
+            TENTHS=25
+            while [ "$TENTHS" -gt 0 ]; do
+                if legacy_no_adb_topology_ok "$ORIG_LINKS" "$SAVED_PID" "$SVC_ARG" "$ORIG_SYSCFG" "$SAVED_VID"; then
+                    rm -f "$(usb_state_backup_file 2>/dev/null || true)" 2>/dev/null || true
+                    return 0
+                fi
+                sleep 0.2 2>/dev/null || sleep 1
+                TENTHS=$((TENTHS - 1))
+            done
+            return 1
+        fi
     fi
 
     case "$PROP_MODE" in
@@ -619,7 +842,39 @@ save_usb_state() {
     TMP="${BF}.tmp.$$"
     rm -f "$TMP" 2>/dev/null || true
     printf 'VID\t%s\nPID\t%s\n' "$CUR_VID" "$CUR_PID" > "$TMP" 2>/dev/null || true
-    printf 'VMODE\t%s\n' "$(detect_base_function_mode)" >> "$TMP" 2>/dev/null || true
+    local VMODE_VAL
+    VMODE_VAL=$(detect_base_function_mode)
+    if [ "$(usb_hal_mode 2>/dev/null)" != "hal" ]; then
+        local SYS_CFG CUR_LINKS L
+        SYS_CFG=$(getprop sys.usb.config 2>/dev/null | tr -d '\r\n')
+        # Legacy 无 ADB 时充电与 MTP 都映射到 mtp 字符串和 mtp.gs0 链接，按 Framework 目标区分。
+        case "$SYS_CFG" in
+            *adb*) ;;
+            *)
+                local FW_FN
+                FW_FN=$(legacy_fw_current_mode) || FW_FN=""
+                case "$FW_FN" in
+                    mtp) VMODE_VAL="mtp" ;;
+                    ptp) VMODE_VAL="ptp" ;;
+                    charging) VMODE_VAL="charging" ;;
+                esac
+                ;;
+        esac
+        printf 'VMODE\t%s\n' "$VMODE_VAL" >> "$TMP" 2>/dev/null || true
+        printf 'SYSCFG\t%s\n' "$SYS_CFG" >> "$TMP" 2>/dev/null || true
+        CUR_LINKS=""
+        for L in "$CONFIG_PATH"/*; do
+            [ -L "$L" ] || continue
+            L=$(basename "$(readlink "$L" 2>/dev/null)")
+            case "$CUR_LINKS" in
+                "") CUR_LINKS="$L" ;;
+                *) CUR_LINKS="$CUR_LINKS,$L" ;;
+            esac
+        done
+        printf 'BASELINKS\t%s\n' "$CUR_LINKS" >> "$TMP" 2>/dev/null || true
+    else
+        printf 'VMODE\t%s\n' "$VMODE_VAL" >> "$TMP" 2>/dev/null || true
+    fi
     for FIELD in manufacturer product serialnumber; do
         VAL=$(cat "$G_DIR/strings/0x409/$FIELD" 2>/dev/null | tr -d '\r\n' || true)
         VAL=$(printf '%s' "$VAL" | cut -c1-64)
@@ -967,7 +1222,7 @@ udc_state() {
 
 # Poll a check function until it succeeds or the timeout runs out.
 poll_until_success() {
-    TENTHS=$1; shift
+    local TENTHS=$1; shift
     while [ "$TENTHS" -gt 0 ]; do
         if "$@" >/dev/null 2>&1; then return 0; fi
         sleep 0.1 2>/dev/null || sleep 1

@@ -2098,6 +2098,160 @@ check "仅充电基线 svc no-op 时关闭仍成功" "Success" "$(printf '%s\n' 
 check "仅充电基线关闭后 mass_storage 链接已清除" "0" "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mass_storage')"
 check "仅充电基线关闭后恢复原 VID/PID" "0x2717:0xff48" "$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")"
 
+# Legacy 无 ADB 专项：模拟 UsbHandlerLegacy 在 adb_enabled=0 时充电映射为 mtp（sys.usb.config=mtp 但无 adb 链接）
+echo
+echo "=== Legacy 无 ADB 基线（sys.usb.config=mtp / none，无 adb 链接）开启与精确恢复 ==="
+mkdir -p "$WORK/noadb_leg_bin"
+cat > "$WORK/noadb_leg_bin/svc" <<'SHIM'
+#!/bin/sh
+R="$(cd "$(dirname "$0")/.." && pwd)/leg-na-root"
+G="$R/usb_gadget/g1"; CFG="$G/configs/b.1"
+N=$(cat "$R/svc_count" 2>/dev/null || echo 0)
+printf '%s' "$((N + 1))" > "$R/svc_count"
+CUR=$(cat "$R/sys_cfg")
+FW_OLD=$(cat "$R/fw_fn" 2>/dev/null)
+if [ "${3:-}" = "mtp" ]; then
+    NEW_FW="MTP"
+elif [ "${3:-}" = "ptp" ]; then
+    NEW_FW="PTP"
+else
+    NEW_FW=""
+fi
+# 无 ADB 下充电映射为 mtp 字符串
+TARGET_STR="mtp"
+[ "$NEW_FW" = "PTP" ] && TARGET_STR="ptp"
+if [ -n "$NEW_FW" ]; then printf '%s\n' "$NEW_FW" > "$R/fw_fn"; else : > "$R/fw_fn"; fi
+printf 'true' > "$R/fw_applied"
+# UsbHandlerLegacy：仅当字符串变化或 usbDataUnlocked（是否 MTP/PTP）变化时触发 setUsbConfig 重建
+if [ "$CUR" = "$TARGET_STR" ]; then
+    [ -z "$FW_OLD" ] && [ -z "$NEW_FW" ] && exit 0
+    [ -n "$FW_OLD" ] && [ -n "$NEW_FW" ] && exit 0
+fi
+for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+case "$NEW_FW" in
+    MTP) ln -s "$G/functions/mtp.gs0" "$CFG/f1"; printf '0xff40' > "$G/idProduct"; printf 'mtp' > "$R/sys_cfg"; printf 'mtp' > "$R/prop_sys.usb.state" ;;
+    PTP) ln -s "$G/functions/ptp.gs1" "$CFG/f1"; printf '0xff60' > "$G/idProduct"; printf 'ptp' > "$R/sys_cfg"; printf 'ptp' > "$R/prop_sys.usb.state" ;;
+    *) ln -s "$G/functions/mtp.gs0" "$CFG/f1"; printf '0xff40' > "$G/idProduct"; printf 'mtp' > "$R/sys_cfg"; printf 'mtp' > "$R/prop_sys.usb.state" ;;
+esac
+printf '1' > "$R/prop_sys.usb.ffs.ready"
+printf 'fake-udc' > "$G/UDC"
+printf 'configured' > "$R/class/udc/fake-udc/state"
+exit 0
+SHIM
+cat > "$WORK/noadb_leg_bin/dumpsys" <<'SHIM'
+#!/bin/sh
+R="$(cd "$(dirname "$0")/.." && pwd)/leg-na-root"
+F="$R/fw_fn"
+if [ "${1:-}" = "usb" ] && [ -f "$R/prop_sys.usb.configfs" ]; then
+    echo "handler={"
+    [ -s "$F" ] && echo "  current_functions=$(cat "$F")"
+    echo "  current_functions_applied=$(cat "$R/fw_applied" 2>/dev/null || echo true)"
+    echo "}"
+fi
+exit 0
+SHIM
+cat > "$WORK/noadb_leg_bin/setprop" <<'SHIM'
+#!/bin/sh
+R="$(cd "$(dirname "$0")/.." && pwd)/leg-na-root"
+if [ "${1:-}" = "sys.usb.config" ]; then
+    printf '%s' "${2:-}" > "$R/sys_cfg"
+    printf '%s' "${2:-}" > "$R/prop_sys.usb.state"
+fi
+exit 0
+SHIM
+cat > "$WORK/noadb_leg_bin/settings" <<'SHIM'
+#!/bin/sh
+if [ "${1:-}" = "get" ] && [ "${3:-}" = "adb_enabled" ]; then
+    R="$(cd "$(dirname "$0")/.." && pwd)/leg-na-root"
+    cat "$R/adb_enabled" 2>/dev/null || echo 0
+    exit 0
+fi
+exit 0
+SHIM
+chmod +x "$WORK/noadb_leg_bin/svc" "$WORK/noadb_leg_bin/dumpsys" "$WORK/noadb_leg_bin/setprop" "$WORK/noadb_leg_bin/settings"
+
+setup_legacy_no_adb() {
+    R="$WORK/$1"; make_tree "$R" no
+    ln -sfn "$R" "$WORK/leg-na-root"
+    printf '' > "$R/fw_fn"
+    mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" "$R/usb_gadget/g1/functions/mtp.gs0"
+    export FAKE_ROOT="$R" FAKE_COMMON_ROOT="$R"
+    printf '0' > "$R/adb_enabled"
+    printf '0' > "$R/svc_count"
+    printf 'true' > "$R/fw_applied"
+    printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+    printf 'configured' > "$R/class/udc/fake-udc/state"
+    printf 'none' > "$R/prop_sys.usb.config"
+    printf 'mtp' > "$R/prop_sys.usb.state"
+    printf '1' > "$R/prop_sys.usb.ffs.ready"
+    mkdir -p "$R/usb_gadget/g1/functions/ptp.gs1"
+    mk_on "$R" "$WORK/$1-on.sh"
+    mk_off "$R" "$WORK/$1-off.sh"
+}
+
+setup_legacy_no_adb leg-na-chg
+ln -s "../../functions/mtp.gs0" "$R/usb_gadget/g1/configs/b.1/f1"
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"; printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+printf 'mtp' > "$R/sys_cfg"
+LNA=$(mkbacking lna.iso)
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-chg-on.sh" 1 "" "" "" 1 "$(tuple "$LNA" lna.iso 1 1)" 2>&1)
+check "Legacy 无 ADB 充电基线开启成功且已收敛不重复 svc" "Success|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-chg-off.sh" 2>&1)
+check "Legacy 无 ADB 充电基线关闭恢复 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "Legacy 无 ADB 充电基线关闭精确还原 mtp.gs0 链接、0xff40 PID 且无 mass_storage 残留" "1|0|0x2717:0xff40" \
+    "$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mtp.gs0')|$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mass_storage')|$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")"
+
+setup_legacy_no_adb leg-na-none
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"; printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+printf 'none' > "$R/sys_cfg"
+echo "" > "$R/usb_gadget/g1/UDC"
+printf 'not attached' > "$R/class/udc/fake-udc/state"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-none-on.sh" 1 "" "" "" 1 "$(tuple "$LNA" lna.iso 1 1)" 2>&1)
+check "Legacy 原 sys.usb.config=none 基线开启成功" "ok" "$(case "$(printf '%s\n' "$OUT" | tail -n1)" in Success|Success:waiting-host) echo ok ;; *) printf '%s\n' "$OUT" | tail -n1 ;; esac)"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-none-off.sh" 2>&1)
+check "Legacy 原 none 基线关闭后链接集合精确还原" "Success|0|0" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(find "$R/usb_gadget/g1/configs/b.1" -type l | wc -l | tr -d ' ')|$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mass_storage')"
+
+setup_legacy_no_adb leg-na-mtp
+ln -s "../../functions/mtp.gs0" "$R/usb_gadget/g1/configs/b.1/f1"
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"; printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+printf 'mtp' > "$R/sys_cfg"
+printf 'MTP\n' > "$R/fw_fn"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-mtp-on.sh" 1 "" "" "" 1 "$(tuple "$LNA" lna.iso 1 1)" 2>&1)
+check "Legacy 无 ADB 真 MTP 基线开启成功且执行 1 次充电对齐" "1|ok" \
+    "$(cat "$R/svc_count")|$(case "$(printf '%s\n' "$OUT" | tail -n1)" in Success|Success:waiting-host) echo ok ;; *) printf '%s\n' "$OUT" | tail -n1 ;; esac)"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-mtp-off.sh" 2>&1)
+check "Legacy 无 ADB 真 MTP 基线关闭恢复 MTP Framework 目标" "Success|1|MTP" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mtp.gs0')|$(cat "$R/fw_fn" | tr -d '\n')"
+
+setup_legacy_no_adb leg-na-ptp
+ln -s "$R/usb_gadget/g1/functions/ptp.gs1" "$R/usb_gadget/g1/configs/b.1/f1"
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"; printf '0xff60' > "$R/usb_gadget/g1/idProduct"
+printf 'ptp' > "$R/sys_cfg"; printf 'ptp' > "$R/prop_sys.usb.state"
+printf 'PTP\n' > "$R/fw_fn"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-ptp-on.sh" 1 "" "" "" 1 "$(tuple "$LNA" lna.iso 1 1)" 2>&1)
+check "Legacy 无 ADB PTP 基线开启成功" "ok" "$(case "$(printf '%s\n' "$OUT" | tail -n1)" in Success|Success:waiting-host) echo ok ;; *) printf '%s\n' "$OUT" | tail -n1 ;; esac)"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-ptp-off.sh" 2>&1)
+check "Legacy 无 ADB PTP 基线关闭恢复 ptp.gs1 与 PTP 目标" "Success|1|0|PTP|0xff60" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'ptp.gs1')|$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mass_storage')|$(cat "$R/fw_fn" | tr -d '\n')|$(cat "$R/usb_gadget/g1/idProduct")"
+setup_legacy_no_adb leg-na-fwmtp
+# 开启前是充电假 MTP 基线（FW 充电 0），开启后模拟外部把 Framework 切到了 MTP 目标
+ln -s "$R/usb_gadget/g1/functions/mtp.gs0" "$R/usb_gadget/g1/configs/b.1/f1"
+printf '0x2717' > "$R/usb_gadget/g1/idVendor"; printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+printf 'mtp' > "$R/sys_cfg"; printf 'mtp' > "$R/prop_sys.usb.state"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-fwmtp-on.sh" 1 "" "" "" 1 "$(tuple "$LNA" lna.iso 1 1)" 2>&1)
+echo "" > "$(LUN_DIR "$R" 0)/file"
+printf 'MTP\n' > "$R/fw_fn"
+OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-fwmtp-off.sh" 2>&1)
+check "Legacy 无 ADB 充电目标遇 Framework 残留 MTP 时先切回充电并还原链接" "Success|0|CHARGING" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mass_storage')|$(if [ -s "$R/fw_fn" ]; then cat "$R/fw_fn" | tr -d '\n'; else echo CHARGING; fi)"
+unset FAKE_ROOT FAKE_COMMON_ROOT
+
 R="$WORK/no-snap-off"; make_tree "$R" no
 mkdir -p "$R/usb_gadget/g1/functions/ffs.adb"
 ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/f1"
