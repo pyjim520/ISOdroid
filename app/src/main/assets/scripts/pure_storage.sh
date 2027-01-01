@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Debug only. This ROM uses the same FF40 interface for charging and real MTP.
+# Pure F000 storage for HAL V2 ROMs where FF40 serves both charging and real MTP.
 # RootManager prepends gadget_common.sh. Every transition goes through the vendor USB HAL F000 interface.
 fail() { echo "Error: $1"; exit 1; }
 

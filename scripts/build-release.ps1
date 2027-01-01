@@ -31,7 +31,7 @@ param(
     [string]$Mode = 'Dev',
     [string]$VersionName = "",
     [int]$VersionCode = 0,
-    [string]$BaseVersion = '1.3.0',
+    [string]$BaseVersion = '1.3.2',
     [switch]$SkipClean
 )
 

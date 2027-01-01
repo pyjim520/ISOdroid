@@ -217,12 +217,12 @@ data class UsbStorageState(
 
     /**
      * HAL V2 下未开启 USB 调试的充电或临时 MTP 基线。
-     * 仅 Debug 开放；HAL 能力在实际开启前由脚本自检。
+     * HAL 能力与设备白名单在实际开启前由脚本自检。
      */
     val isHalNoAdbBaseline: Boolean
         get() {
             val s = snapshot ?: return false
-            return BuildConfig.DEBUG && snapshotOk && s.isHalNoAdbBaseline
+            return snapshotOk && s.isHalNoAdbBaseline
         }
 
     /** 点击开启时的准入原因码；界面常驻摘要不展示此字段，失败原因通过 Snackbar 一次性反馈。 */

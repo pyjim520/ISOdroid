@@ -13,7 +13,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.util.UUID
 
@@ -130,11 +129,6 @@ class UsbStorageMtpControllerTest {
         id = UUID.randomUUID(), mode = "ISO", path = path, name = "a.iso",
         isSelected = true, isHidden = false, cdrom = true
     )
-
-    @org.junit.Before
-    fun debugVariantOnly() {
-        assumeTrue("F000 baselines are Debug-only", io.github.pyjim520.isodroid.BuildConfig.DEBUG)
-    }
 
     private fun controller(
         backend: FakeBackend,

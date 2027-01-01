@@ -11,7 +11,7 @@ android {
 
     val baseVersion = providers.gradleProperty("baseVersion").orNull
         ?: System.getenv("BASE_VERSION")?.takeIf { it.isNotBlank() }
-        ?: "1.3.0"
+        ?: "1.3.2"
 
     fun gitOutput(vararg args: String): String? = try {
         val proc = ProcessBuilder(listOf("git") + args)
@@ -113,7 +113,7 @@ val gadgetStubsJar by tasks.registering(Jar::class) {
 }
 
 dependencies {
-    debugCompileOnly(files(gadgetStubsJar))
+    compileOnly(files(gadgetStubsJar))
     implementation(libs.androidx.core.ktx)
     implementation(libs.material)
     implementation(libs.androidx.activity)

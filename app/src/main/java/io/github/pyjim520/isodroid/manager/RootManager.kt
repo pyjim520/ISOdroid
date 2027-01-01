@@ -63,9 +63,8 @@ class RootManager(context: Context) {
         return ok
     }
 
-    // The F000 script and app_process entry point are packaged only in Debug.
     private suspend fun pureStorage(args: List<String>, timeoutMs: Long): String {
-        if (!BuildConfig.DEBUG || !isRooted) return "Error: Unsupported USB baseline"
+        if (!isRooted) return "Error: Unsupported USB baseline"
         val result = runScriptAsRoot(
             "pure_storage.sh", args, timeoutMs,
             commandPrefix = "ISO_GADGET_APK=${shellQuote(appContext.applicationInfo.sourceDir)} "

@@ -127,7 +127,7 @@
     <string name="usb_default_functions">请将系统解锁后的默认 USB 模式设为「仅充电」</string>
     <string name="usb_root_unavailable">当前 Root 环境不支持此 USB 切换方式</string>
     <string name="usb_mode_unsupported">当前 USB 模式暂不支持共享</string>
-    <string name="usb_pure_single_iso">关闭 USB 调试时，实验版共享仅支持一个只读 ISO 光盘镜像。</string>
+    <string name="usb_pure_single_iso">关闭 USB 调试时，共享仅支持一个只读 ISO 光盘镜像。</string>
     <string name="msg_err_vendor_override">当前存在其他厂商 USB 组合，无法安全覆盖</string>
     <string name="msg_err_recover_first">USB 模式尚未就绪，请稍后重试开启</string>
     <string name="msg_err_already_sharing">USB 共享已在运行，但装载的镜像与本次选择不同</string>

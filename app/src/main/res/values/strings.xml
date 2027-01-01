@@ -127,7 +127,7 @@
     <string name="usb_default_functions">Set the default USB mode after unlocking to charging only.</string>
     <string name="usb_root_unavailable">This USB mode requires tools unavailable in this root environment.</string>
     <string name="usb_mode_unsupported">Sharing is unavailable in the current USB mode.</string>
-    <string name="usb_pure_single_iso">Experimental USB sharing without debugging supports one read-only ISO at a time.</string>
+    <string name="usb_pure_single_iso">USB sharing without debugging supports one read-only ISO at a time.</string>
     <string name="msg_err_vendor_override">Another vendor USB composition is active and cannot be overridden safely</string>
     <string name="msg_err_recover_first">USB mode is not ready yet. Try enabling again in a moment</string>
     <string name="msg_err_already_sharing">USB sharing is already active with different media</string>

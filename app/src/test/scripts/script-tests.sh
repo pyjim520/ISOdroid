@@ -2282,10 +2282,10 @@ VM_LINE2=$(grep '^VMODE' "$BF_SK")
 check "共享态中重复开启不覆盖原 VMODE 快照" "ptp" "$(printf '%s' "$VM_LINE2" | cut -f2)"
 
 # =====================================================================
-# Debug F000：模拟实测 HAL 回调与 mServerHolder。禁止触发 usbd 或写任何属性。
+# F000 纯存储：模拟实测 HAL 回调与 mServerHolder。禁止触发 usbd 或写任何属性。
 echo "=== houji: HAL NONE -> F000 -> FF40 charge bridge -> optional MTP ==="
 export FAKE_ROOT ISO_UPTIME_FILE
-PURE_SRC="$SRC_DIR/../../../debug/assets/scripts/pure_storage.sh"
+PURE_SRC="$SRC_DIR/pure_storage.sh"
 [ -f "$PURE_SRC" ] || exit 1
 PB="$WORK/purebin"
 mkdir -p "$PB"
@@ -2296,7 +2296,7 @@ echo "5bbbe759f98daddd6f98bd6f13a89180d77009e0b73b4ad5a9e2798c0c6bd743  $1"
 SHIM
 cat > "$PB/app_process" <<'SHIM'
 #!/bin/sh
-[ "$CLASSPATH" = "/fake/debug app.apk" ] && [ "$1" = /system/bin ] &&
+    [ "$CLASSPATH" = "/fake/app.apk" ] && [ "$1" = /system/bin ] &&
     [ "$2" = io.github.pyjim520.isodroid.usb.GadgetClient ] || exit 1
 R=$FAKE_ROOT
 G=$R/usb_gadget/g1
@@ -2375,7 +2375,7 @@ setup_pure() {
     { ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh"; ROOT_SUBST "$R" < "$PURE_SRC"; } > "$R/pure.sh"
 }
 pure_run() {
-    OUT=$(env PATH="$PB:$WORK/halbin:$PATH" ISO_GADGET_APK="/fake/debug app.apk" sh "$R/pure.sh" "$@" 2>&1)
+    OUT=$(env PATH="$PB:$WORK/halbin:$PATH" ISO_GADGET_APK="/fake/app.apk" sh "$R/pure.sh" "$@" 2>&1)
     RC=$?
     LAST=$(printf '%s\n' "$OUT" | tail -1)
 }
