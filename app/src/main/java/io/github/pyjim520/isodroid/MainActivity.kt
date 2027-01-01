@@ -519,7 +519,7 @@ fun HomeScreen(
                         (sharing || selectedCount > 0 || usbState.anyLunHasMedia),
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (!sharing && usbState.anyLunHasMedia) {
+                            if (!sharing && usbState.anyLunHasMedia && !usbState.usbModeConflict) {
                                 TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
                                     usbViewModel.clearResidualMedia(::showUsbResult)
                                 }) { Text(context.getString(R.string.action_clear_residual_media)) }

@@ -53,6 +53,7 @@ object ScriptMessages {
         "Error: USB sharing is already active with different media" to R.string.msg_err_already_sharing,
         "Error: Another USB operation is still in progress" to R.string.msg_err_usb_busy_other,
         "Error: Could not verify USB state" to R.string.status_usb_unverified,
+        "Error: Could not clear USB session record" to R.string.msg_err_session_clear,
         "Error: A LUN still holds media (turn USB sharing off first)" to R.string.msg_err_media_occupied,
         "Error: Could not verify USB state after starting sharing" to R.string.msg_err_start_unverified,
         "Error: USB mode conflict" to R.string.status_usb_mode_conflict,

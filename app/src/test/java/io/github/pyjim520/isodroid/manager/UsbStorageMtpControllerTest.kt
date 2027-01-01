@@ -10,6 +10,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.InternalSerializationApi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -51,8 +52,10 @@ class UsbStorageMtpControllerTest {
         val offMtpArgs = mutableListOf<MtpRestoreSpec?>()
         var recoverCalls = 0
         var silentProp = true
+        var snapshotFails = false
 
-        override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(snap)
+        override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> =
+            if (snapshotFails) Result.failure(java.io.IOException("io")) else Result.success(snap)
         override suspend fun turnOnGadget(
             selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?
         ): String {
@@ -523,13 +526,16 @@ class UsbStorageMtpControllerTest {
         val c = controller(b, store)
         c.refresh()
         assertNotNull(store.read())
-        // 介质清空且外部 MTP 健康存在：会话目标被外部选择取代，自动清除并恢复可开启状态。
+        // 介质清空且外部 MTP 健康存在：仅刷新不清记录；用户主动开启新共享才结束旧意图。
         b.snap = noAdbBaseline().copy(fwCurrentFunctions = "MTP")
         c.refresh()
-        assertNull(store.read())
-        assertFalse(c.state.value.mtpSessionPending)
+        assertNotNull(store.read())
+        assertTrue(c.state.value.mtpSessionPending)
         assertFalse(c.state.value.usbModeConflict)
-        assertNull(c.state.value.startBlockReason)
+        b.turnOnHandler = { it.snap = pureSharing(); "Success" }
+        assertEquals("Success", c.startSharing(listOf(diskItem())))
+        assertEquals(SessionBaseKind.MTP_NO_ADB.wire, store.read()!!.baseKind)
+        assertTrue(b.log.none { it == "turnOff" || it == "recoverOff" })
     }
 
     @Test
@@ -618,9 +624,12 @@ class UsbStorageMtpControllerTest {
         val c = controller(b, store)
         c.refresh()
         assertFalse(c.state.value.recoveryRequired)
-        assertNull(store.read())
-        assertFalse(c.state.value.unsupportedHalBaseline)
-        assertFalse(c.state.value.usbModeConflict)
+        assertNotNull(store.read())
+        assertTrue(c.state.value.mtpSessionPending)
+        assertTrue(b.log.isEmpty())
+        b.turnOnHandler = { it.snap = pureSharing(); "Success" }
+        assertEquals("Success", c.startSharing(listOf(diskItem())))
+        assertEquals(SessionBaseKind.MTP_NO_ADB.wire, store.read()?.baseKind)
         assertTrue(b.log.none { it.contains("turn_off") || it.startsWith("eject:") })
     }
 
@@ -656,6 +665,195 @@ class UsbStorageMtpControllerTest {
         assertNull(AtomicFileMtpSessionStore.parse(raw.substringBefore("BASE_KIND=")))
         assertNull(AtomicFileMtpSessionStore.parse(raw.replace("none", "mtp,adb")))
         assertNull(AtomicFileMtpSessionStore.parse(raw.replace("LINK=1", "LINK=0")))
+    }
+
+    /** 外部把 F000 会话切到系统真 MTP 后的典型快照（ff40 无调试 persist=none；ff48 带调试 persist=adb）。 */
+    private fun externalMtpSnapshot(
+        withAdb: Boolean = false,
+        media: String = "",
+        screenLocked: Boolean = false,
+        unlockedNonZero: Boolean = false,
+        vendor: String = ""
+    ) = noAdbBaseline(fakeMtpLink = true).copy(
+        vidPid = if (withAdb) "0x2717:0xff48" else "0x2717:0xff40",
+        adbLinkPresent = withAdb,
+        vendorUsbConfig = vendor,
+        persistSysUsbConfig = if (withAdb) "adb" else "none",
+        luns = listOf(LunFact("0", media, true, false)),
+        unlockedMode = if (unlockedNonZero) UnlockedUsbMode.NON_ZERO else UnlockedUsbMode.NONE,
+        fwCurrentFunctions = "MTP",
+        fwCurrentApplied = true,
+        fwScreenLocked = screenLocked,
+        fwAdbEnabled = withAdb
+    )
+
+    private fun chargeSession() = StoredMtpSession(
+        boot, "", "0x2717:0xff40", SessionBaseKind.NO_ADB.wire, "none", true
+    )
+
+    @Test
+    fun x08_explicitCleanupOnExternalRealMtpEndsChargeSession() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val b = FakeBackend(externalMtpSnapshot(media = "/a.iso"))
+        val c = controller(b, store)
+        c.refresh()
+        assertNotNull(store.read())
+        assertTrue(c.state.value.mtpSessionPending)
+        assertFalse(c.state.value.usbModeConflict)
+        assertTrue(c.state.value.hasResidualMediaNotSharing)
+
+        assertEquals("Success", c.clearResidualMedia())
+        assertNull(store.read())
+        assertFalse(c.state.value.mtpSessionPending)
+        assertFalse(c.state.value.pureStorageSession)
+        assertFalse(c.state.value.recoveryRequired)
+        assertEquals(listOf("eject:0"), b.log)
+        assertEquals("MTP", b.snap.fwCurrentFunctions)
+
+        // 进程重启后旧冲突不再出现，可直接开启
+        val restarted = controller(b, store)
+        restarted.refresh()
+        assertFalse(restarted.state.value.mtpSessionPending)
+        assertNull(restarted.state.value.startBlockReason)
+        b.turnOnHandler = { it.snap = pureSharing(); "Success" }
+        assertEquals("Success", restarted.startSharing(listOf(diskItem())))
+    }
+
+    @Test
+    fun x08_explicitCleanupAlsoYieldsWhenExternalMtpHasAdbOn() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val b = FakeBackend(externalMtpSnapshot(withAdb = true, media = "/a.iso"))
+        val c = controller(b, store)
+        c.refresh()
+        assertEquals("Success", c.clearResidualMedia())
+        assertNull(store.read())
+        assertFalse(c.state.value.mtpSessionPending)
+        assertFalse(c.state.value.recoveryRequired)
+        assertNotEquals("Error: Recover USB mode before enabling sharing", c.state.value.startBlockReason)
+        assertEquals(listOf("eject:0"), b.log)
+    }
+
+    @Test
+    fun x08_refreshAloneAndStartWithExternalAdbMtpNeverWritesTopology() = runBlocking {
+        // 仅刷新（含编辑、隐藏等内部 refresh）均不抹掉会话
+        val store = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val b = FakeBackend(externalMtpSnapshot(withAdb = true, vendor = "").copy(persistVendorUsbConfig = "adb"))
+        val c = controller(b, store)
+        c.refresh()
+        c.refresh()
+        assertEquals("Success", c.editItem(diskItem(), { it }))
+        assertNotNull(store.read())
+        assertTrue(c.state.value.mtpSessionPending)
+        assertTrue(b.log.isEmpty())
+
+        // 介质已空时点开启：让出旧充电会话，按当前基线原因码返回且不再报“需先恢复 USB 模式”，零拓扑写
+        assertEquals("Error: USB root capability unavailable", c.startSharing(listOf(diskItem())))
+        assertNull(store.read())
+        assertFalse(c.state.value.mtpSessionPending)
+        assertTrue(b.log.isEmpty())
+
+        // 外部 vendor=mass_storage 之外的厂商覆盖也不被开启覆盖
+        val c2 = controller(FakeBackend(externalMtpSnapshot(withAdb = true, vendor = "mtp")), InMemoryMtpSessionStore())
+        assertEquals("Error: Unsupported vendor USB composition override", c2.startSharing(listOf(diskItem())))
+    }
+
+    @Test
+    fun x08_ejectFailureSnapshotFailureAndForeignModesNeverYield() = runBlocking {
+        // 弹出失败
+        val s1 = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val b1 = FakeBackend(externalMtpSnapshot(media = "/a.iso")).apply { ejectFails = true }
+        assertTrue(controller(b1, s1).clearResidualMedia().startsWith("Error"))
+        assertNotNull(s1.read())
+
+        // 弹出后快照不可读
+        val s2 = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val b2 = FakeBackend(externalMtpSnapshot(media = "/a.iso"))
+        val c2 = controller(b2, s2)
+        c2.refresh()
+        b2.ejectItem("0")
+        b2.snapshotFails = true
+        assertTrue(c2.clearResidualMedia().startsWith("Error"))
+        assertNotNull(s2.read())
+
+        // 外部 PTP / RNDIS / applied=false / ADB 物理与逻辑不同步的中间帧均不让出
+        val foreign = listOf(
+            externalMtpSnapshot().copy(ptpLinkPresent = true, fwCurrentFunctions = "PTP"),
+            externalMtpSnapshot().copy(otherFunctionPresent = true, fwCurrentFunctions = "RNDIS"),
+            externalMtpSnapshot().copy(fwCurrentApplied = false),
+            externalMtpSnapshot(withAdb = true).copy(vidPid = "0x2717:0xff40", adbLinkPresent = false),
+            externalMtpSnapshot().copy(vidPid = "0x05c6:0xf000", managedLinkPresent = true)
+        )
+        for (snap in foreign) {
+            val store = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+            val b = FakeBackend(snap)
+            val c = controller(b, store)
+            c.refresh()
+            c.startSharing(listOf(diskItem()))
+            assertNotNull("不应让出: $snap", store.read())
+            c.clearResidualMedia()
+            assertNotNull("清理也不应让出: $snap", store.read())
+        }
+    }
+
+    @Test
+    fun x08_otherSessionKindsAreNeverYielded() = runBlocking {
+        val sessions = listOf(
+            StoredMtpSession(boot, "", "0x2717:0xff40", SessionBaseKind.MTP_NO_ADB.wire, "none", true),
+            StoredMtpSession(boot, "adb", "0x2717:0xff48", SessionBaseKind.MTP.wire, "", false)
+        )
+        for (session in sessions) {
+            for (snap in listOf(noAdbBaseline(), externalMtpSnapshot(withAdb = true), externalMtpSnapshot(media = "/a.iso"))) {
+                val store = InMemoryMtpSessionStore().apply { write(session) }
+                val c = controller(FakeBackend(snap), store)
+                c.refresh()
+                c.startSharing(listOf(diskItem()))
+                assertNotNull(store.read())
+            }
+        }
+    }
+
+    @Test
+    fun x08_sessionChangedBeforeClearIsPreservedAndConflictFrameDoesNotEject() = runBlocking {
+        // 清理过程中会话被外部改写：只保留新记录
+        val inner = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val replacement = StoredMtpSession(boot, "", "0x2717:0xff40", SessionBaseKind.MTP_NO_ADB.wire, "none", true)
+        val swapping = object : MtpSessionStore by inner {
+            override fun read(): StoredMtpSession? {
+                inner.read()
+                return replacement
+            }
+        }
+        val c = controller(FakeBackend(externalMtpSnapshot(media = "/a.iso")), swapping)
+        assertEquals("Success", c.clearResidualMedia())
+
+        // 冲突过渡帧拒绝弹出介质
+        val store2 = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val conflictSnap = externalMtpSnapshot(media = "/a.iso").copy(
+            managedLinkPresent = true, vendorUsbConfig = "mass_storage", vidPid = "0x05c6:0xf000"
+        )
+        val b2 = FakeBackend(conflictSnap)
+        val c2 = controller(b2, store2)
+        assertEquals("Error: USB mode conflict", c2.clearResidualMedia())
+        assertTrue(b2.log.isEmpty())
+        assertNotNull(store2.read())
+    }
+
+    @Test
+    fun x08_clearFailureKeepsSnapshotReadableAndReportsSessionError() = runBlocking {
+        val inner = InMemoryMtpSessionStore().apply { write(chargeSession()) }
+        val failing = object : MtpSessionStore by inner {
+            override fun clear() { throw java.io.IOException("disk full") }
+        }
+        val b = FakeBackend(externalMtpSnapshot(media = "/a.iso"))
+        val c = controller(b, failing)
+        c.refresh()
+        assertEquals("Error: Could not clear USB session record", c.clearResidualMedia())
+        assertTrue(c.state.value.snapshotOk)
+        assertNotNull(c.state.value.snapshot)
+        assertTrue(c.state.value.mtpSessionPending)
+        assertNotNull(inner.read())
+        assertEquals(listOf("eject:0"), b.log)
+        assertTrue(c.refresh().let { c.state.value.snapshotOk })
     }
 
     @Test

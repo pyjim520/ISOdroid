@@ -135,6 +135,7 @@
     <string name="msg_err_usb_budget">USB 操作超时，请刷新核验设备状态</string>
     <string name="msg_err_usb_changed">准备期间 USB 模式已变化，请检查系统 USB 设置后重试</string>
     <string name="msg_err_usb_clock">无法读取设备计时器，已停止 USB 操作</string>
+    <string name="msg_err_session_clear">会话状态记录更新失败，请刷新检查设备当前状态</string>
     <string name="msg_err_script_timeout">操作超时（限制 %1$s 毫秒），已自动终止本次调用</string>
 
     <!-- gadget_common.sh -->

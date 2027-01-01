@@ -135,6 +135,7 @@
     <string name="msg_err_usb_budget">USB operation timed out. Refresh to check the device state.</string>
     <string name="msg_err_usb_changed">USB mode changed during setup. Check the system USB settings before retrying.</string>
     <string name="msg_err_usb_clock">USB operation stopped because the device clock could not be read.</string>
+    <string name="msg_err_session_clear">Could not update the USB session record. Refresh to check the device state.</string>
     <string name="msg_err_script_timeout">Operation timed out (limit %1$s ms)</string>
 
     <!-- gadget_common.sh -->

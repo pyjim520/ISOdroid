@@ -244,6 +244,8 @@ data class UsbStorageState(
                     "Error: USB root capability unavailable"
                 mtpSessionPending -> "Error: Recover USB mode before enabling sharing"
                 foreignMode -> "Error: Unsupported USB baseline"
+                s.fwCurrentFunctions == "MTP" && s.fwCurrentApplied == true &&
+                    s.mtpLinkCount == 1 && s.transferLinkPresent -> "Error: Unsupported USB baseline"
                 else -> "Error: Could not verify USB state"
             }
         }
