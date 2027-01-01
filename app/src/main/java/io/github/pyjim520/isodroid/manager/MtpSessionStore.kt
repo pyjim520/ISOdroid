@@ -5,11 +5,17 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 
-/** 会话目标：带调试的临时 MTP、关闭调试的充电、关闭调试的临时 MTP。 */
+/**
+ * 会话目标：带调试的临时 MTP、关闭调试的充电、关闭调试的临时 MTP、厂商组合（充电 + ADB）基线。
+ *
+ * `vendor_charging` 只用于记录「在已核验的仅充电 + USB 调试基线上开启了共享」这一恢复意图，
+ * 让进程被杀后仍能把设备收回该基线；它**绝不**作为 baseKind 传给任何 Shell 脚本。
+ */
 enum class SessionBaseKind(val wire: String) {
     MTP("mtp"),
     NO_ADB("f000_charge"),
-    MTP_NO_ADB("f000_mtp");
+    MTP_NO_ADB("f000_mtp"),
+    VENDOR_CHARGING("vendor_charging");
 
     companion object {
         fun fromWire(value: String): SessionBaseKind? = entries.firstOrNull { it.wire == value }
@@ -32,7 +38,18 @@ data class MtpBaseSpec(
             SessionBaseKind.NO_ADB, SessionBaseKind.MTP_NO_ADB -> {
                 require(origVendorConfig.isEmpty() && origPersistSys == "none" && origMtpLink && expectedVidPid == "0x2717:0xff40")
             }
+            // 厂商组合基线：原持久偏好必须是 adb、原拓扑不是 F000 假 MTP 链接，
+            // 且 VID/PID 必须落在「充电 + ADB」身份上（不能是 MTP / 纯存储 / 共享 PID）。
+            SessionBaseKind.VENDOR_CHARGING -> {
+                require(origPersistSys == "adb" && !origMtpLink)
+                require(expectedVidPid.lowercase().substringAfter(':') !in VENDOR_CHARGING_FORBIDDEN_PIDS)
+            }
         }
+    }
+
+    private companion object {
+        /** 不允许作为厂商组合基线身份的 PID：MTP（ff40/ff48）、PTP（ff10/ff18）、共享（9015）。 */
+        val VENDOR_CHARGING_FORBIDDEN_PIDS = setOf("0xff40", "0xff48", "0xff10", "0xff18", "0x9015")
     }
 }
 
@@ -57,8 +74,18 @@ data class StoredMtpSession(
     val origPersistSys: String = "",
     val origMtpLink: Boolean = false
 ) {
-    val usesNoAdbBaseline: Boolean get() = baseKind != SessionBaseKind.MTP.wire
-    val expectedFunction: String get() = if (baseKind == SessionBaseKind.NO_ADB.wire) "CHARGING" else "MTP"
+    /** 是否 F000 无 ADB 基线会话：只认两种 F000 枚举值，`vendor_charging` 不是纯存储会话。 */
+    val usesNoAdbBaseline: Boolean
+        get() = baseKind == SessionBaseKind.NO_ADB.wire || baseKind == SessionBaseKind.MTP_NO_ADB.wire
+
+    /** 是否厂商组合（充电 + ADB）基线会话；恢复目标是充电，不走 `pure_storage.sh`。 */
+    val isVendorCharging: Boolean get() = baseKind == SessionBaseKind.VENDOR_CHARGING.wire
+
+    val expectedFunction: String
+        get() = when (baseKind) {
+            SessionBaseKind.NO_ADB.wire, SessionBaseKind.VENDOR_CHARGING.wire -> "CHARGING"
+            else -> "MTP"
+        }
 
     fun toSpec(): MtpRestoreSpec = MtpRestoreSpec(origVendorConfig, expectedVidPid, baseKind, origPersistSys, origMtpLink)
 }

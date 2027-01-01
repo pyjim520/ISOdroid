@@ -31,8 +31,10 @@ import java.util.UUID
  * 7. 相同 PID 0xff40 下由 Framework current_functions 决定恢复目标（X03）。
  * 8. 会话意图写入失败时零设备写入（M02 安全底线）。
  *
- * 基线冻结说明：本文件冻结「当前实现」的真实行为。B1 才把 VendorCharging 演进为
- * 独立的 vendor_charging 会话记录，对应断言在用例注释里标注了演进点。
+ * 基线演进说明：A1 阶段本文件冻结的「VendorCharging 不写会话」是当时实现的真实行为；
+ * B1 已把 VendorCharging 演进为独立的 vendor_charging 会话记录（M03），对应断言已按新契约
+ * 迁移为 `halVendorChargingPlanPersistsVendorChargingSessionAndClearsOnChargingRestore`，
+ * 保护的用户风险不变：进程被杀后仍能把设备收回厂商充电基线，且绝不给 Shell 传 vendor_charging。
  */
 @OptIn(InternalSerializationApi::class)
 class UsbStrategyBaselineTest {
@@ -574,10 +576,23 @@ class UsbStrategyBaselineTest {
     // ---------- 6. HAL 四种计划的会话类型与预算隔离 ----------
 
     @Test
-    fun halVendorChargingPlanKeepsSessionStoreUntouched() = runBlocking {
+    fun halVendorChargingPlanPersistsVendorChargingSessionAndClearsOnChargingRestore() = runBlocking {
+        // B1（M03）演进自 halVendorChargingPlanKeepsSessionStoreUntouched：
+        // VendorCharging 从「不写会话存储」改为「写拓扑前先落盘独立 vendor_charging 恢复意图」，
+        // 于是进程被杀后仍知道要收回厂商充电基线；但 Shell 侧基线参数仍必须为 null
+        // —— 绝不把 vendor_charging 这个 baseKind 交给任何脚本。
         val store = CountingSessionStore()
         val b = FakeBackend(halChargingBaseline())
-        b.turnOnHandler = { it.snap = halSharing(); "Success" }
+        b.turnOnHandler = {
+            // 先落盘、后写设备：后端被调用的这一刻磁盘上必须已经是 vendor_charging。
+            val stored = requireNotNull(store.peek) { "开启前必须已落盘 vendor_charging 意图" }
+            assertEquals("开启前必须已落盘 vendor_charging 意图", "vendor_charging", stored.baseKind)
+            assertEquals("原持久偏好必须是 adb", "adb", stored.origPersistSys)
+            assertFalse("原拓扑不是 F000 假 MTP 链接", stored.origMtpLink)
+            assertFalse("vendor_charging 不是 F000 纯存储会话", stored.usesNoAdbBaseline)
+            it.snap = halSharing()
+            "Success"
+        }
         b.turnOffHandler = { it.snap = halChargingBaseline(); "Success" }
         val c = controller(b, store)
         c.refresh()
@@ -585,16 +600,34 @@ class UsbStrategyBaselineTest {
 
         assertEquals("Success", c.startSharing(listOf(isoItem())))
 
-        // 基线冻结：当前实现 VendorCharging 不写 MtpSessionStore；B1 目标演进为独立 vendor_charging 记录。
-        assertNull("VendorCharging 现状不得留下 HAL MTP 会话", store.peek)
-        assertEquals("VendorCharging 现状不得写会话存储", 0, store.writes)
-        assertNull("VendorCharging 开启不得携带 mtpBase", b.onMtpArgs.single())
+        val stored = requireNotNull(store.peek) { "VendorCharging 开启必须落盘 vendor_charging 会话" }
+        assertEquals("vendor_charging", stored.baseKind)
+        assertEquals("原持久偏好必须是 adb", "adb", stored.origPersistSys)
+        assertEquals("原厂商组合是基础值", "", stored.origVendorConfig)
+        assertFalse("原拓扑不是 F000 假 MTP 链接", stored.origMtpLink)
+        assertEquals("会话核验身份必须是充电+ADB 基线 VID/PID", halChargingVidPid, stored.expectedVidPid)
+        assertTrue("vendor_charging 必须被识别为厂商充电会话", stored.isVendorCharging)
+        assertFalse("vendor_charging 不是 F000 纯存储会话", stored.usesNoAdbBaseline)
+        assertEquals("vendor_charging 的功能目标是充电", "CHARGING", stored.expectedFunction)
+        assertEquals("VendorCharging 开启只写一次会话记录", 1, store.writes)
+
+        assertNull("vendor_charging 绝不能作为 mtpBase 传给 Shell", b.onMtpArgs.single())
+        assertNull("VendorCharging 开启请求的 mtpBase 必须为 null", b.planRequests.single().mtpBase)
+        assertEquals("VendorCharging 开启必须携带固定计划", UsbPlanKind.VENDOR_CHARGING, b.planRequests.single().plan)
 
         assertEquals("Success", c.stopSharing())
+
+        val off = b.stopRequests.single()
+        assertEquals("vendor_charging 关闭必须落回 CHARGING 目标", UsbRestoreTarget.CHARGING, off.target)
+        assertNull("CHARGING 目标不得携带任何会话恢复参数", off.mtpRestore)
         assertNull("VendorCharging 关闭无会话恢复目标", b.offMtpArgs.single())
-        assertTrue("关闭后回到充电基线", c.state.value.isHalSupportedBaseline)
-        assertFalse(c.state.value.recoveryRequired)
-        assertEquals("VendorCharging 现状全程不写会话存储", 0, store.writes)
+        assertFalse("普通关闭请求不得标记 recover", off.recover)
+        assertNull("恢复到干净充电基线后磁盘会话必须被清除", store.peek)
+        assertEquals("会话只清除一次", 1, store.clears)
+        assertEquals("关闭过程不得再写会话记录", 1, store.writes)
+        assertFalse("会话不再 pending", c.state.value.mtpSessionPending)
+        assertFalse("关闭后不得要求恢复", c.state.value.recoveryRequired)
+        assertTrue("关闭后回到充电+ADB 基线", c.state.value.isHalSupportedBaseline)
     }
 
     @Test

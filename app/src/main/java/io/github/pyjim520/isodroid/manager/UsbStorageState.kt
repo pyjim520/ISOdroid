@@ -169,7 +169,14 @@ data class UsbStorageState(
     /** 存在尚未核验完成的会话恢复目标。 */
     val mtpSessionPending: Boolean = false,
     /** 经同一 boot 的会话与原始身份核实，静默准备后尚未发布共享。 */
-    val interruptedMtpPreparation: Boolean = false
+    val interruptedMtpPreparation: Boolean = false,
+    /**
+     * 本次核验已读到可信 USB 物理快照，但会话记录读取/损坏异常（M01–M04）。
+     *
+     * 此时绝不把旧内存会话或损坏会话当作恢复目标：新开启与显式盲恢复在锁内被拒绝，
+     * 安全弹出与普通关闭照常可用；下一次成功读取会话后自动清除该标记。
+     */
+    val sessionReadError: Boolean = false
 ) {
     /** 本应用正在共享：UDC 已绑定且受管链接存在。 */
     val isSharing: Boolean
@@ -253,7 +260,11 @@ data class UsbStorageState(
      * 原因码字符串即现行 UI/脚本消息契约（`ScriptMessages` 已映射中英文），不在此处新增。
      */
     val startBlockReason: String?
-        get() = UsbStrategyResolver.startBlockReason(this)
+        get() = if (sessionReadError) {
+            "Error: Could not clear USB session record"
+        } else {
+            UsbStrategyResolver.startBlockReason(this)
+        }
 
     val unsupportedHalBaseline: Boolean get() = startBlockReason != null
 }

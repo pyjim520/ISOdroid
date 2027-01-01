@@ -268,7 +268,11 @@ class UsbStorageMtpControllerTest {
     }
 
     @Test
-    fun unreadableSessionOrUnknownBootNeverDispatchesChargingOrEjects() = runBlocking {
+    fun unreadableSessionOrUnknownBootKeepsSnapshotAndBlocksStartAndExplicitRecover() = runBlocking {
+        // B1（M01/M02）迁移自 unreadableSessionOrUnknownBootNeverDispatchesChargingOrEjects：
+        // 会话记录不可读或 bootId 未知时，USB 物理快照不再被作废，而是降级成 sessionReadError：
+        // 快照保留、mtpSessionPending=true、verifiedMtpSession=null；新开启与显式盲恢复在锁内被拒绝，
+        // 绝不把读取异常折叠成「无会话 → 充电」去写拓扑。保护的风险不变：不可读会话期间零设备写入。
         val unreadable = object : MtpSessionStore by InMemoryMtpSessionStore() {
             override fun read(): StoredMtpSession? = throw java.io.IOException("read failed")
         }
@@ -276,12 +280,40 @@ class UsbStorageMtpControllerTest {
         for (session in listOf(unreadable, saved)) {
             val b = FakeBackend(sharingFromMtp())
             val c = controller(b, session, bootProvider = { if (session === saved) "" else boot })
-            assertTrue(c.stopSharing().startsWith("Error"))
-            assertTrue(b.log.isEmpty())
-            assertFalse(c.state.value.snapshotOk)
+
+            c.refresh()
+
+            val s = c.state.value
+            assertTrue("会话不可读不得作废 USB 物理快照", s.snapshotOk)
+            assertNotNull("必须保留真实 USB 快照", s.snapshot)
+            assertTrue("必须标记会话读取错误", s.sessionReadError)
+            assertTrue("读取错误期间必须保留待恢复标记", s.mtpSessionPending)
+            assertEquals(
+                "UI 侧必须禁止新开启并给出稳定原因码",
+                "Error: Could not clear USB session record",
+                s.startBlockReason
+            )
+
+            assertEquals(
+                "Error: Could not clear USB session record",
+                c.startSharing(listOf(diskItem()))
+            )
+            assertEquals("读取错误期间绝不得开启设备写入", 0, b.log.count { it == "turnOn" })
+
+            assertEquals(
+                "Error: Could not clear USB session record",
+                c.recoverUsbMode()
+            )
+            assertEquals("普通关闭同样不得把读取异常折叠成充电写拓扑", "Error: Could not clear USB session record", c.stopSharing())
+            assertEquals(
+                "读取错误期间绝不得盲用旧会话发恢复写入",
+                0,
+                b.log.count { it == "turnOff" || it == "recoverOff" }
+            )
+            assertEquals("读取错误期间不得弹出任何 LUN", 0, b.log.count { it.startsWith("eject:") })
             assertFalse(c.state.value.busy)
         }
-        assertNotNull(saved.read())
+        assertNotNull("不可读记录本身不得被当成「无会话」清掉", saved.read())
     }
 
     @Test
