@@ -52,7 +52,7 @@ keytool -genkeypair -v \
 
 可选参数：
 - `-VersionCode <整数>`：覆盖默认的 `1000 + 提交总数`。
-- `-BaseVersion <版本>`：Dev 模式的基准版本号，默认 `1.3.0`。
+- `-BaseVersion <版本>`：Dev 模式的基准版本号，默认 `1.3.3`。
 - `-SkipClean`：跳过 `clean` 做增量构建（更快）。
 
 脚本会自动完成：

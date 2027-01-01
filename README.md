@@ -13,6 +13,8 @@ This repository is an independently maintained fork of [rodrig20/ISOdroid](https
 - **Dual-language UI**: Simplified Chinese (`zh-CN`) and English follow the system locale.
 - **Per-image LUN options**: CD-ROM mode or read-only/read-write disk mode, custom USB manufacturer / product / serial strings, and LUN limit configuration with kernel probing.
 - **Native mode switching with ADB preserved**: On ROMs that provide an `sys.usb.config=mass_storage,adb` init rule, switching is delegated to Android's init rules so ADB (`adbd`) stays running. ROMs without that rule use a bounded manual fallback that keeps the `f1` (ADB) / `f2` (mass storage) interface order.
+- **No-ADB baselines & pure storage**: On supported USB Gadget HAL V2 ROMs you can share from a charging baseline without USB debugging; on verified profiles (currently Xiaomi 14 / `houji`) a pure-storage mode exposes a single read-only ISO (`F000`) while keeping USB debugging off, and restores charging or the previous file-transfer mode on close.
+- **Controlled recovery & session repair**: Explicit Restore USB mode, external-MTP session handoff, and a user-confirmed session record reset safely clean residual media and link residue without overriding external USB changes.
 - **Power management**: Pause charging when your kernel exposes a supported control node.
 
 ## Requirements
@@ -39,7 +41,7 @@ This repository is an independently maintained fork of [rodrig20/ISOdroid](https
 
 ## Notes & Known Constraints
 
-- **Stopping sharing**: Writable images must be ejected cleanly on the PC before stopping. If the host still holds media open, stopping is refused so cached writes are not lost.
+- **Stopping sharing**: Eject writable images cleanly on the PC before stopping sharing. If the host still locks a LUN during eject, ISOdroid refuses forced unbinding by default to protect cached writes; on kernels with forced eject support, you can explicitly confirm a force eject from the prompt.
 - **`ro.boot.ramdump` property**: On ROMs with `ro.boot.ramdump=enable`, enabling sharing sets this runtime property to `disable` via `resetprop` in memory only. A reboot restores the system default.
 - **More than 8 LUNs on Linux**: Linux's `usb-storage` driver scans LUNs 0–7 by default per SCSI device. If your kernel supports more LUNs (the app probes up to 32 depending on kernel support), rescan the SCSI host to see LUNs 8+ (replace `host0` with your host and adjust the range to your LUN count):
   ```bash

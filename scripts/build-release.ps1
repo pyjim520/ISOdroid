@@ -15,7 +15,7 @@
     显式整数版本号。默认 1000 + git 提交总数，始终大于历史内部构建号。
 
 .PARAMETER BaseVersion
-    未指定 VersionName 时的基准版本号，默认 1.3.0。
+    未指定 VersionName 时的基准版本号，默认 1.3.3。
 
 .PARAMETER SkipClean
     跳过 clean，做增量构建。

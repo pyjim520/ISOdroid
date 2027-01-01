@@ -500,7 +500,7 @@ class UsbStorageController(
     /**
      * 把仍被内核占用且关联成立的镜像采纳为「已选中」。
      *
-     * 与旧实现的关键区别：不再用路径字符串去匹配记录 —— 那在本设备上必然失败。
+     * 此处按 LUN 槽位与已核验关联记录匹配介质，不依赖 backing 路径字符串相等（挂载命名空间变化时路径可能不同）。
      */
     private suspend fun adoptSelectionLocked(
         valid: List<MountAssociation>
@@ -624,7 +624,7 @@ class UsbStorageController(
             var sessionForStart: StoredMtpSession? = null
             // 准入与会话基线类型统一由 UsbStrategyResolver 判定：界面 startBlockReason 与这里锁内准入
             // 共用同一份原因码核心，不再各自维护一套规则。恢复块之后一律用刷新后的最新快照 ——
-            // 旧变量 preSnapshot 可能还停在恢复前的中间帧（原实现读的 isHalNoAdbBaseline 已是新的）。
+            // 恢复完成后统一使用刷新后的最新快照判断后续分支，避免引用恢复前捕获的旧快照。
             val admission = _state.value
             val admissionSnapshot = admission.snapshot
                 ?: return@withLock "Error: Could not verify USB state"
@@ -659,7 +659,7 @@ class UsbStorageController(
                 }
                 is UsbDecision.Reject -> {
                     val e = decision.reason
-                    // 与旧实现一致：只有「纯存储需要恰好一个 ISO」这一条不写 lastError。
+                    // 纯存储「需要恰好一个 ISO」由界面状态原因码呈现，此处不重复写入 lastError。
                     if (e != UsbStrategyResolver.ReasonCodes.PURE_STORAGE_REQUIRES_ONE_ISO) {
                         _state.value = _state.value.copy(lastError = e)
                     }
@@ -1285,14 +1285,14 @@ class UsbStorageController(
             )) {
                 is UsbDecision.Reject -> {
                     val e = decision.reason
-                    // 旧实现只在「有介质却要显式恢复」时写入 lastError，其余预检拒绝不写。
+                    // 仅在有残留介质且显式恢复失败时写入 lastError；其余预检拒绝通过界面状态原因呈现。
                     if (e == UsbStrategyResolver.ReasonCodes.MEDIA_MOUNTED_BEFORE_RECOVERY) {
                         _state.value = _state.value.copy(lastError = e)
                     }
                     return@withLock e
                 }
                 is UsbDecision.NoOpAlreadySatisfied -> {
-                    // 旧按钮排队期间可能已经切到正常空共享或系统 MTP，不得强行关闭。
+                    // 等待锁期间 USB 状态可能已变为正常空共享或系统 MTP；锁内须按最新快照判定，不强行关闭。
                     if (explicitRecover && isHal && target != UsbRestoreTarget.MTP &&
                         target != UsbRestoreTarget.NO_ADB && !pre.isSharing &&
                         !pre.systemModeActive && !halBaselineRestored(pre)
