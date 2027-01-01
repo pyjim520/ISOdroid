@@ -68,6 +68,14 @@ SHIM
     cat > "$WORK/bin/setprop" <<'SHIM'
 #!/usr/bin/env bash
 printf 'setprop:%s=%s\n' "$1" "$2" >> "$FAKE_ROOT/setprop.log"
+# HAL V2 模型（sys.usb.configfs=2）：vendor 组合由厂商 USB HAL 消费并重建物理拓扑，
+# 写属性本身不碰 configfs（与 Legacy 的 init.usb.configfs.rc 规则相反）。
+if [ "$1" = "vendor.usb.config" ] &&
+   [ "$(cat "$FAKE_ROOT/prop_sys.usb.configfs" 2>/dev/null | tr -d '\r\n')" = "2" ]; then
+    printf '%s' "$2" > "$FAKE_ROOT/prop_vendor.usb.config"
+    "$FAKE_ROOT/sim_hal_compose.sh" "$2"
+    exit 0
+fi
 if [ "$1" != "sys.usb.config" ]; then exit 0; fi
 printf '%s' "$2" > "$FAKE_ROOT/prop_sys.usb.config"
 # init.usb.configfs.rc triggers:
@@ -120,6 +128,13 @@ SHIM
 [ "$1" = "usb" ] || exit 0
 G="$FAKE_ROOT/usb_gadget/g1"
 CFG="$G/configs/b.1"
+# HAL V2（sys.usb.configfs=2）设备上 init 规则不拥有拓扑：Framework 请求只是转给厂商
+# USB HAL，链接/VID-PID/UDC 由 sim_hal_compose.sh 按 vendor.usb.config 重建。
+# 本矩阵的 HAL 对照模型走 vendor.usb.config 主动请求路径，不依赖这条分支。
+if [ "$(cat "$FAKE_ROOT/prop_sys.usb.configfs" 2>/dev/null | tr -d '\r\n')" = "2" ]; then
+    printf 'svc:usb:setFunctions:%s\n' "${3:-}" >> "$FAKE_ROOT/svc.log"
+    exit 0
+fi
 # Official HAL tears down UDC binding before recomposing symlinks (ln shim rejects symlink while UDC non-empty).
 : > "$G/UDC"
 for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
@@ -156,8 +171,17 @@ SHIM
 # Simulate configfs "cannot symlink while bound" via wrapper around ln.
 setup_ln_shim() {
     REAL_LN=$(command -v ln)
+    printf '%s' "$REAL_LN" > "$WORK/real_ln"
+    # 只有 HAL V2 模型需要「HAL 直接调用真 ln」的绝对路径；Legacy 模型保持原样不落文件。
+    if [ "$(cat "$FAKE_ROOT/prop_sys.usb.configfs" 2>/dev/null | tr -d '\r\n')" = "2" ]; then
+        printf '%s' "$REAL_LN" > "$FAKE_ROOT/real_ln"
+    fi
     cat > "$WORK/bin/ln" <<SHIM
 #!/usr/bin/env bash
+# HAL V2 模型才记录脚本自身的 ln 调用（用于证明脚本没有手工重链）；Legacy 模型行为不变。
+if [ "\$(cat "\$FAKE_ROOT/prop_sys.usb.configfs" 2>/dev/null | tr -d '\\r\\n')" = "2" ]; then
+    printf 'ln:%s\n' "\$*" >> "\$FAKE_ROOT/ln.log"
+fi
 UDC=\$(cat "\$FAKE_ROOT/usb_gadget/g1/UDC" 2>/dev/null | tr -d '[:space:]')
 if [ -n "\$UDC" ]; then
     for a in "\$@"; do
@@ -175,7 +199,8 @@ SHIM
 
 # Create a fake ROM model:
 # $1 root dir
-# $2 model name: mi10u_legacy | aosp_modern | bare_lun_kernel | no_hal_service
+# $2 model name: mi10u_legacy | legacy_aosp_unfought | bare_lun_kernel | no_hal_service
+#                | hal_v2_charging
 setup_rom_model() {
     local root="$1" model="$2"
     rm -rf "$root"
@@ -193,6 +218,8 @@ setup_rom_model() {
     printf '0x2717' > "$root/usb_gadget/g1/idVendor"
     printf '0xff48' > "$root/usb_gadget/g1/idProduct"
     printf '1' > "$root/prop_sys.usb.ffs.ready"
+    # 本矩阵四个模型全部验证 Legacy 机制（sys.usb.configfs=1），不计入 HAL 验收。
+    printf '1' > "$root/prop_sys.usb.configfs"
     printf 'adb' > "$root/prop_sys.usb.config"
     printf 'adb' > "$root/prop_sys.usb.state"
     printf '1' > "$root/adbd_running"
@@ -268,8 +295,8 @@ SIM
             printf '[init.svc.vendor.usb-hal-1-2]: [running]\n' > "$root/props"
             sh "$root/sim_config_links.sh" mtp,adb
             ;;
-        aosp_modern)
-            # Mi 14 / AOSP style: ramdump disabled, HAL does not aggressively fight links.
+        legacy_aosp_unfought)
+            # Legacy 机制下 ramdump 关闭、后台 USB HAL 不主动重建链接（sys.usb.configfs=1，非 HAL V2）。
             echo "1" > "$root/hal_running"
             printf 'disable' > "$root/prop_ro.boot.ramdump"
             printf 'mtp,adb' > "$root/prop_sys.usb.config"
@@ -295,6 +322,9 @@ SIM
             ;;
         no_hal_service)
             # ROM without a running vendor USB HAL background service.
+            # 这里刻意不设置 sys.usb.configfs（属性缺失=空串）：usb_hal_mode 对非 "2" 的值
+            # 一律回退 Legacy，与显式 configfs=1 的另外三个模型构成两种 Legacy 形态。
+            rm -f "$root/prop_sys.usb.configfs"
             echo "0" > "$root/hal_running"
             printf 'disable' > "$root/prop_ro.boot.ramdump"
             printf 'mtp,adb' > "$root/prop_sys.usb.config"
@@ -305,6 +335,68 @@ SIM
 exit 0
 SIM
             ;;
+        hal_v2_charging)
+            # HAL V2 显式对照（sys.usb.configfs=2）：厂商 USB HAL 拥有链接/VID-PID/UDC。
+            # 物理基线是「充电 + ADB」：configs/b.1 下只有 f1→functions/ffs.adb，
+            # 无 MTP/PTP 链接、无 mass_storage 链接，idProduct 不用 MTP/充电保留值
+            # （hal_base_topology_ok 拒绝 ff40/ff48/ff10/ff18 与空值）。
+            echo "1" > "$root/hal_running"
+            printf 'disable' > "$root/prop_ro.boot.ramdump"
+            printf '2' > "$root/prop_sys.usb.configfs"
+            printf 'adb' > "$root/prop_sys.usb.config"
+            printf 'adb' > "$root/prop_sys.usb.state"
+            printf 'adb' > "$root/prop_persist.sys.usb.config"
+            : > "$root/prop_vendor.usb.config"
+            : > "$root/prop_persist.vendor.usb.config"
+            printf '[init.svc.vendor.usb-hal-2-0]: [running]\n' > "$root/props"
+            printf '0x2717' > "$root/usb_gadget/g1/idVendor"
+            printf '0x4e11' > "$root/usb_gadget/g1/idProduct"
+            printf '0x2717' > "$root/hal_orig_idVendor"
+            printf '0x4e11' > "$root/hal_orig_idProduct"
+            ln -s "$root/usb_gadget/g1/functions/ffs.adb" "$root/usb_gadget/g1/configs/b.1/f1"
+            printf 'a600000.dwc3' > "$root/usb_gadget/g1/UDC"
+            printf 'configured' > "$root/class/udc/a600000.dwc3/state"
+            : > "$root/hal_compose.log"
+            : > "$root/ln.log"
+            # 厂商 USB HAL 的组合执行：属性请求 → 解绑 UDC → 按 vendor.usb.config 重建
+            # 链接与 VID/PID → 重新绑定。整个拓扑切换由 HAL 完成，脚本不碰 configfs。
+            cat > "$root/sim_hal_compose.sh" <<'SIM'
+#!/usr/bin/env bash
+G="$FAKE_ROOT/usb_gadget/g1"
+CFG="$G/configs/b.1"
+LN=$(cat "$FAKE_ROOT/real_ln" 2>/dev/null)
+VC="${1:-$(cat "$FAKE_ROOT/prop_vendor.usb.config" 2>/dev/null | tr -d '\r\n')}"
+printf 'hal_compose vendor=%s\n' "$VC" >> "$FAKE_ROOT/hal_compose.log"
+: > "$G/UDC"
+for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+case "$VC" in
+    mass_storage)
+        printf '0x05C6' > "$G/idVendor"
+        printf '0x9015' > "$G/idProduct"
+        "$LN" -sf "$G/functions/ffs.adb" "$CFG/f1"
+        "$LN" -sf "$G/functions/mass_storage.0" "$CFG/f2"
+        ;;
+    *)
+        # 清空/回到基础值：撤回覆盖，恢复原厂充电基线身份与纯 ADB 拓扑。
+        printf '%s' "$(cat "$FAKE_ROOT/hal_orig_idVendor")" > "$G/idVendor"
+        printf '%s' "$(cat "$FAKE_ROOT/hal_orig_idProduct")" > "$G/idProduct"
+        "$LN" -sf "$G/functions/ffs.adb" "$CFG/f1"
+        ;;
+esac
+printf 'a600000.dwc3' > "$G/UDC"
+printf 'configured' > "$FAKE_ROOT/class/udc/a600000.dwc3/state"
+SIM
+            # HAL tick：只在 UDC 被外部清空时按当前 vendor 组合重新发布（HAL 抢占/重连）。
+            cat > "$root/sim_hal_tick.sh" <<'SIM'
+#!/usr/bin/env bash
+G="$FAKE_ROOT/usb_gadget/g1"
+[ "$(cat "$FAKE_ROOT/hal_running" 2>/dev/null)" = "1" ] || exit 0
+[ -n "$(cat "$G/UDC" 2>/dev/null | tr -d '[:space:]')" ] && exit 0
+"$FAKE_ROOT/sim_hal_compose.sh" "$(cat "$FAKE_ROOT/prop_vendor.usb.config" 2>/dev/null | tr -d '\r\n')"
+exit 0
+SIM
+            chmod +x "$root/sim_hal_compose.sh" "$root/sim_hal_tick.sh"
+            ;;
     esac
 
     setup_shims
@@ -312,6 +404,27 @@ SIM
     mkdir -p "$root/media"
     : > "$root/media/a.iso"
     : > "$root/media/b.img"
+}
+
+# 按「第一个 Success 行」的相对位置取 STATE 块尾部字段，绝不写死绝对行号
+# （LUN 数量会改变行号，但 read_gadget_state.sh 第 318–325 行固定在第一个 Success 前
+#  依次输出 VENDOR, PERSIST_VENDOR, HAL_MANAGED, ADB_LINK, TRANSFER_LINK, VID:PID, OTHER_LINK）。
+#   back=1 otherFunctionPresent | 2 vidPid | 3 transferLinkPresent
+#   back=4 adbLinkPresent       | 5 halManaged | 6 persistVendorUsbConfig | 7 vendorUsbConfig
+state_field_before_success() {
+    printf '%s\n' "$1" | awk -v back="$2" '
+        $0 == "Success" { split_at = NR; seen = 1; exit }
+        { buf[NR] = $0 }
+        END {
+            if (!seen || split_at - back < 1) { print "<missing>"; exit }
+            print buf[split_at - back]
+        }'
+}
+
+# 统计文件里匹配的行数；文件不存在时按 0 计。
+count_lines() {
+    if [ ! -f "$1" ]; then echo 0; return 0; fi
+    grep -c -- "$2" "$1" 2>/dev/null || true
 }
 
 TUPLE() { printf '%s\t%s\t%s\t%s' "$1" "$2" "$3" "$4"; }
@@ -328,6 +441,15 @@ run_cycle() {
     local INIT_SNAP
     INIT_SNAP=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-read.sh")
     check "[$model] 初始状态可读且非共享中" "Success" "$(printf '%s\n' "$INIT_SNAP" | tail -n1)"
+    # Legacy 身份坐标：read_gadget_state.sh 只在 sys.usb.configfs=2 时报 halManaged=1，
+    # 所以初始快照 halManaged=0 才能坐实该模型走的是 Legacy（init 规则 + 脚本自己重链）。
+    # 两种 Legacy 形态都在覆盖内：显式 configfs=1 与属性缺失（空串回退，no_hal_service）。
+    check "[$model] 初始快照属于 Legacy（halManaged=0，非 HAL 管理）" "0" \
+        "$(state_field_before_success "$INIT_SNAP" 5)"
+    if [ "$model" = "no_hal_service" ]; then
+        check "[$model] sys.usb.configfs 未设置（空串同样回退 Legacy）" "" \
+            "$(cat "$R/prop_sys.usb.configfs" 2>/dev/null)"
+    fi
 
     # Turn ON (pass arguments via explicit argv so tab separators inside tuples are preserved)
     mk_script turn_on_gadget.sh "$WORK/$model-on.sh"
@@ -373,12 +495,98 @@ run_cycle() {
     check "[$model] 关闭恢复原 idProduct" "0xff48" "$(cat "$R/usb_gadget/g1/idProduct")"
 }
 
+# HAL V2 对照（sys.usb.configfs=2）单独一条验收：与 Legacy 的 f1=adb/f2=mass_storage
+# 手工重链路径不同，这里只有 vendor.usb.config 请求，拓扑/VID-PID/UDC 全部由厂商 HAL 重建。
+run_hal_cycle() {
+    local model="hal_v2_charging"
+    if [ -n "${ONLY_MODEL:-}" ] && [ "$model" != "$ONLY_MODEL" ]; then return 0; fi
+    setup_rom_model "$WORK/$model" "$model"
+    local R="$WORK/$model"
+    export FAKE_ROOT="$R"
+
+    # ---- 初始：HAL 管理的「充电 + ADB」基线 ----
+    mk_script read_gadget_state.sh "$WORK/$model-read.sh"
+    local INIT_SNAP
+    INIT_SNAP=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-read.sh")
+    check "[$model] 初始状态可读且非共享中" "Success" "$(printf '%s\n' "$INIT_SNAP" | tail -n1)"
+    check "[$model] 初始快照属于 HAL 管理（halManaged=1）" "1" \
+        "$(state_field_before_success "$INIT_SNAP" 5)"
+    check "[$model] 初始拓扑为充电+ADB 基线（adb=1,transfer=0,other=0）" "1:0:0" \
+        "$(state_field_before_success "$INIT_SNAP" 4):$(state_field_before_success "$INIT_SNAP" 3):$(state_field_before_success "$INIT_SNAP" 1)"
+    check "[$model] 初始 vendor.usb.config 无覆盖" "" "$(cat "$R/prop_vendor.usb.config")"
+    check "[$model] 初始 idProduct 不是 MTP/充电保留值" "0x2717:0x4e11" \
+        "$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")"
+
+    # ---- 开启：只发 vendor.usb.config=mass_storage 请求，HAL 自行重组 ----
+    mk_script turn_on_gadget.sh "$WORK/$model-on.sh"
+    local ON_OUT
+    ON_OUT=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-on.sh" 1 mfr prod ser 1 \
+        "$(TUPLE "$R/media/a.iso" a.iso 1 1)")
+    if [ -n "${DEBUG_MODEL:-}" ]; then printf '%s\n' "$ON_OUT"; fi
+    check "[$model] 开启共享成功（HAL V2 主动请求路径）" "Success" "$(printf '%s\n' "$ON_OUT" | tail -n1)"
+    check "[$model] 主动请求：setprop vendor.usb.config=mass_storage" "1" \
+        "$(count_lines "$R/setprop.log" '^setprop:vendor\.usb\.config=mass_storage$')"
+    check "[$model] 未触发 Legacy 的 setprop:sys.usb.config（none/mtp 对齐）" "0" \
+        "$(count_lines "$R/setprop.log" '^setprop:sys\.usb\.config=')"
+    check "[$model] 脚本自身未重链（configs/* 未经 ln shim）" "0" \
+        "$(count_lines "$R/ln.log" '/configs/')"
+    check "[$model] 拓扑由厂商 HAL 重建（hal_compose vendor=mass_storage）" "1" \
+        "$(count_lines "$R/hal_compose.log" '^hal_compose vendor=mass_storage$')"
+    check "[$model] 未走 Legacy svc setFunctions 路径" "0" \
+        "$(count_lines "$R/svc.log" '^svc:usb:setFunctions')"
+
+    local SNAP
+    SNAP=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-read.sh")
+    check "[$model] 开启后 vendor.usb.config 保持 mass_storage 覆盖" "mass_storage" \
+        "$(cat "$R/prop_vendor.usb.config")"
+    check "[$model] 共享时受管链接存在" "1" "$(printf '%s\n' "$SNAP" | sed -n '3p')"
+    check "[$model] 共享时共享快照仍报 halManaged=1" "1" \
+        "$(state_field_before_success "$SNAP" 5)"
+    check "[$model] LUN0 装载的是所选镜像" "$R/media/a.iso" "$(printf '%s\n' "$SNAP" | sed -n '8p')"
+    check "[$model] 共享时使用 HAL 组合 PID 0x9015" "0x9015" "$(cat "$R/usb_gadget/g1/idProduct")"
+    check "[$model] 共享时 idVendor 为共享组合 0x05C6" "0x05C6" "$(cat "$R/usb_gadget/g1/idVendor")"
+    check "[$model] 共享时 UDC 由 HAL 绑定" "a600000.dwc3" "$(cat "$R/usb_gadget/g1/UDC")"
+    check "[$model] 开启后 adbd 仍在运行" "1" "$(cat "$R/adbd_running")"
+    check "[$model] 共享时只有 adb+mass_storage 两种链接（other=0）" "0" \
+        "$(state_field_before_success "$SNAP" 1)"
+
+    # ---- 弹出 + 关闭：撤回覆盖，HAL 把物理拓扑还原到充电+ADB 基线 ----
+    mk_script eject_item.sh "$WORK/$model-eject.sh"
+    mk_script turn_off_gadget.sh "$WORK/$model-off.sh"
+    PATH="$WORK/bin:$PATH" sh "$WORK/$model-eject.sh" 0 >/dev/null
+    local OFF_OUT
+    OFF_OUT=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-off.sh")
+    if [ -n "${DEBUG_MODEL:-}" ]; then printf '%s\n' "$OFF_OUT"; fi
+    check "[$model] 关闭共享返回 Success" "Success" "$(printf '%s\n' "$OFF_OUT" | tail -n1)"
+    check "[$model] 关闭主动请求清空 vendor.usb.config 覆盖" "1" \
+        "$(count_lines "$R/setprop.log" '^setprop:vendor\.usb\.config=$')"
+    check "[$model] 关闭后 vendor.usb.config 回到空串" "" "$(cat "$R/prop_vendor.usb.config")"
+
+    SNAP=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-read.sh")
+    check "[$model] 关闭后 halManaged 仍为 1（设备本体仍在 HAL 管理）" "1" \
+        "$(state_field_before_success "$SNAP" 5)"
+    check "[$model] 关闭后受管链接已消失" "0" "$(printf '%s\n' "$SNAP" | sed -n '3p')"
+    check "[$model] 关闭后无 mass_storage 受管链接" "0" \
+        "$(state_field_before_success "$SNAP" 3)"
+    check "[$model] 关闭后 LUN0 无残留介质（含 ramdump）" "" "$(printf '%s\n' "$SNAP" | sed -n '8p')"
+    check "[$model] 关闭恢复充电基线 idProduct 0x4e11" "0x4e11" \
+        "$(cat "$R/usb_gadget/g1/idProduct")"
+    check "[$model] 关闭恢复原厂 idVendor 0x2717" "0x2717" \
+        "$(cat "$R/usb_gadget/g1/idVendor")"
+    check "[$model] 关闭后 adb 链接仍在（充电+ADB 基线，不停在 mtp.gs0）" "1" \
+        "$(state_field_before_success "$SNAP" 4)"
+    check "[$model] 关闭后无 MTP/PTP 链接（transfer=0）" "0" \
+        "$(state_field_before_success "$SNAP" 3)"
+    check "[$model] 关闭后 UDC 由 HAL 重新绑定" "a600000.dwc3" "$(cat "$R/usb_gadget/g1/UDC")"
+    check "[$model] 关闭后 adbd 仍在运行" "1" "$(cat "$R/adbd_running")"
+}
+
 echo "=== 机型 1：Mi 10U（HyperOS 旧内核，ro.boot.ramdump=enable，HAL 60ms 抢占） ==="
 run_cycle mi10u_legacy
 
 echo
-echo "=== 机型 2：Mi 14 / AOSP 现代配置（ramdump 关闭，HAL 不抢链接） ==="
-run_cycle aosp_modern
+echo "=== 机型 2：Legacy 非抢占配置（configfs=1，ramdump 关闭，HAL 不重建链接） ==="
+run_cycle legacy_aosp_unfought
 
 echo
 echo "=== 机型 3：裸 lun/ 目录内核（LUN0 目录名不是 lun.0） ==="
@@ -392,6 +600,10 @@ echo
 echo "=== 多 LUN 场景：2 个镜像跨机型装载与关闭 ==="
 run_cycle mi10u_legacy multi
 run_cycle bare_lun_kernel multi
+
+echo
+echo "=== 机型 5：HAL V2 充电基线对照（sys.usb.configfs=2，vendor HAL 组合 mass_storage） ==="
+run_hal_cycle
 
 echo
 echo "============================================"
