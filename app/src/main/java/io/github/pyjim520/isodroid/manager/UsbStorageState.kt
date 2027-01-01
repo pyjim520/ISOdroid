@@ -5,7 +5,6 @@ import io.github.pyjim520.isodroid.models.DiskItem
 import io.github.pyjim520.isodroid.models.LunFact
 import io.github.pyjim520.isodroid.models.MountAssociation
 import io.github.pyjim520.isodroid.models.MountAssociationSet
-import io.github.pyjim520.isodroid.models.UnlockedUsbMode
 import io.github.pyjim520.isodroid.models.UsbGadgetSnapshot
 import kotlinx.serialization.InternalSerializationApi
 import java.util.UUID
@@ -225,30 +224,14 @@ data class UsbStorageState(
             return snapshotOk && s.isHalNoAdbBaseline
         }
 
-    /** 点击开启时的准入原因码；界面常驻摘要不展示此字段，失败原因通过 Snackbar 一次性反馈。 */
+    /**
+     * 点击开启时的准入原因码；界面常驻摘要不展示此字段，失败原因通过 Snackbar 一次性反馈。
+     *
+     * 判据统一在 [UsbStrategyResolver]：这里只做委托，避免 UI 与锁内各留一份会漂移的规则。
+     * 原因码字符串即现行 UI/脚本消息契约（`ScriptMessages` 已映射中英文），不在此处新增。
+     */
     val startBlockReason: String?
-        get() {
-            val s = snapshot ?: return null
-            if (!snapshotOk || !s.halManaged || isSharing || recoveryRequired) return null
-            if (!mtpSessionPending && (isHalSupportedBaseline || isHalTemporaryMtpBaseline || isHalNoAdbBaseline)) return null
-            val foreignMode = s.ptpLinkPresent || s.otherFunctionPresent ||
-                s.effectiveVendorConfig !in setOf("", "adb", "mass_storage") ||
-                (s.persistSysUsbConfig.isNotEmpty() && s.persistSysUsbConfig !in setOf("adb", "none"))
-            return when {
-                foreignMode && (s.ptpLinkPresent || s.otherFunctionPresent) -> "Error: Unsupported USB baseline"
-                s.fwScreenLocked == true -> "Error: USB screen locked"
-                s.unlockedMode == UnlockedUsbMode.NON_ZERO -> "Error: USB default functions enabled"
-                s.fwCurrentApplied != true || s.unlockedMode == UnlockedUsbMode.UNKNOWN ->
-                    "Error: Could not verify USB state"
-                s.isHalTemporaryMtpBaseline && !mtpSilentPropSupported ->
-                    "Error: USB root capability unavailable"
-                mtpSessionPending -> "Error: Recover USB mode before enabling sharing"
-                foreignMode -> "Error: Unsupported USB baseline"
-                s.fwCurrentFunctions == "MTP" && s.fwCurrentApplied == true &&
-                    s.mtpLinkCount == 1 && s.transferLinkPresent -> "Error: Unsupported USB baseline"
-                else -> "Error: Could not verify USB state"
-            }
-        }
+        get() = UsbStrategyResolver.startBlockReason(this)
 
     val unsupportedHalBaseline: Boolean get() = startBlockReason != null
 }

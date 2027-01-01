@@ -246,13 +246,27 @@ class UsbStorageController(
         }
     }
 
-    /** 关闭或恢复操作的固定恢复目标：一旦选定，本次操作内不再改变。 */
-    private fun resolveRestoreTarget(snapshot: UsbGadgetSnapshot, session: StoredMtpSession?): UsbRestoreTarget = when {
-        !snapshot.halManaged -> UsbRestoreTarget.LEGACY
-        session?.usesNoAdbBaseline == true -> UsbRestoreTarget.NO_ADB
-        session != null -> UsbRestoreTarget.MTP
-        else -> UsbRestoreTarget.CHARGING
+    /**
+     * 把已核验的会话映射成纯函数输入：null → 无会话，非空 → 有效会话。
+     *
+     * 会话文件的读取异常/损坏在 [refreshLockedWithBudget] 阶段就已经返回失败（snapshot 失效），
+     * 所以走到这里只剩「有/无」两态，不再另造异常分支。
+     */
+    private fun sessionInputOf(session: StoredMtpSession?): UsbSessionInput =
+        if (session == null) UsbSessionInput(SessionInputStatus.NONE)
+        else UsbSessionInput(SessionInputStatus.VALID, session.baseKind)
+
+    /** 开启计划 → 需要落盘的会话基线类型；null 表示该计划不写会话记录（Legacy / 充电基线）。 */
+    private fun sessionBaseKindFor(plan: UsbPlanKind): SessionBaseKind? = when (plan) {
+        UsbPlanKind.LEGACY_RELINK, UsbPlanKind.VENDOR_CHARGING -> null
+        UsbPlanKind.FRAMEWORK_TEMPORARY_MTP -> SessionBaseKind.MTP
+        UsbPlanKind.PURE_STORAGE_CHARGE -> SessionBaseKind.NO_ADB
+        UsbPlanKind.PURE_STORAGE_TEMPORARY_MTP -> SessionBaseKind.MTP_NO_ADB
     }
+
+    /** 关闭或恢复操作的固定恢复目标：一旦选定，本次操作内不再改变（规则统一在 [UsbStrategyResolver]）。 */
+    private fun resolveRestoreTarget(snapshot: UsbGadgetSnapshot, session: StoredMtpSession?): UsbRestoreTarget =
+        UsbStrategyResolver.restoreTarget(snapshot, sessionInputOf(session))
 
     private fun mtpBaselineRestored(s: UsbGadgetSnapshot, session: StoredMtpSession): Boolean =
         if (session.usesNoAdbBaseline) {
@@ -454,40 +468,50 @@ class UsbStorageController(
                 if (_state.value.recoveryRequired) return@withLock budgetExhaustedError(deadlineNs)
             }
             var sessionForStart: StoredMtpSession? = null
-            if (isHal) {
-                val effVendor = preSnapshot.effectiveVendorConfig
-                if (effVendor.isNotEmpty() && effVendor != "adb") {
-                    val e = "Error: Unsupported vendor USB composition override"
-                    _state.value = _state.value.copy(lastError = e)
+            // 准入与会话基线类型统一由 UsbStrategyResolver 判定：界面 startBlockReason 与这里锁内准入
+            // 共用同一份原因码核心，不再各自维护一套规则。恢复块之后一律用刷新后的最新快照 ——
+            // 旧变量 preSnapshot 可能还停在恢复前的中间帧（原实现读的 isHalNoAdbBaseline 已是新的）。
+            val admission = _state.value
+            val admissionSnapshot = admission.snapshot
+                ?: return@withLock "Error: Could not verify USB state"
+            val singleOpticalIso = visible.singleOrNull()?.let { it.mode == "ISO" && it.cdrom } == true
+            when (val decision = UsbStrategyResolver.resolveStart(
+                snapshot = admissionSnapshot,
+                snapshotOk = admission.snapshotOk,
+                mtpSilentPropSupported = admission.mtpSilentPropSupported,
+                session = sessionInputOf(verifiedMtpSession),
+                recoveryRequired = admission.recoveryRequired,
+                isSharing = admission.isSharing,
+                selectedHasValidSingleOpticalIso = singleOpticalIso
+            )) {
+                is UsbDecision.AllowStart -> {
+                    val baseKind = sessionBaseKindFor(decision.plan)
+                    if (baseKind != null) {
+                        val curBoot = bootId()
+                        if (curBoot.isBlank()) return@withLock "Error: Could not verify USB state"
+                        sessionForStart = StoredMtpSession(
+                            curBoot, admissionSnapshot.vendorUsbConfig, admissionSnapshot.vidPid,
+                            baseKind.wire,
+                            if (baseKind == SessionBaseKind.MTP) "" else admissionSnapshot.persistSysUsbConfig,
+                            baseKind != SessionBaseKind.MTP
+                        )
+                    }
+                }
+                is UsbDecision.Reject -> {
+                    val e = decision.reason
+                    // 与旧实现一致：只有「纯存储需要恰好一个 ISO」这一条不写 lastError。
+                    if (e != UsbStrategyResolver.ReasonCodes.PURE_STORAGE_REQUIRES_ONE_ISO) {
+                        _state.value = _state.value.copy(lastError = e)
+                    }
                     return@withLock e
                 }
-                val reason = _state.value.startBlockReason
-                if (reason != null && reason != "Error: Recover USB mode before enabling sharing") {
-                    _state.value = _state.value.copy(lastError = reason)
-                    return@withLock reason
+                is UsbDecision.AllowStop -> {
+                    // resolveStart 只在 recoveryRequired 时返回 AllowStop（先恢复再重试），
+                    // 而上面的自动恢复块已经执行并复核过 recoveryRequired，走到这里说明恢复目标仍未达成。
+                    return@withLock "Error: Could not verify USB state"
                 }
-                if (!_state.value.isHalSupportedBaseline) {
-                    if (verifiedMtpSession != null) {
-                        val e = "Error: Could not verify USB state"
-                        _state.value = _state.value.copy(lastError = e)
-                        return@withLock e
-                    }
-                    val noAdb = _state.value.isHalNoAdbBaseline
-                    if (noAdb && visible.singleOrNull()?.let { it.mode == "ISO" && it.cdrom } != true) {
-                        return@withLock "Error: Pure storage requires one ISO"
-                    }
-                    val curBoot = bootId()
-                    if (curBoot.isBlank()) return@withLock "Error: Could not verify USB state"
-                    val kind = when {
-                        !noAdb -> SessionBaseKind.MTP
-                        preSnapshot.fwCurrentFunctions == "MTP" -> SessionBaseKind.MTP_NO_ADB
-                        else -> SessionBaseKind.NO_ADB
-                    }
-                    sessionForStart = StoredMtpSession(
-                        curBoot, preSnapshot.vendorUsbConfig, preSnapshot.vidPid, kind.wire,
-                        if (noAdb) preSnapshot.persistSysUsbConfig else "", noAdb
-                    )
-                }
+                // 开启路径不会产生 EjectOnly / NoOpAlreadySatisfied / ReadOnlyVerify，按核验失败兜底。
+                else -> return@withLock "Error: Could not verify USB state"
             }
 
             if (remainingMs(deadlineNs) - SCRIPT_EXIT_MARGIN_MS < MIN_NEW_WRITE_BUDGET_MS) {
@@ -933,30 +957,50 @@ class UsbStorageController(
             val isHal = pre.halManaged
             // 会话恢复目标在操作开始即固定，后续任何快照或会话文件变化都不改变本次目标。
             val fixedMtpSession = verifiedMtpSession
+            val sessionInput = sessionInputOf(fixedMtpSession)
             val target = resolveRestoreTarget(pre, fixedMtpSession)
             val deadlineNs = startedNs + if (isHal) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
 
-            if (explicitRecover) {
-                if (pre.luns.any { it.hasMedia }) {
-                    val e = "Error: Media is now mounted; eject it before recovery"
-                    _state.value = _state.value.copy(lastError = e)
+            // 关闭/恢复的安全出口由纯函数判定：开启准入不支持新拓扑时，这里的弹出与恢复路径照常可用，
+            // 真实占用也照常暴露（EjectOnly），绝不隐藏、不阻断安全退出。
+            when (val decision = UsbStrategyResolver.resolveStopOrRecover(
+                snapshot = pre,
+                snapshotOk = _state.value.snapshotOk,
+                session = sessionInput,
+                recoveryRequired = _state.value.recoveryRequired,
+                explicitRecover = explicitRecover
+            )) {
+                is UsbDecision.Reject -> {
+                    val e = decision.reason
+                    // 旧实现只在「有介质却要显式恢复」时写入 lastError，其余预检拒绝不写。
+                    if (e == UsbStrategyResolver.ReasonCodes.MEDIA_MOUNTED_BEFORE_RECOVERY) {
+                        _state.value = _state.value.copy(lastError = e)
+                    }
                     return@withLock e
                 }
-                // 旧按钮排队期间可能已经切到正常空共享或系统 MTP，不得强行关闭。
-                if (!_state.value.recoveryRequired) {
-                    if (isHal && target != UsbRestoreTarget.MTP && target != UsbRestoreTarget.NO_ADB && !pre.isSharing && !pre.systemModeActive && !halBaselineRestored(pre)) {
+                is UsbDecision.NoOpAlreadySatisfied -> {
+                    // 旧按钮排队期间可能已经切到正常空共享或系统 MTP，不得强行关闭。
+                    if (explicitRecover && isHal && target != UsbRestoreTarget.MTP &&
+                        target != UsbRestoreTarget.NO_ADB && !pre.isSharing &&
+                        !pre.systemModeActive && !halBaselineRestored(pre)
+                    ) {
                         return@withLock "Error: Could not verify USB state"
                     }
                     return@withLock "Success"
                 }
-                wroteDevice = true
-                return@withLock runExplicitRecoveryOnce(deadlineNs, isHal, target, fixedMtpSession)
+                is UsbDecision.AllowStop -> {
+                    if (explicitRecover) {
+                        wroteDevice = true
+                        return@withLock runExplicitRecoveryOnce(deadlineNs, isHal, target, fixedMtpSession)
+                    }
+                    // 非显式关闭：此刻无残留介质，继续走下面的固定目标关闭流程。
+                }
+                // 有残留介质：先逐个安全弹出（下面的循环），再关闭共享。
+                is UsbDecision.EjectOnly -> Unit
+                else -> return@withLock "Error: Could not verify USB state"
             }
 
             val occupied = pre.luns.filter { it.hasMedia }
-            if (!pre.isSharing && occupied.isEmpty() && !_state.value.recoveryRequired) {
-                return@withLock "Success"
-            }
             for (lun in occupied) {
                 val t = ejectTimeoutMs(deadlineNs, isHal, capMs = 4_000L)
                 if (t == null) return@withLock budgetExhaustedError(deadlineNs)
