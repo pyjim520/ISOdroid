@@ -218,6 +218,8 @@
     <string name="status_usb_unverified">USB 状态无法核验，请刷新重试</string>
     <string name="status_residual_media">共享未启用，但仍有 LUN 占用介质</string>
     <string name="action_clear_residual_media">弹出残留介质</string>
+    <string name="action_recover_usb_mode">恢复 USB 模式</string>
+    <string name="status_usb_needs_recovery">USB 模式待恢复，恢复后可开启共享</string>
     <string name="action_eject">弹出</string>
     <string name="title_create_disk">创建磁盘镜像</string>
     <string name="label_create_target">位置：%1$s</string>

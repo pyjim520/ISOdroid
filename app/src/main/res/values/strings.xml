@@ -218,6 +218,8 @@
     <string name="status_usb_unverified">USB state could not be verified. Refresh to retry.</string>
     <string name="status_residual_media">Sharing is off, but a LUN still holds media</string>
     <string name="action_clear_residual_media">Eject remaining media</string>
+    <string name="action_recover_usb_mode">Restore USB mode</string>
+    <string name="status_usb_needs_recovery">USB mode needs to be restored before sharing</string>
     <string name="action_eject">Eject</string>
     <string name="title_create_disk">Create disk image</string>
     <string name="label_create_target">Location: %1$s</string>

@@ -344,6 +344,61 @@ class GadgetStateParserTest {
         assertFalse(notF000.isPureStorage)
     }
 
+    @Test
+    fun pureStorageLinkRequiresItsOwnAttributeSet() {
+        fun frame(
+            vendor: String = "",
+            persistVendor: String = "",
+            persistSys: String = "none",
+            adbShape: String = "NONE",
+            mtpLinkCount: String = "0",
+            ptp: String = "0",
+            other: String = "0",
+            managedLink: String = "1",
+            udcBound: String = "1"
+        ): UsbGadgetSnapshot = parse(
+            stateRaw(
+                udcBound = udcBound,
+                managedLink = managedLink,
+                luns = emptyList(),
+                vendor = vendor,
+                persistVendor = persistVendor,
+                adbShape = adbShape,
+                mtpLinkCount = mtpLinkCount,
+                ptp = ptp,
+                other = other,
+                vidPid = "0x05c6:0xf000",
+                persistSys = persistSys,
+                framework = listOf("0", "", "", "UNKNOWN", "", "")
+            )
+        ).getOrThrow()
+
+        val good = frame()
+        assertTrue(good.hasPureStorageLink)
+        assertTrue(good.isPureStorage)
+
+        // X02：设备范围与 HAL 属性任一不匹配，都不得把该帧当成本应用的纯存储共享。
+        val mismatches = listOf(
+            "vendor 覆盖非空" to frame(vendor = "mass_storage"),
+            "persist.vendor 覆盖非空" to frame(persistVendor = "adb"),
+            "persist.sys 不是 none" to frame(persistSys = "adb"),
+            "出现 ADB 链接" to frame(adbShape = "FFS"),
+            "多出 ffs.mtp 链接" to frame(mtpLinkCount = "1"),
+            "出现 PTP 链接" to frame(ptp = "1"),
+            "出现其他 function" to frame(other = "1"),
+            "受管链接不在" to frame(managedLink = "0")
+        )
+        for ((name, snap) in mismatches) {
+            assertFalse("$name：不得当作纯存储链接", snap.hasPureStorageLink)
+            assertFalse("$name：不得当作已发布纯存储共享", snap.isPureStorage)
+        }
+
+        // UDC 未绑定：链接形态仍如实报告，但绝不算已发布共享。
+        val unbound = frame(udcBound = "0")
+        assertTrue("UDC 未绑定时链接事实仍如实报告", unbound.hasPureStorageLink)
+        assertFalse("UDC 未绑定不算已发布共享", unbound.isPureStorage)
+    }
+
     // ---------- S03：拒绝矩阵 ----------
 
     @Test
