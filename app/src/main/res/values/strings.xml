@@ -141,11 +141,16 @@
     <!-- gadget_common.sh -->
     <string name="msg_err_no_configfs">ConfigFS usb_gadget not found</string>
     <string name="msg_err_no_gadget">No USB gadget found</string>
+    <string name="msg_err_no_udc">USB device controller not found</string>
+    <string name="msg_err_udc_busy">USB controller is busy. Unplug the cable and try again.</string>
 
     <!-- mount_item.sh / eject_item.sh -->
     <string name="msg_err_gadget_not_bound">Gadget is not bound, toggle USB gadget off and on again</string>
     <string name="msg_err_gadget_off">Gadget is off, enable USB gadget first</string>
     <string name="msg_err_backing_not_found">Backing file not found: %1$s</string>
+    <string name="msg_err_missing_backing">Selected image has no file path</string>
+    <string name="msg_err_set_ro_flag">Could not apply the read-only flag to the image</string>
+    <string name="msg_err_set_cdrom_flag">Could not apply the CD-ROM flag to the image</string>
     <string name="msg_err_no_free_slots">No free LUN slots</string>
     <string name="msg_err_host_locked">Host locked this LUN (eject/unmount on the PC first, then retry)</string>
     <string name="msg_err_host_locked_no_force">Host locked this LUN and this kernel has no forced_eject (eject/unmount on the PC first)</string>
@@ -184,6 +189,9 @@
     <string name="msg_err_set_charging_failed">Could not set charging state</string>
     <string name="msg_err_exec_failed">Could not execute script - %1$s</string>
     <string name="msg_err_selection_limit">Select up to %1$s image(s). Deselect another image first.</string>
+    <string name="msg_err_invalid_ro_flag">Invalid read-only flag in image selection</string>
+    <string name="msg_err_invalid_cdrom_flag">Invalid CD-ROM flag in image selection</string>
+    <string name="msg_err_selection_args">Incomplete image selection parameters (toggle off and retry)</string>
     <string name="status_select_images_first">Select an image first</string>
     <string name="status_selected_count">%1$d image(s) selected, turn on to share</string>
     <string name="label_pending_share">Pending</string>

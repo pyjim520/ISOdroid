@@ -141,11 +141,16 @@
     <!-- gadget_common.sh -->
     <string name="msg_err_no_configfs">找不到 ConfigFS 的 usb_gadget</string>
     <string name="msg_err_no_gadget">找不到任何 USB gadget</string>
+    <string name="msg_err_no_udc">未找到 USB 控制器</string>
+    <string name="msg_err_udc_busy">USB 控制器忙，请拔掉数据线后重试</string>
 
     <!-- mount_item.sh / eject_item.sh -->
     <string name="msg_err_gadget_not_bound">USB 设备未绑定，请关闭后再重新启用</string>
     <string name="msg_err_gadget_off">USB 设备已关闭，请先启用</string>
     <string name="msg_err_backing_not_found">找不到镜像文件：%1$s</string>
+    <string name="msg_err_missing_backing">所选镜像缺少文件路径</string>
+    <string name="msg_err_set_ro_flag">镜像只读标志设置失败</string>
+    <string name="msg_err_set_cdrom_flag">镜像光驱标志设置失败</string>
     <string name="msg_err_no_free_slots">没有空闲的 LUN 槽位</string>
     <string name="msg_err_host_locked">电脑锁定了该 LUN（请先在电脑上卸载/弹出，然后重试）</string>
     <string name="msg_err_host_locked_no_force">电脑锁定了该 LUN，且当前内核不支持强制弹出（请先在电脑上卸载/弹出）</string>
@@ -184,6 +189,9 @@
     <string name="msg_err_set_charging_failed">无法设置充电状态</string>
     <string name="msg_err_exec_failed">脚本执行失败 - %1$s</string>
     <string name="msg_err_selection_limit">最多可选择 %1$s 个镜像，请先取消其他选择</string>
+    <string name="msg_err_invalid_ro_flag">镜像只读标志无效，请重新选择镜像</string>
+    <string name="msg_err_invalid_cdrom_flag">镜像光驱标志无效，请重新选择镜像</string>
+    <string name="msg_err_selection_args">镜像选择参数不完整（请关闭后重试）</string>
     <string name="status_select_images_first">请先选择镜像</string>
     <string name="status_selected_count">已选择 %1$d 个镜像，开启后共享</string>
     <string name="label_pending_share">待共享</string>

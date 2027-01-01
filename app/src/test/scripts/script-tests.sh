@@ -3431,6 +3431,391 @@ check "S03-3 属性读失败：末行为明确 Error 诊断" "Error: Could not v
 unset FAKE_ROOT FAKE_COMMON_ROOT
 export PATH="$WORK/test-bin:$PATH"
 
+# =====================================================================
+# B2 FrameworkTemporaryMtp 补充核验与回滚不变量（只新增测试，不改生产脚本）
+#   A. 静默写之后、派发 svc 之前的只读复核：外部链接接管 / Framework applied=false /
+#      Framework 被切到别的逻辑目标 / resetprop -n 未跳过 usbd 时厂商 HAL 抢先共享
+#   B. M05 逻辑序列 4→0→4 与零强制双切；M08 Binder 说谎时的有界失败
+#   C. MTP 基线变体：提交前外部槽位介质 / 预装后同槽换片 / 已发布可写盘 /
+#      回滚中间态同槽换片 / FUSE 别名等价
+#   D. S06 稳定窗口内断连；F03 极小预算与 timeout 有界性（绝不退化成无界裸 svc）
+#   E. F000 共享期锁屏只读快照；pure_storage 恢复阶段失败不重发
+# 本小节自带 setup 与替身目录，不依赖前面用例的残留变量与计数器。
+# =====================================================================
+echo
+echo "=== B2 FrameworkTemporaryMtp 补充核验与回滚不变量 ==="
+
+export B2_HALBIN="$WORK/halbin"
+B2_HP="$WORK/halbin:$WORK/test-bin"
+# 本小节的 HAL 用例必须命中 halbin 的 getprop/dumpsys/settings/svc/sleep 替身，
+# 否则会落到 test-bin 的传统 init 替身上（那套只认 prop_* 与 sys_cfg）。
+export PATH="$B2_HP:$PATH"
+
+# A 组注入器：PATH 前置 resetprop 包装器。先执行真实的（halbin）静默写，
+# 再在参数命中「-n vendor.usb.config mass_storage」时执行注入动作脚本，
+# 用来精确模拟「静默写已生效、Framework 请求尚未派发」这个时间点发生的外部变化。
+b2_rp_inject_bin() {   # $1=包装器目录  $2=注入动作脚本
+    mkdir -p "$1"
+    cp "$2" "$1/action"
+    cat > "$1/resetprop" <<'SHIM'
+#!/bin/sh
+"$B2_HALBIN/resetprop" "$@"
+RC=$?
+case "$*" in
+    *-n*vendor.usb.config*mass_storage*)
+        if [ ! -f "$FAKE_ROOT/b2_injected" ]; then
+            : > "$FAKE_ROOT/b2_injected"
+            FAKE_ROOT="$FAKE_ROOT" sh "$(dirname "$0")/action"
+        fi
+        ;;
+esac
+exit $RC
+SHIM
+    chmod +x "$1/resetprop"
+}
+
+# ---------- A1（B2-PREP-1）：静默写后外部插入 RNDIS 链接 ----------
+setup_hal_mtp_tree hal-b2-a1
+cat > "$R/b2-a1-action.sh" <<'SHIM'
+mkdir -p "$FAKE_ROOT/usb_gadget/g1/functions/gsi.rndis"
+ln -s "../../functions/gsi.rndis" "$FAKE_ROOT/usb_gadget/g1/configs/b.1/function7"
+SHIM
+b2_rp_inject_bin "$R/b2bin" "$R/b2-a1-action.sh"
+mk_hal_on "$R" "$WORK/b2-a1-on.sh"
+OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-a1-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-PREP-1 外部链接接管：非零退出且末行报告模式被改" "1|Error: USB mode changed during preparation; aborted without overriding" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-PREP-1 绝不派发 svc（不与外部抢主动来源）" "0" "$(cat "$R/svc_count")"
+check "B2-PREP-1 外部注入的 RNDIS 链接仍在（未被覆盖）+ 注入点在静默写之后触发" "yes|yes" \
+    "$([ -L "$R/usb_gadget/g1/configs/b.1/function7" ] && echo yes || echo no)|$([ -f "$R/b2_injected" ] && echo yes || echo no)"
+check "B2-PREP-1 本次预装到 LUN0 的介质已清出" "" "$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# ---------- A2（B2-PREP-2）：静默写后 Framework applied=false（物理仍是 MTP+ADB） ----------
+setup_hal_mtp_tree hal-b2-a2
+cat > "$R/b2-a2-action.sh" <<'SHIM'
+printf '0' > "$FAKE_ROOT/java_applied"
+SHIM
+b2_rp_inject_bin "$R/b2bin" "$R/b2-a2-action.sh"
+mk_hal_on "$R" "$WORK/b2-a2-on.sh"
+OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-a2-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-PREP-2 Framework applied=false：非零退出且末行报告模式被改" "1|Error: USB mode changed during preparation; aborted without overriding" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-PREP-2 绝不派发 svc" "0" "$(cat "$R/svc_count")"
+check "B2-PREP-2 本次预装的 LUN0 介质已清出 + 注入点已触发" "|yes" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$([ -f "$R/b2_injected" ] && echo yes || echo no)"
+
+# ---------- A3（B2-PREP-3）：静默写后 Framework 被切到别的逻辑目标（applied 仍为 true） ----------
+for b2_fw in rndis ptp; do
+    setup_hal_mtp_tree "hal-b2-a3-$b2_fw"
+    cat > "$R/b2-a3-action.sh" <<EOF
+printf '%s' '$b2_fw' > "\$FAKE_ROOT/java_funcs"
+EOF
+    b2_rp_inject_bin "$R/b2bin" "$R/b2-a3-action.sh"
+    mk_hal_on "$R" "$WORK/b2-a3-on.sh"
+    OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+        ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+        sh "$WORK/b2-a3-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+    B2_RC=$?
+    check "B2-PREP-3 Framework 被切到 $b2_fw：非零退出且末行报告模式被改" "1|Error: USB mode changed during preparation; aborted without overriding" \
+        "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+    check "B2-PREP-3 Framework=$b2_fw 时绝不派发 svc" "0" "$(cat "$R/svc_count")"
+    check "B2-PREP-3 Framework=$b2_fw 时本次预装的 LUN0 介质已清出" "" "$(cat "$(LUN_DIR "$R" 0)/file")"
+done
+
+# ---------- A4（B2-PREP-4）：resetprop -n 未跳过 usbd，厂商 HAL 抢先组合出共享链接 ----------
+setup_hal_mtp_tree hal-b2-a4
+cat > "$R/b2-a4-action.sh" <<'SHIM'
+C="$FAKE_ROOT/usb_gadget/g1/configs/b.1"
+rm -f "$C/function0" "$C/function1"
+ln -s "../../functions/mass_storage.0" "$C/function2"
+ln -s "../../functions/ffs.adb" "$C/function1"
+printf '0x05c6' > "$FAKE_ROOT/usb_gadget/g1/idVendor"
+printf '0x9015' > "$FAKE_ROOT/usb_gadget/g1/idProduct"
+printf '' > "$FAKE_ROOT/java_funcs"
+printf '1' > "$FAKE_ROOT/java_applied"
+SHIM
+b2_rp_inject_bin "$R/b2bin" "$R/b2-a4-action.sh"
+mk_hal_on "$R" "$WORK/b2-a4-on.sh"
+OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-a4-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-PREP-4 usbd 未跳过：非零退出且末行报告模式被改（绝不输出共享 Success）" "1|Error: USB mode changed during preparation; aborted without overriding" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-PREP-4 绝不派发 Framework svc 去抢厂商 HAL 的主动来源" "0" "$(cat "$R/svc_count")"
+check "B2-PREP-4 输出无任何 Success 行" "0" "$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+check "B2-PREP-4 不破坏厂商已组合的 mass_storage 拓扑、不清别人的槽位" "../../functions/mass_storage.0|$H_ISO" \
+    "$(readlink "$R/usb_gadget/g1/configs/b.1/function2" 2>/dev/null)|$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# ---------- B1（M05）：干净 MTP 开启→关闭的逻辑序列 4→0→4 与零强制双切 ----------
+setup_hal_mtp_tree hal-b2-m05
+mk_hal_on "$R" "$WORK/b2-m05-on.sh"
+mk_hal_off "$R" "$WORK/b2-m05-off.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1000 sh "$WORK/b2-m05-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "B2-M05 开启 Success 且 svc_calls.log 恰好 1 行无参充电" "Success|1|charging" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(wc -l < "$R/svc_calls.log" | tr -d ' ')|$(cat "$R/svc_calls.log")"
+check "B2-M05 开启后逻辑目标为充电 0（java_funcs 空、applied=1）" "1|" \
+    "$(cat "$R/java_applied")|$(cat "$R/java_funcs")"
+: > "$(LUN_DIR "$R" 0)/file"
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/b2-m05-off.sh" normal 800 2>&1)
+check "B2-M05 关闭 Success 且 svc_calls.log 变为 charging|mtp、逻辑目标回到 MTP(4)" "Success|charging|mtp|mtp" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(paste -sd "|" "$R/svc_calls.log")|$(cat "$R/java_funcs")"
+check "B2-M05 全程 svc 恰好 2 次、从未出现 ptp" "2/0" \
+    "$(cat "$R/svc_count")/$(grep -c '^ptp$' "$R/svc_calls.log" || true)"
+# 幂等再关：svc_count 归零后不得新增，svc_calls.log 内容也不得再多一行（无强制双切重发）。
+# 注意 hal_reset_metrics 只重置 svc_count，不截断 svc_calls.log，所以按内容比对。
+B2_SVCLOG=$(paste -sd "|" "$R/svc_calls.log")
+hal_reset_metrics
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/b2-m05-off.sh" normal 800 2>&1)
+check "B2-M05 正常关闭后再关一次幂等：0 次新增 svc、无强制双切重发" "Success|0|$B2_SVCLOG" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")|$(paste -sd "|" "$R/svc_calls.log")"
+
+# ---------- B2（M08）：Framework Binder 收下请求但永不应用（svc_deaf） ----------
+setup_hal_mtp_tree hal-b2-m08
+printf '1' > "$R/svc_deaf"
+mk_hal_on "$R" "$WORK/b2-m08-on.sh"
+OUT=$(ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1400 sh "$WORK/b2-m08-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-M08 Binder 说谎不返回 Success，走超时回滚" "1|Error: Could not enable USB sharing through vendor USB HAL" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-M08 开启仅 1 次 charging、总 svc 不超过 2（不无限重发）" "1|le2" \
+    "$(grep -c '^charging$' "$R/svc_calls.log" || true)|$(if [ "$(cat "$R/svc_count")" -le 2 ]; then echo le2; else echo "n=$(cat "$R/svc_count")"; fi)"
+check "B2-M08 回滚后物理回到 MTP+ADB、PID=0xff48" "1/1/0x2717/0xff48" \
+    "$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.mtp)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.adb)/$(cat "$R/usb_gadget/g1/idVendor")/$(cat "$R/usb_gadget/g1/idProduct")"
+check "B2-M08 回滚后本次预装的 LUN0 介质已清空、输出无 Success 行" "|0" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+
+# ---------- C1（M06/S07）：预装后、提交前，超出本次范围的槽位出现外部介质 ----------
+setup_hal_mtp_tree hal-b2-c1
+for idx in 1 2 3 4 5 6 7; do add_lun "$R" "$idx" ""; done
+mkdir -p "$R/c1bin"
+cat > "$R/c1bin/cat" <<'SHIM'
+#!/bin/sh
+F="$FAKE_ROOT/usb_gadget/g1/functions/mass_storage.0"
+if [ "$1" = "$F/lun.5/file" ] && [ -s "$F/lun.0/file" ] && [ ! -f "$FAKE_ROOT/b2_c1_injected" ]; then
+    : > "$FAKE_ROOT/b2_c1_injected"
+    /bin/cat "$F/lun.0/file" > "$FAKE_ROOT/b2_c1_media"
+    printf '/external/other.iso' > "$F/lun.5/file"
+fi
+exec /bin/cat "$@"
+SHIM
+chmod +x "$R/c1bin/cat"
+mk_hal_on "$R" "$WORK/b2-c1-on.sh"
+OUT=$(PATH="$R/c1bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-c1-on.sh" 8 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-C1 提交前发现 LUN 5 外部介质：非零退出且末行报 LUN 5" "1|Error: LUN 5 still holds media (turn USB sharing off, then on)" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-C1 连开启那次 svc 都未派发、且未静默写属性" "0/0" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+check "B2-C1 只清本次第 0 槽，注入的外部第 5 槽未被清" "|/external/other.iso" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$(cat "$(LUN_DIR "$R" 5)/file")"
+check "B2-C1 确实先完成了预装（注入时 LUN0 已是本次镜像）" "$H_ISO" "$(cat "$R/b2_c1_media" 2>/dev/null)"
+
+# ---------- C2（S07）：预装后、提交前同槽被换成另一张镜像 ----------
+setup_hal_mtp_tree hal-b2-c2
+mkdir -p "$R/c2bin"
+cat > "$R/c2bin/cat" <<'SHIM'
+#!/bin/sh
+F="$FAKE_ROOT/usb_gadget/g1/functions/mass_storage.0/lun.0/file"
+if [ "$1" = "$F" ] && [ -s "$F" ]; then printf '/external/b.iso' > "$F"; fi
+exec /bin/cat "$@"
+SHIM
+chmod +x "$R/c2bin/cat"
+mk_hal_on "$R" "$WORK/b2-c2-on.sh"
+OUT=$(PATH="$R/c2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-c2-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-C2 同槽换片：非零退出且末行明确未通过核验（不报共享成功）" "1|Error: Could not verify USB state" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-C2 未派发 svc、未静默写属性" "0/0" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+check "B2-C2 不误关联/不清除外部新片" "/external/b.iso" "$(cat "$(LUN_DIR "$R" 0)/file")"
+check "B2-C2 输出无任何 Success 行" "0" "$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+
+# ---------- C3（S08）：已发布可写盘开启超时，回滚绝不强拆未确认介质 ----------
+setup_hal_mtp_tree hal-b2-c3
+printf '480' > "$R/hal_delay"
+mk_hal_on "$R" "$WORK/b2-c3-on.sh"
+OUT=$(ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1000 sh "$WORK/b2-c3-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" late.img 0 0)" 2>&1)
+B2_RC=$?
+check "B2-C3 已发布可写盘超时：非零退出且末行提示先安全弹出" "1|Error: A LUN still holds media (eject it before stopping)" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+contains "B2-C3 记录 kept_media=writable_or_unknown（保留可写介质）" "kept_media=writable_or_unknown" "$OUT"
+check "B2-C3 可写介质仍保留在 LUN0（未强拆）+ 未撤销厂商覆盖" "$H_ISO|mass_storage" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$(cat "$R/props/vendor.usb.config")"
+check "B2-C3 仅开启那 1 次 svc、仅 1 次静默写（回滚未再动属性）" "1/1" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+
+# ---------- C4：开启超时回滚时同槽被外部换入介质 —— 不按索引清外部介质 ----------
+setup_hal_mtp_tree hal-b2-c4
+printf '2500' > "$R/hal_delay"
+printf '40' > "$R/mtp_delay"
+cat > "$R/overrides/100" <<EOF
+printf '/external/new.iso' > "$(LUN_DIR "$R" 0)/file"
+EOF
+mk_hal_on "$R" "$WORK/b2-c4-on.sh"
+OUT=$(ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1400 sh "$WORK/b2-c4-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-C4 超时回滚：非零退出且报无法通过厂商 HAL 开启" "1|Error: Could not enable USB sharing through vendor USB HAL" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-C4 回滚中间态换入的外部介质未被清掉" "/external/new.iso" "$(cat "$(LUN_DIR "$R" 0)/file")"
+check "B2-C4 回滚仍完成 MTP 拓扑恢复（1 mtp / 1 adb / 0 mass_storage）且仅 2 次 svc" "1/1/0/2" \
+    "$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.mtp)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.adb)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c mass_storage || true)/$(cat "$R/svc_count")"
+
+# ---------- FUSE 别名等价（S07 正向）：hal_backing_key / hal_same_backing ----------
+B2_COMMON=$(ROOT_SUBST "$WORK/hal-b2-c4" < "$SRC_DIR/gadget_common.sh")
+b2_backing_key() { sh -c "$B2_COMMON
+hal_backing_key \"\$1\"" b2key "$1"; }
+b2_same() { sh -c "$B2_COMMON
+if hal_same_backing \"\$1\" \"\$2\"; then echo eq; else echo ne; fi" b2same "$1" "$2"; }
+check "B2-FUSE 四种 FUSE 别名归一化到同一 key" "/0/ISO/a.iso|/0/ISO/a.iso|/0/ISO/a.iso|/0/ISO/a.iso" \
+    "$(b2_backing_key '/storage/emulated/0/ISO/a.iso')|$(b2_backing_key '/storage/self/primary/ISO/a.iso')|$(b2_backing_key '/mnt/sdcard/ISO/a.iso')|$(b2_backing_key '/sdcard/ISO/a.iso')"
+check "B2-FUSE 别名等价：/storage/emulated/0 与 /mnt/sdcard 同一镜像判等" "eq" \
+    "$(b2_same '/storage/emulated/0/ISO/a.iso' '/mnt/sdcard/ISO/a.iso')"
+check "B2-FUSE 别名等价：/sdcard 与 /storage/self/primary 同一镜像判等" "eq" \
+    "$(b2_same '/sdcard/ISO/a.iso' '/storage/self/primary/ISO/a.iso')"
+check "B2-FUSE 别名不等价：同一别名下不同文件 / 不同用户目录均判不等" "ne|ne" \
+    "$(b2_same '/storage/emulated/0/ISO/a.iso' '/storage/emulated/0/ISO/b.iso')|$(b2_same '/mnt/sdcard/ISO/a.iso' '/storage/emulated/1/ISO/a.iso')"
+check "B2-FUSE 非别名路径原样比较：相同判等、不同判不等、空首参判不等" "eq|ne|ne" \
+    "$(b2_same '/media/usb/a.iso' '/media/usb/a.iso')|$(b2_same '/media/usb/a.iso' '/media/usb/b.iso')|$(b2_same '' '/media/usb/a.iso')"
+
+# ---------- D1（S06）：物理首次满足后、60cs 稳定窗口未满前 ADB 链接被移除 ----------
+setup_hal_mtp_tree hal-b2-s06
+cat > "$R/overrides/40" <<EOF
+rm -f "$R/usb_gadget/g1/configs/b.1/function1"
+EOF
+mk_hal_on "$R" "$WORK/b2-s06-on.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1000 sh "$WORK/b2-s06-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-S06 稳定窗口内断连：非零退出、末行是回滚失败而非 Success" "1|Error: Could not enable USB sharing through vendor USB HAL" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-S06 输出无任何 Success 行（瞬时满足不判成功）" "0" "$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+check "B2-S06 模式不可核验时不追加 svc（仅开启那 1 次）" "1" "$(cat "$R/svc_count")"
+check "B2-S06 不替外部重建被移除的 ADB 链接、也不清本次介质" "no|$H_ISO" \
+    "$([ -L "$R/usb_gadget/g1/configs/b.1/function1" ] && echo yes || echo no)|$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# ---------- D2（F03）：恢复路径极小预算（< 100cs 下限）不得派发 svc 或写属性 ----------
+setup_hal_mtp_tree hal-b2-f03
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function2"
+printf '0x05c6' > "$R/usb_gadget/g1/idVendor"
+printf '0x9015' > "$R/usb_gadget/g1/idProduct"
+printf '' > "$R/java_funcs"
+mk_hal_off "$R" "$WORK/b2-f03-off.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/b2-f03-off.sh" recover 100 2>&1)
+B2_RC=$?
+check "B2-F03 极小预算恢复：非零退出且末行报未能干净恢复" "1|Error: USB mode did not restore cleanly" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-F03 极小预算下 svc 新增 0、resetprop 静默写 0" "0/0" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+check "B2-F03 预算不足时不触碰拓扑与属性" "mass_storage|yes" \
+    "$(cat "$R/props/vendor.usb.config")|$([ -L "$R/usb_gadget/g1/configs/b.1/function2" ] && echo yes || echo no)"
+
+# ---------- D3（F03）：无 deadline 时 hal_svc_usb_once 仍必须走有界 timeout ----------
+setup_hal_mtp_tree hal-b2-f03t
+B2_REAL_TIMEOUT=$(command -v timeout)
+case "$B2_REAL_TIMEOUT" in /*) ;; *) B2_REAL_TIMEOUT=/usr/bin/timeout ;; esac
+mkdir -p "$R/tbin"
+printf '%s\n' "$B2_REAL_TIMEOUT" > "$R/tbin/realpaths"
+cat > "$R/tbin/timeout" <<'SHIM'
+#!/bin/sh
+printf 'TIMEOUT:%s\n' "$*" >> "$FAKE_ROOT/timeout_calls.log"
+exec "$(sed -n 1p "$(dirname "$0")/realpaths")" "$@"
+SHIM
+chmod +x "$R/tbin/timeout"
+: > "$R/timeout_calls.log"
+B2_COMMON2=$(ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh")
+B2_T1=$(env -u ISO_USB_BUDGET_CS -u USB_DEADLINE_END PATH="$R/tbin:$B2_HP:$PATH" FAKE_ROOT="$R" \
+    ISO_UPTIME_FILE="$R/uptime" sh -c "$B2_COMMON2
+hal_svc_usb_once mtp 100
+echo rc=\$?" 2>/dev/null)
+check "B2-F03 无预算时 hal_svc_usb_once 仍调用 timeout 且有界 1.00 秒" "TIMEOUT:1.00 svc usb setFunctions mtp|1" \
+    "$(sed -n 1p "$R/timeout_calls.log")|$(cat "$R/svc_count")"
+check "B2-F03 timeout 包装器透传到真实 timeout（rc=0）" "rc=0" "$(printf '%s\n' "$B2_T1" | tail -n1)"
+B2_NOW=$(cat "$R/vtime")
+PATH="$R/tbin:$B2_HP:$PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" sh -c "$B2_COMMON2
+USB_DEADLINE_END=\$(( $B2_NOW + 80 ))
+hal_svc_usb_once mtp 100" >/dev/null 2>&1
+check "B2-F03 有 deadline 时 timeout 上限被剩余预算压到 0.75 秒（绝不退化成无界裸 svc）" "TIMEOUT:0.75 svc usb setFunctions mtp" \
+    "$(sed -n 2p "$R/timeout_calls.log")"
+
+# ---------- E1（X11）：F000 共享期锁屏后的只读刷新 ----------
+setup_pure b2-x11
+pure_run on f000_charge 1400 "$H_ISO"
+check "B2-X11 共享期开启成功（前置）" "0|Success" "$RC|$LAST"
+printf 'true' > "$R/java_screen_locked"
+B2_ACT=$(actions); B2_SVC=$(cat "$R/svc_count")
+mk_read "$R" "$R/b2-x11-read.sh"
+SNAP=$(env PATH="$PB:$WORK/halbin:$PATH" sh "$R/b2-x11-read.sh" 2>/dev/null)
+B2_SNAP_RC=$?
+check "B2-X11 锁屏后只读快照仍返回 Success 且 fwValid=1" "0|Success|1" \
+    "$B2_SNAP_RC|$(printf '%s\n' "$SNAP" | tail -n1)|$(fw_field "$SNAP" 1)"
+check "B2-X11 快照如实读出锁屏位与逻辑目标" "CHARGING|1|0" \
+    "$(fw_field "$SNAP" 2)|$(fw_field "$SNAP" 5)|$(fw_field "$SNAP" 6)"
+check "B2-X11 快照零 setprop/resetprop 写入" "0|0" \
+    "$(wc -l < "$R/setprop.log" | tr -d ' ')|$(wc -l < "$R/resetprop.log" | tr -d ' ')"
+check "B2-X11 快照不触发 svc 或任何 Binder 切换动作" "$B2_SVC|$B2_ACT" \
+    "$(cat "$R/svc_count")|$(actions)"
+
+# ---------- E2（X11）：f000_mtp 开启后按充电目标关闭 —— 恢复阶段不重发 MTP ----------
+setup_pure b2-x11-mtp
+printf mtp > "$R/java_funcs"
+pure_run on f000_mtp 1400 "$H_ISO"
+check "B2-X11b f000_mtp 开启成功（前置，actions 只含 CHARGING,NONE）" "0|Success|CHARGING,NONE" "$RC|$LAST|$(actions)"
+: > "$L/file"
+B2_SVC2=$(cat "$R/svc_count")
+pure_run off f000_charge 1150
+check "B2-X11b 以充电目标关闭：Success 且只补一次 RESTORE、不再发 MTP" "0|Success|CHARGING,NONE,RESTORE" \
+    "$RC|$LAST|$(actions)"
+check "B2-X11b 关闭全程未新增任何 svc（不重发 MTP 请求）" "$B2_SVC2" "$(cat "$R/svc_count")"
+pure_run off f000_charge 1150
+check "B2-X11b 连续再关一次幂等：Success 且 actions/svc 均无新增" "0|Success|CHARGING,NONE,RESTORE|$B2_SVC2" \
+    "$RC|$LAST|$(actions)|$(cat "$R/svc_count")"
+
+# ---------- E3（X11）：pure_storage 恢复阶段失败 —— 不重发 MTP ----------
+setup_pure b2-x11-restorefail
+printf mtp > "$R/java_funcs"
+pure_run on f000_mtp 1400 "$H_ISO"
+: > "$L/file"
+B2P="$WORK/b2-purebin"
+mkdir -p "$B2P"
+printf '%s\n' "$PB/app_process" > "$B2P/realpaths"
+cat > "$B2P/app_process" <<'SHIM'
+#!/bin/sh
+R=$FAKE_ROOT
+if [ "${3:-}" = "restore" ]; then
+    echo RESTORE >> "$R/actions"
+    exit 1
+fi
+exec "$(sed -n 1p "$(dirname "$0")/realpaths")" "$@"
+SHIM
+chmod +x "$B2P/app_process"
+B2_SVC3=$(cat "$R/svc_count")
+OUT=$(env PATH="$B2P:$PB:$WORK/halbin:$PATH" ISO_GADGET_APK="/fake/app.apk" \
+    sh "$R/pure.sh" off f000_mtp 1150 2>&1)
+B2_RC=$?
+check "B2-X11c 恢复阶段失败：非零退出且末行明确未干净恢复" "1|Error: USB mode did not restore cleanly" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-X11c 失败路径只发到 RESTORE 为止，未重发 MTP 请求" "CHARGING,NONE,RESTORE" "$(actions)"
+check "B2-X11c 恢复阶段失败不新增 svc（计划内只有开启那次充电请求）" "$B2_SVC3" "$(cat "$R/svc_count")"
+
+unset FAKE_ROOT FAKE_COMMON_ROOT ISO_UPTIME_FILE
+export PATH="$WORK/test-bin:$PATH"
+
 echo
 echo "============================================"
 echo "  通过 $PASS, 失败 $FAIL"

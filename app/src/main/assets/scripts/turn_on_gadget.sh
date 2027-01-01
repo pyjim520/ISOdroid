@@ -127,7 +127,12 @@ if [ "$HAL_MODE" = "hal" ]; then
 fi
 
 # ---------- 组装 LUN ----------
-gadget_locate || exit 1
+# 临时 MTP 准入已确认基线存在，这里不再需要 modprobe/mount 副作用，按只读定位。
+if [ "$HAL_BASE_KIND" = "mtp" ]; then
+    gadget_locate readonly || exit 1
+else
+    gadget_locate || exit 1
+fi
 
 hal_luns_match_selection() {
     local IDX=0 TUPLE LD B EXPECTED A_RO A_CD WANT_RO WANT_CD T_RO T_CD
@@ -428,6 +433,10 @@ if [ "$HAL_MODE" = "hal" ]; then
             fail_preinstall "Error: Could not set vendor USB composition" "$@"
         fi
         echo "[usb] phase=request source=silent_vendor target=mass_storage" >&2
+        # 属性已生效但物理拓扑/Framework 目标可能已被外部改动：只读复核不过就绝不派 svc。
+        if ! hal_mtp_prepared_stable; then
+            fail_preinstall "Error: USB mode changed during preparation; aborted without overriding" "$@"
+        fi
         # 2) 单次有界 Framework 请求（切到充电 0 -> param_2=1 -> HAL 读 vendor=mass_storage）。
         SVC_LIMIT=$((LEFT - 550))
         [ "$SVC_LIMIT" -gt 250 ] && SVC_LIMIT=250
