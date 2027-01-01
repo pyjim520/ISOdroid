@@ -42,7 +42,7 @@ data class UsbGadgetSnapshot(
     val halManaged: Boolean = false,
     val adbLinkPresent: Boolean = false,
     val transferLinkPresent: Boolean = false,
-    /** 形如 0x18d1:4e11（或空串表示未读取到）。 */
+    /** 形如 0x18d1:4e11（或空串表示未读取到）。解析器保存为小写，比较时忽略大小写。 */
     val vidPid: String = "",
     val otherFunctionPresent: Boolean = false,
     /** 有效 ffs.mtp 链接数量（仅 HAL 物理候选基线统计）。 */
@@ -55,7 +55,13 @@ data class UsbGadgetSnapshot(
     val fwCurrentFunctions: String? = null,
     val fwCurrentApplied: Boolean? = null,
     val fwScreenLocked: Boolean? = null,
-    val fwAdbEnabled: Boolean? = null
+    val fwAdbEnabled: Boolean? = null,
+    /** `sys.usb.configfs` 原文；"2" 表示 USB Gadget HAL 接管链接与身份描述符。 */
+    val sysUsbConfigfs: String = if (halManaged) "2" else "1",
+    /** `sys.usb.config` 原文；仅作对照，不参与拓扑判定。 */
+    val sysUsbConfig: String = "",
+    /** ffs.mtp 链路形态：NONE / GS / FFS_DANGLING / MIXED。 */
+    val mtpLinkForm: String = "NONE"
 ) {
     /**
      * 本应用是否正在共享。
@@ -130,7 +136,7 @@ data class UsbGadgetSnapshot(
     private val singleMtpTopology: Boolean
         get() = halManaged && udcBound && !managedLinkPresent &&
             transferLinkPresent && mtpLinkCount == 1 && !adbLinkPresent && !ptpLinkPresent &&
-            !otherFunctionPresent && vidPid == "0x2717:0xff40" &&
+            !otherFunctionPresent && vidPid.equals("0x2717:0xff40", ignoreCase = true) &&
             persistVendorUsbConfig in setOf("", "adb")
 
     val isHalNoAdbPhysicalCandidate: Boolean
@@ -143,9 +149,17 @@ data class UsbGadgetSnapshot(
             fwScreenLocked == false && fwAdbEnabled == false
 
     val hasPureStorageLink: Boolean
-        get() = halManaged && managedLinkPresent && vidPid == "0x05c6:0xf000" && !adbLinkPresent &&
+        get() = halManaged && managedLinkPresent && vidPid.equals("0x05c6:0xf000", ignoreCase = true) && !adbLinkPresent &&
             !transferLinkPresent && !otherFunctionPresent && !ptpLinkPresent && mtpLinkCount == 0 &&
             vendorUsbConfig.isEmpty() && persistVendorUsbConfig.isEmpty() && persistSysUsbConfig == "none"
+
+    /**
+     * 存在真实 legacy gadget 的 mass_storage 链接（`mtp.gs0`）或它与 MTP 共存的多功能形态。
+     *
+     * 供 A3 Legacy 准入区分 cas 的 `mtp.gs0` 与悬空 `ffs.mtp`：后者是共享残留断链，
+     * 不能按真实 MTP 拓扑处理。
+     */
+    val hasLegacyGsMtp: Boolean get() = mtpLinkForm == "GS" || mtpLinkForm == "MIXED"
 
     val isPureStorage: Boolean get() = udcBound && hasPureStorageLink
 
@@ -154,7 +168,7 @@ data class UsbGadgetSnapshot(
         origVendorConfig: String,
         origPersistSys: String,
         expectedFunction: String
-    ): Boolean = isHalNoAdbBaseline && vidPid == expectedVidPid &&
+    ): Boolean = isHalNoAdbBaseline && vidPid.equals(expectedVidPid, ignoreCase = true) &&
         vendorUsbConfig == origVendorConfig && persistSysUsbConfig == origPersistSys &&
         fwCurrentFunctions == expectedFunction
 
@@ -164,38 +178,49 @@ data class UsbGadgetSnapshot(
 }
 
 /**
- * 解析只读快照脚本 `read_gadget_state.sh` 的定长多行协议。
+ * 解析只读快照脚本 `read_gadget_state.sh` 的定长多行协议（单一格式，总行数恒为 23 + 5N）。
  *
  * ```text
- * STATE
- * <udcBound: 0|1>
- * <managedLinkPresent: 0|1>
- * <udcState，允许空行>
- * <lunCount>
- * LUN
- * <lunId>
- * <backingPath，空行表示无介质>
- * <ro: 0|1>
- * <cdrom: 0|1>
- * ...其余 LUN...
- * <vendorUsbConfig，允许空行>
- * <persistVendorUsbConfig，允许空行>
- * <halManaged: 0|1>
- * <adbLinkPresent: 0|1>
- * <transferLinkPresent: 0|1>
- * <vidPid>
- * <otherFunctionPresent: 0|1>
- * Success
- * EXT
- * <9 个附加字段，顺序见 read_gadget_state.sh>
- * EndEXT
- * Success
+ * 行 0      STATE                    必须精确等于 STATE，之前不允许任何诊断前缀
+ * 行 1      udcBound                 严格 "0" 或 "1"
+ * 行 2      managedLinkPresent       严格 "0" 或 "1"
+ * 行 3      udcState                 原文，允许空行（只去行尾 \r，不 trim）
+ * 行 4      lunCount                 仅 0-9 组成的非负十进制整数
+ * 随后 N 个 LUN 块，每块 5 行（共 5N 行）：
+ *   LUN                              精确标签
+ *   lunId                            非空、仅 0-9，整份协议内数值不重复
+ *   backingPath                      原文，空行表示无介质
+ *   ro                               严格 "0" 或 "1"
+ *   cdrom                            严格 "0" 或 "1"
+ * 随后设备块 11 行（d0..d10）：
+ *   vendorUsbConfig                  原文，允许空行
+ *   persistVendorUsbConfig           原文，允许空行
+ *   sysUsbConfigfs                   原文（"2" 表示 HAL 接管，"1" 或空为 Legacy）
+ *   sysUsbConfig                     原文，允许空行
+ *   adbShape                         NONE | FFS | ADB | MULTIPLE
+ *   mtpLinkCount                     仅 0-9 组成的非负十进制整数
+ *   mtpLinkForm                      NONE | GS | FFS_DANGLING | MIXED
+ *   ptpLinkPresent                   严格 "0" 或 "1"
+ *   otherFunctionPresent             严格 "0" 或 "1"
+ *   vidPid                           允许空行；非空时保存为小写（不做格式拒绝）
+ *   persistSysUsbConfig              原文，允许空行
+ * 随后 Framework 块 6 行（f0..f5）：
+ *   fwValid                          严格 "0" 或 "1"
+ *   fwValid=0：后 5 行必须是 "", "", "UNKNOWN", "", "" 的固定占位，否则整份拒绝
+ *   fwValid=1：cur ∈ {CHARGING, MTP, OTHER}，app/locked/adb 严格 "0"/"1"，
+ *              unlocked ∈ {NONE, NON_ZERO, UNKNOWN}，任一非法整份拒绝（绝不降级部分字段）
+ * 最后一行  Success                  必须精确等于 Success
  * ```
  *
- * 设计取舍：字段数固定，路径字段不 trim（合法路径可含空格、引号、反斜杠、中文）。
- * 任一属性读取失败都让整个快照失败（脚本输出 `Error: ...`），而不是伪造空值 ——
- * 「读取失败」与「没有介质」必须可区分，否则会把无法核验的状态当成空闲槽位。
- * 因此路径内不能出现 CR/LF；含控制字符的文件名在更早的入口就被拒绝。
+ * 设计取舍：
+ * - 第 0 行就是 STATE，不再跳过前缀垃圾；旧版的 5/6/7 行短尾、`EXT`/`EndEXT` 双 Success
+ *   格式以及任何截断、追加输出，都会因总行数不等于 23 + 5N 或末行不是 Success 而整份失败。
+ * - 标志位、计数、枚举不做 trim：`" 1"`、`"true"`、`"yes"` 之类脏值直接拒绝。
+ * - 路径与属性原文不 trim（合法路径可含空格、引号、反斜杠、中文），只去掉行尾 `\r`。
+ * - 任一字段非法都整份失败：脚本读取失败（`Error: ...`）必须与「没有介质」可区分，
+ *   否则会把无法核验的状态当成空闲槽位。
+ * - 拓扑标志由形态推导：halManaged = sysUsbConfigfs == "2"、adbLinkPresent = adbShape != NONE、
+ *   transferLinkPresent = mtpLinkCount > 0 || mtpLinkForm != NONE || ptpLinkPresent。
  */
 object GadgetStateParser {
 
@@ -203,186 +228,175 @@ object GadgetStateParser {
     private const val LUN_TAG = "LUN"
     private const val TRAILER = "Success"
 
-    /** 每个 LUN 块的行数：lunId、backingPath、ro、cdrom。 */
-    private const val LUN_BLOCK_LINES = 4
-
-    /** 头部行数：udcBound、managedLinkPresent、udcState、lunCount。 */
     private const val HEADER_LINES = 4
+    private const val LUN_BLOCK_LINES = 5
+    private const val DEVICE_LINES = 11
+    private const val FRAMEWORK_LINES = 6
 
-    /** 扩展块内容；解析失败或缺失时返回 null（绝不因此让整个快照失败）。 */
-    private data class ExtFacts(
-        val mtpLinkCount: Int = 0,
-        val ptpLinkPresent: Boolean = false,
-        val persistSysUsbConfig: String = "",
-        val unlockedMode: UnlockedUsbMode = UnlockedUsbMode.UNKNOWN,
-        val fwCurrentFunctions: String? = null,
-        val fwCurrentApplied: Boolean? = null,
-        val fwScreenLocked: Boolean? = null,
-        val fwAdbEnabled: Boolean? = null
-    )
+    /** 固定行数：STATE(1) + 头部(4) + 设备块(11) + Framework 块(6) + Success(1)。 */
+    private const val FIXED_LINES = 1 + HEADER_LINES + DEVICE_LINES + FRAMEWORK_LINES + 1
 
-    private fun parseExtAfterSuccess(lines: List<String>, successIndex: Int): ExtFacts? {
-        // EXT 紧跟在 Success 之后一行（允许空行跳过）
-        var idx = successIndex + 1
-        while (idx < lines.size && lines[idx].isEmpty()) idx++
-        if (lines.getOrNull(idx)?.trim() != "EXT") return null
-        val extStart = idx
-        // 脚本在 EXT 后输出 9 个字段、EndEXT、Success。先验收完整边界再读字段。
-        if (lines.getOrNull(extStart + 10) != "EndEXT" || lines.getOrNull(extStart + 11) != TRAILER) return null
-        val m = extStart + 1
-        val mtpCount = lines[m].trim().toIntOrNull()?.takeIf { it >= 0 } ?: return null
-        val ptpFlag = lines[m + 1].trim().toFlag() ?: return null
-        val persistSys = lines[m + 2]
-        val fwValid = lines[m + 3].trim().toFlag()
-        val unlocked = when (lines[m + 6].trim()) {
-            "NONE" -> UnlockedUsbMode.NONE
-            "NON_ZERO" -> UnlockedUsbMode.NON_ZERO
-            else -> UnlockedUsbMode.UNKNOWN
-        }
-        if (fwValid != true) {
-            // 即使 dumpsys 成功解析，ADB 设置读取失败也属于 UNKNOWN。
-            return ExtFacts(
-                mtpLinkCount = mtpCount,
-                ptpLinkPresent = ptpFlag,
-                persistSysUsbConfig = persistSys
-            )
-        }
-        val cur = lines[m + 4]
-        val app = lines[m + 5].trim().toFlag()
-        val locked = when (lines[m + 7].trim()) {
-            "true" -> true
-            "false" -> false
-            else -> return ExtFacts(mtpLinkCount = mtpCount, ptpLinkPresent = ptpFlag, persistSysUsbConfig = persistSys)
-        }
-        val adb = lines[m + 8].trim().toFlag() ?: return ExtFacts(
-            mtpLinkCount = mtpCount, ptpLinkPresent = ptpFlag, persistSysUsbConfig = persistSys
-        )
-        if (cur.isEmpty() || app == null) {
-            return ExtFacts(mtpLinkCount = mtpCount, ptpLinkPresent = ptpFlag, persistSysUsbConfig = persistSys)
-        }
-        return ExtFacts(
-            mtpLinkCount = mtpCount,
-            ptpLinkPresent = ptpFlag,
-            persistSysUsbConfig = persistSys,
-            unlockedMode = unlocked,
-            fwCurrentFunctions = cur,
-            fwCurrentApplied = app,
-            fwScreenLocked = locked,
-            fwAdbEnabled = adb
-        )
-    }
+    private val ADB_SHAPES = setOf("NONE", "FFS", "ADB", "MULTIPLE")
+    private val MTP_LINK_FORMS = setOf("NONE", "GS", "FFS_DANGLING", "MIXED")
+    private val FW_CURRENT_FUNCTIONS = setOf("CHARGING", "MTP", "OTHER")
 
     fun parse(raw: String): Result<UsbGadgetSnapshot> {
+        // 只剥掉一个行尾 LF（分隔符产物）："Success\n\n" 会留下一个空行，因总行数多 1 被拒绝。
+        val body = if (raw.endsWith("\n")) raw.dropLast(1) else raw
         // 保留空行：路径与 udcState 都可能是空行，过滤空行会破坏定长结构。
-        val lines = raw.split('\n').map { it.trimEnd('\r') }
+        val lines = body.split('\n').map { it.trimEnd('\r') }
 
-        val start = lines.indexOfFirst { it.trim() == HEADER }
-        if (start < 0) return Result.failure(IllegalArgumentException("Error: Snapshot header missing"))
+        // 脚本读取失败时 stdout 可能只有 Error 行，或 STATE 头后紧跟 Error 行；原因原样回传。
+        lines.firstOrNull { it.startsWith("Error:") }?.let { reason ->
+            return fail(reason)
+        }
+        if (lines[0] != HEADER) return fail("Error: Snapshot header missing")
+        if (lines.size < 1 + HEADER_LINES) return fail("Error: Snapshot header truncated")
 
-        // 脚本可能在头部之前打印诊断；只取头部之后的内容，并为结尾状态留出余量。
-        val body = lines.drop(start + 1)
+        val udcBound = lines[1].toFlag()
+            ?: return fail("Error: Invalid udcBound='${lines[1]}'")
+        val managedLinkPresent = lines[2].toFlag()
+            ?: return fail("Error: Invalid managedLink='${lines[2]}'")
+        val udcState = lines[3]
+        val lunCount = lines[4].toNonNegativeDecimal()
+            ?: return fail("Error: Invalid lunCount='${lines[4]}'")
 
-        val udcBound = body.getOrNull(0)?.trim()
-        val linkPresent = body.getOrNull(1)?.trim()
-        val udcState = body.getOrNull(2) ?: ""
-        val lunCountRaw = body.getOrNull(3)?.trim()
+        val expectedLines = FIXED_LINES.toLong() + LUN_BLOCK_LINES.toLong() * lunCount
+        if (lines.size.toLong() != expectedLines) {
+            return fail("Error: Unexpected snapshot line count: expected $expectedLines but was ${lines.size}")
+        }
+        if (lines.last() != TRAILER) return fail("Error: Snapshot trailer missing")
 
-        val udcBoundOk = udcBound.toFlag()
-            ?: return Result.failure(IllegalArgumentException("Error: Invalid udcBound='$udcBound'"))
-        val linkPresentOk = linkPresent.toFlag()
-            ?: return Result.failure(IllegalArgumentException("Error: Invalid managedLink='$linkPresent'"))
-        val lunCount = lunCountRaw?.toIntOrNull()?.takeIf { it >= 0 }
-            ?: return Result.failure(IllegalArgumentException("Error: Invalid lunCount='$lunCountRaw'"))
-
-        var cursor = HEADER_LINES
+        var cursor = 1 + HEADER_LINES
         val luns = ArrayList<LunFact>(lunCount)
+        val seenLunIds = HashSet<String>()
         repeat(lunCount) { index ->
-            val tag = body.getOrNull(cursor)?.trim()
-            if (tag != LUN_TAG) {
-                return Result.failure(IllegalArgumentException("Error: LUN tag missing at index $index"))
+            if (lines[cursor] != LUN_TAG) return fail("Error: LUN tag missing at index $index")
+            val lunId = lines[cursor + 1]
+            if (lunId.isEmpty() || lunId.any { it !in '0'..'9' }) {
+                return fail("Error: Invalid lunId='$lunId' at index $index")
             }
-            cursor += 1
-            val block = body.drop(cursor).take(LUN_BLOCK_LINES)
-            if (block.size < LUN_BLOCK_LINES) {
-                return Result.failure(IllegalArgumentException("Error: LUN block truncated at index $index"))
+            // 按数值去重："0" 与 "00" 是同一个 LUN。
+            if (!seenLunIds.add(lunId.trimStart('0').ifEmpty { "0" })) {
+                return fail("Error: Duplicate lunId='$lunId' at index $index")
             }
-            val lunId = block[0].trim()
-            if (lunId.isEmpty()) {
-                return Result.failure(IllegalArgumentException("Error: Empty lunId at index $index"))
-            }
-            // 路径原样保留，只去掉行尾 CR，避免破坏含空格的合法路径。
-            val backing = block[1]
-            val ro = block[2].trim().toFlag()
-                ?: return Result.failure(IllegalArgumentException("Error: Invalid ro='${block[2]}'"))
-            val cdrom = block[3].trim().toFlag()
-                ?: return Result.failure(IllegalArgumentException("Error: Invalid cdrom='${block[3]}'"))
-            luns += LunFact(lunId, backing, readOnly = ro, cdrom = cdrom)
+            val backingPath = lines[cursor + 2]
+            val readOnly = lines[cursor + 3].toFlag()
+                ?: return fail("Error: Invalid ro='${lines[cursor + 3]}' at index $index")
+            val cdrom = lines[cursor + 4].toFlag()
+                ?: return fail("Error: Invalid cdrom='${lines[cursor + 4]}' at index $index")
+            luns += LunFact(lunId, backingPath, readOnly = readOnly, cdrom = cdrom)
             cursor += LUN_BLOCK_LINES
         }
 
-        // 协议尾部按版本追加字段，0/5/6 行的旧数据仍可读取。
-        val end = cursor
-        val extraLines = listOf(7, 6, 5, 0).firstOrNull { body.getOrNull(end + it)?.trim() == TRAILER }
-            ?: return Result.failure(IllegalArgumentException(
-                body.drop(end).map { it.trim() }.firstOrNull { it.startsWith("Error") }
-                    ?: "Error: Snapshot trailer missing"
-            ))
-        var vendorCfg = ""
-        var persistVendorCfg = ""
-        var halManaged = false
-        var adbLink = false
-        var transferLink = false
-        var vidPid = ""
-        var otherLink = false
-        if (extraLines >= 5) {
-            val pVend = body[end + 1].trim()
-            val pHal = body[end + 2].trim().toFlag()
-            val pAdb = body[end + 3].trim().toFlag()
-            val pTransfer = body[end + 4].trim().toFlag()
-            if (pHal == null || pAdb == null || pTransfer == null) {
-                return Result.failure(IllegalArgumentException("Error: Invalid USB topology flags"))
+        // 设备块：11 行，索引 d0..d10。
+        val dBase = cursor
+        val vendorUsbConfig = lines[dBase]
+        val persistVendorUsbConfig = lines[dBase + 1]
+        val sysUsbConfigfs = lines[dBase + 2]
+        val sysUsbConfig = lines[dBase + 3]
+        val adbShape = lines[dBase + 4]
+        if (adbShape !in ADB_SHAPES) return fail("Error: Invalid adbShape='$adbShape'")
+        val mtpLinkCount = lines[dBase + 5].toNonNegativeDecimal()
+            ?: return fail("Error: Invalid mtpLinkCount='${lines[dBase + 5]}'")
+        val mtpLinkForm = lines[dBase + 6]
+        if (mtpLinkForm !in MTP_LINK_FORMS) return fail("Error: Invalid mtpLinkForm='$mtpLinkForm'")
+        val ptpLinkPresent = lines[dBase + 7].toFlag()
+            ?: return fail("Error: Invalid ptpLinkPresent='${lines[dBase + 7]}'")
+        val otherFunctionPresent = lines[dBase + 8].toFlag()
+            ?: return fail("Error: Invalid otherFunctionPresent='${lines[dBase + 8]}'")
+        val vidPidRaw = lines[dBase + 9]
+        val persistSysUsbConfig = lines[dBase + 10]
+        // vidPid 不做格式拒绝：非 HAL 残留场景下脚本可能输出 "0x2717:" 或 ":"。
+        val vidPid = if (vidPidRaw.isBlank()) "" else vidPidRaw.trim().lowercase()
+
+        // Framework 块：6 行，索引 f0..f5。fwValid=0 必须整块是固定占位，绝不降级部分字段。
+        val fBase = dBase + DEVICE_LINES
+        val fwValid = lines[fBase]
+        val unlockedMode: UnlockedUsbMode
+        val fwCurrentFunctions: String?
+        val fwCurrentApplied: Boolean?
+        val fwScreenLocked: Boolean?
+        val fwAdbEnabled: Boolean?
+        when (fwValid) {
+            "0" -> {
+                val placeholderOk = lines[fBase + 1].isEmpty() && lines[fBase + 2].isEmpty() &&
+                    lines[fBase + 3] == "UNKNOWN" && lines[fBase + 4].isEmpty() && lines[fBase + 5].isEmpty()
+                if (!placeholderOk) return fail("Error: Invalid Framework placeholder block for fwValid=0")
+                unlockedMode = UnlockedUsbMode.UNKNOWN
+                fwCurrentFunctions = null
+                fwCurrentApplied = null
+                fwScreenLocked = null
+                fwAdbEnabled = null
             }
-            vendorCfg = body[end]
-            persistVendorCfg = pVend
-            halManaged = pHal
-            adbLink = pAdb
-            transferLink = pTransfer
-            if (extraLines >= 6) vidPid = body[end + 5]
-            if (extraLines == 7) {
-                otherLink = body[end + 6].trim().toFlag()
-                    ?: return Result.failure(IllegalArgumentException("Error: Invalid USB topology flags"))
+            "1" -> {
+                val cur = lines[fBase + 1]
+                if (cur !in FW_CURRENT_FUNCTIONS) return fail("Error: Invalid fwCurrentFunctions='$cur'")
+                val applied = lines[fBase + 2].toFlag()
+                    ?: return fail("Error: Invalid fwCurrentApplied='${lines[fBase + 2]}'")
+                unlockedMode = when (lines[fBase + 3]) {
+                    "NONE" -> UnlockedUsbMode.NONE
+                    "NON_ZERO" -> UnlockedUsbMode.NON_ZERO
+                    "UNKNOWN" -> UnlockedUsbMode.UNKNOWN
+                    else -> return fail("Error: Invalid unlockedMode='${lines[fBase + 3]}'")
+                }
+                val locked = lines[fBase + 4].toFlag()
+                    ?: return fail("Error: Invalid fwScreenLocked='${lines[fBase + 4]}'")
+                val adb = lines[fBase + 5].toFlag()
+                    ?: return fail("Error: Invalid fwAdbEnabled='${lines[fBase + 5]}'")
+                fwCurrentFunctions = cur
+                fwCurrentApplied = applied
+                fwScreenLocked = locked
+                fwAdbEnabled = adb
             }
+            else -> return fail("Error: Invalid fwValid='$fwValid'")
         }
-        val ext = parseExtAfterSuccess(body, end + extraLines) ?: ExtFacts()
+
+        // 派生关系与 Shell 的等价判据一致：拓扑由形态推导，不再重复读取原始 0/1。
+        val halManaged = sysUsbConfigfs == "2"
+        val adbLinkPresent = adbShape != "NONE"
+        val transferLinkPresent = mtpLinkCount > 0 || mtpLinkForm != "NONE" || ptpLinkPresent
 
         return Result.success(
             UsbGadgetSnapshot(
-                udcBound = udcBoundOk,
-                managedLinkPresent = linkPresentOk,
-                udcState = udcState.trim(),
+                udcBound = udcBound,
+                managedLinkPresent = managedLinkPresent,
+                udcState = udcState,
                 luns = luns,
-                vendorUsbConfig = vendorCfg,
-                persistVendorUsbConfig = persistVendorCfg,
+                vendorUsbConfig = vendorUsbConfig,
+                persistVendorUsbConfig = persistVendorUsbConfig,
                 halManaged = halManaged,
-                adbLinkPresent = adbLink,
-                transferLinkPresent = transferLink,
+                adbLinkPresent = adbLinkPresent,
+                transferLinkPresent = transferLinkPresent,
                 vidPid = vidPid,
-                otherFunctionPresent = otherLink,
-                mtpLinkCount = ext.mtpLinkCount,
-                ptpLinkPresent = ext.ptpLinkPresent,
-                persistSysUsbConfig = ext.persistSysUsbConfig,
-                unlockedMode = ext.unlockedMode,
-                fwCurrentFunctions = ext.fwCurrentFunctions,
-                fwCurrentApplied = ext.fwCurrentApplied,
-                fwScreenLocked = ext.fwScreenLocked,
-                fwAdbEnabled = ext.fwAdbEnabled
+                otherFunctionPresent = otherFunctionPresent,
+                mtpLinkCount = mtpLinkCount,
+                ptpLinkPresent = ptpLinkPresent,
+                persistSysUsbConfig = persistSysUsbConfig,
+                unlockedMode = unlockedMode,
+                fwCurrentFunctions = fwCurrentFunctions,
+                fwCurrentApplied = fwCurrentApplied,
+                fwScreenLocked = fwScreenLocked,
+                fwAdbEnabled = fwAdbEnabled,
+                sysUsbConfigfs = sysUsbConfigfs,
+                sysUsbConfig = sysUsbConfig,
+                mtpLinkForm = mtpLinkForm
             )
         )
     }
+
+    private fun fail(message: String): Result<UsbGadgetSnapshot> =
+        Result.failure(IllegalArgumentException(message))
 
     private fun String?.toFlag(): Boolean? = when (this) {
         "0" -> false
         "1" -> true
         else -> null
+    }
+
+    /** 仅接受 0-9 组成的非负十进制原文；拒绝符号、空格、小数与溢出。 */
+    private fun String?.toNonNegativeDecimal(): Int? {
+        if (this == null || isEmpty() || any { it !in '0'..'9' }) return null
+        return toIntOrNull()
     }
 }

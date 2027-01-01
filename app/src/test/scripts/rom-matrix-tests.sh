@@ -406,19 +406,38 @@ SIM
     : > "$root/media/b.img"
 }
 
-# 按「第一个 Success 行」的相对位置取 STATE 块尾部字段，绝不写死绝对行号
-# （LUN 数量会改变行号，但 read_gadget_state.sh 第 318–325 行固定在第一个 Success 前
-#  依次输出 VENDOR, PERSIST_VENDOR, HAL_MANAGED, ADB_LINK, TRANSFER_LINK, VID:PID, OTHER_LINK）。
-#   back=1 otherFunctionPresent | 2 vidPid | 3 transferLinkPresent
-#   back=4 adbLinkPresent       | 5 halManaged | 6 persistVendorUsbConfig | 7 vendorUsbConfig
-state_field_before_success() {
-    printf '%s\n' "$1" | awk -v back="$2" '
-        $0 == "Success" { split_at = NR; seen = 1; exit }
-        { buf[NR] = $0 }
-        END {
-            if (!seen || split_at - back < 1) { print "<missing>"; exit }
-            print buf[split_at - back]
-        }'
+# A2 只读快照协议（23 + 5N 行、单行 Success 收尾、无 EXT/EndEXT）的命名字段 helper。
+# 旧 state_field_before_success（按「第一个 Success」往前数尾部 7 行）已废：新协议里 Success
+# 就是最后一行，没有主协议尾，halManaged 也不再是一行，而由 dev[2] sys.usb.configfs == "2" 推导。
+#
+# dev_field <快照> <1..11>：设备块第 k 行（k=1 即 dev[0]）。
+#   设备块起始行 = STATE行 + 4 + 5*lunCount + 1，故第 k 个字段 = STATE行 + 4 + 5*lunCount + k。
+#   1=vendorUsbConfig 2=persistVendorUsbConfig 3=sysUsbConfigfs 4=sysUsbConfig
+#   5=adbShape 6=mtpLinkCount 7=mtpLinkForm 8=ptpLinkPresent
+#   9=otherFunctionPresent 10=vidPid 11=persistSysUsbConfig
+dev_field() {
+    local SLINE LC
+    SLINE=$(printf '%s\n' "$1" | grep -n '^STATE$' | tail -n1 | cut -d: -f1)
+    [ -z "$SLINE" ] && SLINE=1
+    LC=$(printf '%s\n' "$1" | sed -n "$((SLINE + 4))p")
+    case "$LC" in ''|*[!0-9]*) LC=0 ;; esac
+    printf '%s\n' "$1" | sed -n "$((SLINE + 4 + 5 * LC + $2))p"
+}
+
+# fw_field <快照> <1..6>：Framework 块第 k 行（k=1 即 fw[0]）。
+# 末尾固定是 fw 6 行 + Success 1 行，末行 Success 行号 ENDL 时 fw[k] = ENDL - 7 + k。
+#   1=fwValid 2=fwCurrentFunctions 3=fwCurrentApplied 4=fwUnlockedMode
+#   5=fwScreenLocked 6=fwAdbEnabled
+fw_field() {
+    local ENDL
+    ENDL=$(printf '%s\n' "$1" | grep -n '^Success$' | tail -n1 | cut -d: -f1)
+    [ -z "$ENDL" ] && { printf '%s\n' "<missing>"; return 0; }
+    printf '%s\n' "$1" | sed -n "$((ENDL - 7 + $2))p"
+}
+
+# snap_total_lines <快照>：STATE 行到末尾的行数，成功协议应为 23 + 5*lunCount。
+snap_total_lines() {
+    printf '%s\n' "$1" | awk '/^STATE$/ && !s { s = NR } END { if (s) print NR - s + 1; else print 0 }'
 }
 
 # 统计文件里匹配的行数；文件不存在时按 0 计。
@@ -441,11 +460,14 @@ run_cycle() {
     local INIT_SNAP
     INIT_SNAP=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-read.sh")
     check "[$model] 初始状态可读且非共享中" "Success" "$(printf '%s\n' "$INIT_SNAP" | tail -n1)"
-    # Legacy 身份坐标：read_gadget_state.sh 只在 sys.usb.configfs=2 时报 halManaged=1，
-    # 所以初始快照 halManaged=0 才能坐实该模型走的是 Legacy（init 规则 + 脚本自己重链）。
-    # 两种 Legacy 形态都在覆盖内：显式 configfs=1 与属性缺失（空串回退，no_hal_service）。
-    check "[$model] 初始快照属于 Legacy（halManaged=0，非 HAL 管理）" "0" \
-        "$(state_field_before_success "$INIT_SNAP" 5)"
+    # Legacy 身份坐标：read_gadget_state.sh 只在 sys.usb.configfs=2 时报 halManaged=1；
+    # A2 协议里 halManaged 不再单独成行，改由 dev[2] sysUsbConfigfs == "2" 推导，
+    # 所以这里直接断言 dev[2] 的原值（显式 configfs=1 或属性缺失的空串）。
+    local LEGACY_CFGFS="1"
+    if [ "$model" = "no_hal_service" ]; then LEGACY_CFGFS=""; fi
+    check "[$model] 初始快照属于 Legacy（dev[2] sys.usb.configfs 非 2）" "$LEGACY_CFGFS" \
+        "$(dev_field "$INIT_SNAP" 3)"
+    check "[$model] 初始快照协议行数为 23+5N=28" "28" "$(snap_total_lines "$INIT_SNAP")"
     if [ "$model" = "no_hal_service" ]; then
         check "[$model] sys.usb.configfs 未设置（空串同样回退 Legacy）" "" \
             "$(cat "$R/prop_sys.usb.configfs" 2>/dev/null)"
@@ -509,10 +531,11 @@ run_hal_cycle() {
     local INIT_SNAP
     INIT_SNAP=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-read.sh")
     check "[$model] 初始状态可读且非共享中" "Success" "$(printf '%s\n' "$INIT_SNAP" | tail -n1)"
-    check "[$model] 初始快照属于 HAL 管理（halManaged=1）" "1" \
-        "$(state_field_before_success "$INIT_SNAP" 5)"
-    check "[$model] 初始拓扑为充电+ADB 基线（adb=1,transfer=0,other=0）" "1:0:0" \
-        "$(state_field_before_success "$INIT_SNAP" 4):$(state_field_before_success "$INIT_SNAP" 3):$(state_field_before_success "$INIT_SNAP" 1)"
+    check "[$model] 初始快照属于 HAL 管理（dev[2] sys.usb.configfs=2）" "2" \
+        "$(dev_field "$INIT_SNAP" 3)"
+    check "[$model] 初始拓扑为充电+ADB 基线（adbShape=FFS,mtpLinkCount=0,mtpLinkForm=NONE,ptp=0,other=0）" "FFS:0:NONE:0:0" \
+        "$(dev_field "$INIT_SNAP" 5):$(dev_field "$INIT_SNAP" 6):$(dev_field "$INIT_SNAP" 7):$(dev_field "$INIT_SNAP" 8):$(dev_field "$INIT_SNAP" 9)"
+    check "[$model] 初始快照协议行数为 23+5N=28" "28" "$(snap_total_lines "$INIT_SNAP")"
     check "[$model] 初始 vendor.usb.config 无覆盖" "" "$(cat "$R/prop_vendor.usb.config")"
     check "[$model] 初始 idProduct 不是 MTP/充电保留值" "0x2717:0x4e11" \
         "$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")"
@@ -540,15 +563,16 @@ run_hal_cycle() {
     check "[$model] 开启后 vendor.usb.config 保持 mass_storage 覆盖" "mass_storage" \
         "$(cat "$R/prop_vendor.usb.config")"
     check "[$model] 共享时受管链接存在" "1" "$(printf '%s\n' "$SNAP" | sed -n '3p')"
-    check "[$model] 共享时共享快照仍报 halManaged=1" "1" \
-        "$(state_field_before_success "$SNAP" 5)"
+    check "[$model] 共享时共享快照仍报 HAL 管理（dev[2] sys.usb.configfs=2）" "2" \
+        "$(dev_field "$SNAP" 3)"
+    check "[$model] 共享时设备块如实报 adbShape=FFS" "FFS" "$(dev_field "$SNAP" 5)"
     check "[$model] LUN0 装载的是所选镜像" "$R/media/a.iso" "$(printf '%s\n' "$SNAP" | sed -n '8p')"
     check "[$model] 共享时使用 HAL 组合 PID 0x9015" "0x9015" "$(cat "$R/usb_gadget/g1/idProduct")"
     check "[$model] 共享时 idVendor 为共享组合 0x05C6" "0x05C6" "$(cat "$R/usb_gadget/g1/idVendor")"
     check "[$model] 共享时 UDC 由 HAL 绑定" "a600000.dwc3" "$(cat "$R/usb_gadget/g1/UDC")"
     check "[$model] 开启后 adbd 仍在运行" "1" "$(cat "$R/adbd_running")"
-    check "[$model] 共享时只有 adb+mass_storage 两种链接（other=0）" "0" \
-        "$(state_field_before_success "$SNAP" 1)"
+    check "[$model] 共享时只有 adb+mass_storage 两种链接（otherFunctionPresent=0）" "0" \
+        "$(dev_field "$SNAP" 9)"
 
     # ---- 弹出 + 关闭：撤回覆盖，HAL 把物理拓扑还原到充电+ADB 基线 ----
     mk_script eject_item.sh "$WORK/$model-eject.sh"
@@ -563,20 +587,20 @@ run_hal_cycle() {
     check "[$model] 关闭后 vendor.usb.config 回到空串" "" "$(cat "$R/prop_vendor.usb.config")"
 
     SNAP=$(PATH="$WORK/bin:$PATH" sh "$WORK/$model-read.sh")
-    check "[$model] 关闭后 halManaged 仍为 1（设备本体仍在 HAL 管理）" "1" \
-        "$(state_field_before_success "$SNAP" 5)"
+    check "[$model] 关闭后 halManaged 仍为 1（dev[2] sys.usb.configfs=2，设备本体仍在 HAL 管理）" "2" \
+        "$(dev_field "$SNAP" 3)"
     check "[$model] 关闭后受管链接已消失" "0" "$(printf '%s\n' "$SNAP" | sed -n '3p')"
-    check "[$model] 关闭后无 mass_storage 受管链接" "0" \
-        "$(state_field_before_success "$SNAP" 3)"
+    check "[$model] 关闭后无 MTP/PTP 形态（mtpLinkCount=0,mtpLinkForm=NONE,ptp=0）" "0|NONE|0" \
+        "$(dev_field "$SNAP" 6)|$(dev_field "$SNAP" 7)|$(dev_field "$SNAP" 8)"
     check "[$model] 关闭后 LUN0 无残留介质（含 ramdump）" "" "$(printf '%s\n' "$SNAP" | sed -n '8p')"
     check "[$model] 关闭恢复充电基线 idProduct 0x4e11" "0x4e11" \
         "$(cat "$R/usb_gadget/g1/idProduct")"
     check "[$model] 关闭恢复原厂 idVendor 0x2717" "0x2717" \
         "$(cat "$R/usb_gadget/g1/idVendor")"
-    check "[$model] 关闭后 adb 链接仍在（充电+ADB 基线，不停在 mtp.gs0）" "1" \
-        "$(state_field_before_success "$SNAP" 4)"
-    check "[$model] 关闭后无 MTP/PTP 链接（transfer=0）" "0" \
-        "$(state_field_before_success "$SNAP" 3)"
+    check "[$model] 关闭后 adb 链接仍在（adbShape=FFS，充电+ADB 基线，不停在 mtp.gs0）" "FFS" \
+        "$(dev_field "$SNAP" 5)"
+    check "[$model] 关闭后无 MTP/PTP 链接（mtpLinkForm=NONE）" "NONE" \
+        "$(dev_field "$SNAP" 7)"
     check "[$model] 关闭后 UDC 由 HAL 重新绑定" "a600000.dwc3" "$(cat "$R/usb_gadget/g1/UDC")"
     check "[$model] 关闭后 adbd 仍在运行" "1" "$(cat "$R/adbd_running")"
 }
