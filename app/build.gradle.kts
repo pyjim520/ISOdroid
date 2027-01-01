@@ -11,7 +11,7 @@ android {
 
     val baseVersion = providers.gradleProperty("baseVersion").orNull
         ?: System.getenv("BASE_VERSION")?.takeIf { it.isNotBlank() }
-        ?: "1.3.2"
+        ?: "1.3.3"
 
     fun gitOutput(vararg args: String): String? = try {
         val proc = ProcessBuilder(listOf("git") + args)
