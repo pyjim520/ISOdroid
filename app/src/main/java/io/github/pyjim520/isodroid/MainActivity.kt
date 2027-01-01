@@ -546,7 +546,9 @@ fun HomeScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             // 会话记录读取异常：由用户确认后只放弃损坏记录并纯弹出介质，不改 USB 模式。
                             if (usbState.sessionReadError &&
-                                (!sharing || (usbState.snapshot?.let { it.halManaged && it.idProduct == "f000" } == true))) {
+                                (!sharing || (usbState.snapshot?.let { it.halManaged && it.idProduct == "f000" } == true)) &&
+                                (!usbState.usbModeConflict ||
+                                    (usbState.snapshot?.let { it.halManaged && it.idProduct == "f000" } == true))) {
                                 TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
                                     confirmResetSession = true
                                 }) { Text(context.getString(R.string.action_reset_usb_session)) }

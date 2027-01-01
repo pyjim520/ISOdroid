@@ -118,10 +118,15 @@ class UsbSessionLifecycleTest {
 
         override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = "Success:0"
 
+        var ejectFailure: String? = null
+        var ignoreEjectMediaClear: Boolean = false
         override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String {
             ejectCount++
             log += "eject:$lunId"
             onEject?.invoke(lunId)
+            val fail = ejectFailure
+            if (fail != null) return fail
+            if (ignoreEjectMediaClear) return "Success:$lunId"
             snap = snap.copy(luns = snap.luns.map { if (it.lunId == lunId) it.copy(backingPath = "") else it })
             return "Success:$lunId"
         }
@@ -518,10 +523,12 @@ class UsbSessionLifecycleTest {
         c.refresh()
         assertTrue(c.state.value.sessionReadError)
 
-        // 弹窗停留期间会话文件恢复为可读的同 boot f000_charge 会话：确认动作不得删它，也不得借用 F000 旁路弹出有效共享介质。
+        // 弹窗停留期间会话文件恢复为可读的同 boot f000_charge 会话：确认动作不得删它，也不得弹出正在共享的介质。
         store.failRead = false
         store.write(StoredMtpSession(BOOT, "", noAdbVidPid, SessionBaseKind.NO_ADB.wire, "none", true))
-        assertEquals("Error: USB sharing is already active with different media", c.resetSessionRecordAndCleanMedia())
+        assertEquals("Success", c.resetSessionRecordAndCleanMedia())
+        assertTrue("恢复可读的记录必须完整保留", store.value != null)
+        assertFalse(c.state.value.sessionReadError)
         assertEquals(0, b.ejectCount)
         assertTrue(b.stopRequests.isEmpty())
         assertTrue(c.state.value.isSharing)
@@ -529,7 +536,7 @@ class UsbSessionLifecycleTest {
 
     @Test
     fun explicitSessionResetFailureOrBlankBootKeepsErrorStateAndMediaUntouched() = runBlocking {
-        // 1) 清理抛异常：保留 sessionReadError 与介质现场，零设备写。
+        // 1) 清理抛异常：记录与 sessionReadError 保留、零关闭/开启写入（介质已先被安全弹出后才尝试清记录）。
         val failingStore = object : MtpSessionStore {
             override fun read(): StoredMtpSession? = throw IOException("corrupt bytes")
             override fun write(session: StoredMtpSession) = Unit
@@ -545,9 +552,10 @@ class UsbSessionLifecycleTest {
         val c1 = controller(b1, failingStore)
         c1.refresh()
         assertEquals("Error: Could not clear USB session record", c1.resetSessionRecordAndCleanMedia())
-        assertTrue(c1.state.value.sessionReadError)
-        assertEquals(0, b1.ejectCount)
-        assertTrue(b1.stopRequests.isEmpty())
+        assertTrue("清记录失败后必须保留 sessionReadError 供重试", c1.state.value.sessionReadError)
+        assertEquals("必须先安全弹出介质后才尝试清记录", 1, b1.ejectCount)
+        assertEquals("清记录失败仅保留本地记录错误态，绝不回写 USB 拓扑", 0, b1.stopRequests.size)
+        assertEquals(0, b1.turnOnCount)
 
         // 2) bootId 为空：拒绝删除记录，保持 sessionReadError 与零设备写。
         var file2Broken = true
@@ -568,6 +576,141 @@ class UsbSessionLifecycleTest {
         assertTrue("bootId 未知时记录文件不得被删除", file2Broken)
         assertEquals(0, b2.ejectCount)
         assertTrue(b2.stopRequests.isEmpty())
+    }
+
+    @Test
+    fun ejectFailureDuringSessionResetKeepsRecordAndErrorStateAndAllowsRetry() = runBlocking {
+        var fileBroken = true
+        val store = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? {
+                if (fileBroken) throw IOException("corrupt session file")
+                return null
+            }
+            override fun write(session: StoredMtpSession) { fileBroken = false }
+            override fun clear() { fileBroken = false }
+        }
+        val b = FakeBackend(pureSharing("/storage/emulated/0/a.iso"))
+        b.ejectFailure = "Error: Host locked this LUN (eject/unmount on the PC first, then retry)"
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.sessionReadError)
+
+        // 第一次：主机锁定导致弹出失败 -> 记录未删、sessionReadError 保持 true、零拓扑写、重置按钮条件仍满足。
+        val first = c.resetSessionRecordAndCleanMedia()
+        assertEquals("Error: Host locked this LUN (eject/unmount on the PC first, then retry)", first)
+        assertTrue("弹出失败时记录文件不得被删除", fileBroken)
+        assertTrue("弹出失败后 sessionReadError 必须仍为 true", c.state.value.sessionReadError)
+        // 与 MainActivity 中「重置会话记录」按钮显示条件保持一致的布尔判据：失败后按钮仍可见。
+        assertTrue(
+            "失败后 UI 重置入口必须保持可见",
+            c.state.value.sessionReadError &&
+                (!c.state.value.isSharing ||
+                    (c.state.value.snapshot?.let { it.halManaged && it.idProduct == "f000" } == true))
+        )
+        assertEquals(1, b.ejectCount)
+        assertTrue("全程零拓扑关闭/恢复写入", b.stopRequests.isEmpty())
+        assertEquals(0, b.turnOnCount)
+
+        // 第二次：用户在电脑端解锁后重试同一入口 -> 弹出成功并清除记录。
+        b.ejectFailure = null
+        assertEquals("Success", c.resetSessionRecordAndCleanMedia())
+        assertFalse(fileBroken)
+        assertNull(store.read())
+        assertFalse(c.state.value.sessionReadError)
+        assertEquals(2, b.ejectCount)
+        assertTrue(b.stopRequests.isEmpty())
+        assertEquals(0, b.turnOnCount)
+        assertFalse(c.state.value.busy)
+    }
+
+    @Test
+    fun ejectSuccessButMediaStillPresentOnReadbackKeepsRecordAndBlocksClearUntilRetry() = runBlocking {
+        var fileBroken = true
+        val store = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? {
+                if (fileBroken) throw IOException("corrupt session file")
+                return null
+            }
+            override fun write(session: StoredMtpSession) { fileBroken = false }
+            override fun clear() { fileBroken = false }
+        }
+        val b = FakeBackend(pureSharing("/storage/emulated/0/a.iso"))
+        // 弹出脚本报告 Success，但内核回读 LUN0 介质仍未清空：回读才是最终依据。
+        b.ignoreEjectMediaClear = true
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.sessionReadError)
+
+        val r = c.resetSessionRecordAndCleanMedia()
+        assertTrue("回读仍有介质时必须返回错误，实际=$r", r.startsWith("Error:"))
+        assertTrue("回读介质未空时损坏记录不得被删除", fileBroken)
+        assertTrue("回读介质未空时 sessionReadError 必须保持 true", c.state.value.sessionReadError)
+        assertTrue(c.state.value.anyLunHasMedia)
+        assertEquals(1, b.ejectCount)
+        assertTrue("回读未收敛时绝不重发 turnOff", b.stopRequests.isEmpty())
+        assertEquals(0, b.turnOnCount)
+
+        // 解除“假成功不弹介质”模拟后重试，第二次弹出成功回读为空后才清记录。
+        b.ignoreEjectMediaClear = false
+        assertEquals("Success", c.resetSessionRecordAndCleanMedia())
+        assertFalse(fileBroken)
+        assertFalse(c.state.value.sessionReadError)
+        assertFalse(c.state.value.anyLunHasMedia)
+        assertEquals(2, b.ejectCount)
+        assertTrue(b.stopRequests.isEmpty())
+        assertEquals(0, b.turnOnCount)
+    }
+
+    @Test
+    fun sessionResetRejectsNormal9015SharingAndLeavesRecordIntact() = runBlocking {
+        var fileBroken = true
+        val store = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? {
+                if (fileBroken) throw IOException("corrupt session file")
+                return null
+            }
+            override fun write(session: StoredMtpSession) { fileBroken = false }
+            override fun clear() { fileBroken = false }
+        }
+        val b = FakeBackend(halSharing("/storage/emulated/0/a.iso"))
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.sessionReadError)
+        assertTrue("9015 夹具处于普通共享态", c.state.value.isSharing)
+
+        assertEquals("Error: USB sharing is already active with different media", c.resetSessionRecordAndCleanMedia())
+        assertTrue("非 F000 普通共享态绝不能删除会话恢复记录", fileBroken)
+        assertTrue(c.state.value.sessionReadError)
+        assertEquals(0, b.ejectCount)
+        assertTrue(b.stopRequests.isEmpty())
+        assertEquals(0, b.turnOnCount)
+    }
+
+    @Test
+    fun recordRecoveringReadableDuringEjectUsesRefreshedStateNotStaleErrorFlag() = runBlocking {
+        var fileBroken = true
+        val validSession = StoredMtpSession(BOOT, "", noAdbVidPid, SessionBaseKind.NO_ADB.wire, "none", true)
+        val store = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? {
+                if (fileBroken) throw IOException("corrupt session file")
+                return validSession
+            }
+            override fun write(session: StoredMtpSession) { fileBroken = false }
+            override fun clear() { fileBroken = false }
+        }
+        val b = FakeBackend(pureSharing("/storage/emulated/0/a.iso"))
+        b.ejectFailure = "Error: Host locked this LUN (eject/unmount on the PC first, then retry)"
+        b.onEject = { fileBroken = false } // 弹出尝试期间外部重写了合法记录（或文件恢复可读）
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.sessionReadError)
+
+        assertEquals("Error: Host locked this LUN (eject/unmount on the PC first, then retry)", c.resetSessionRecordAndCleanMedia())
+        // 不得出现「sessionReadError=true 且 verifiedMtpSession 非空」的混合矛盾状态。
+        assertFalse(c.state.value.sessionReadError)
+        assertTrue("恢复可读的合法会话参数生效：pureStorageSession 恢复为 true", c.state.value.pureStorageSession)
+        assertEquals(validSession, store.read())
+        assertEquals(0, b.stopRequests.size)
     }
 
     // ---------- 2. VendorCharging 独立会话（M03） ----------
