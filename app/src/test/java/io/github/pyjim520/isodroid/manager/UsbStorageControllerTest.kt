@@ -126,17 +126,12 @@ class UsbStorageControllerTest {
             }
         }
 
-        override suspend fun turnOnGadget(
-            selected: List<DiskItem>,
-            timeoutMs: Long?,
-            budgetCs: Long?,
-            mtpBase: MtpBaseSpec?
-        ): String {
-            startedItems = selected
-            lastTurnOnTimeoutMs = timeoutMs
-            lastTurnOnBudgetCs = budgetCs
-            lastTurnOnMtpBase = mtpBase
-            log += "turnOn:${selected.size}"
+        override suspend fun turnOnGadget(request: UsbPlanRequest): String {
+            startedItems = request.selected
+            lastTurnOnTimeoutMs = request.timeoutMs
+            lastTurnOnBudgetCs = request.budgetCs
+            lastTurnOnMtpBase = request.mtpBase
+            log += "turnOn:${request.selected.size}"
             return turnOnResult
         }
 
@@ -154,15 +149,11 @@ class UsbStorageControllerTest {
 
         val turnOffResultsQueue = mutableListOf<Pair<String, Result<UsbGadgetSnapshot>?>>()
 
-        override suspend fun turnOffGadget(
-            recover: Boolean,
-            timeoutMs: Long?,
-            budgetCs: Long?,
-            mtpRestore: MtpRestoreSpec?
-        ): String {
-            lastTurnOffMtpRestore = mtpRestore
-            lastOffTimeoutMs = timeoutMs
-            lastOffBudgetCs = budgetCs
+        override suspend fun turnOffGadget(request: UsbStopRequest): String {
+            val recover = request.recover
+            lastTurnOffMtpRestore = request.mtpRestore
+            lastOffTimeoutMs = request.timeoutMs
+            lastOffBudgetCs = request.budgetCs
             turnOffResultsQueue.removeFirstOrNull()?.let { (rResult, newSnap) ->
                 log += if (recover) "recoverOff" else "turnOff"
                 if (recover) recoverOffCalls++
@@ -1939,8 +1930,8 @@ class UsbStorageControllerTest {
         val stillOverridden = halBaseSnapshot(vendor = "mass_storage", linkPresent = true, udcBound = false)
         val realBackend = object : UsbBackend {
             override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(stillOverridden)
-            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?): String = "Success"
-            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?, mtpRestore: MtpRestoreSpec?): String = "Success"
+            override suspend fun turnOnGadget(request: UsbPlanRequest): String = "Success"
+            override suspend fun turnOffGadget(request: UsbStopRequest): String = "Success"
             override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = "Success:0"
             override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
             override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
@@ -2018,8 +2009,8 @@ class UsbStorageControllerTest {
         val backend = FakeBackend(snapshot = Result.success(notBound))
         val realB = object : UsbBackend {
             override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(notBound)
-            override suspend fun turnOnGadget(selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?): String = "Success"
-            override suspend fun turnOffGadget(recover: Boolean, timeoutMs: Long?, budgetCs: Long?, mtpRestore: MtpRestoreSpec?): String = "Error: USB mode did not restore cleanly"
+            override suspend fun turnOnGadget(request: UsbPlanRequest): String = "Success"
+            override suspend fun turnOffGadget(request: UsbStopRequest): String = "Error: USB mode did not restore cleanly"
             override suspend fun mountItem(item: DiskItem, timeoutMs: Long?): String = "Success:0"
             override suspend fun ejectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"
             override suspend fun forceEjectItem(lunId: String, timeoutMs: Long?): String = "Success:$lunId"

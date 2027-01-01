@@ -83,6 +83,10 @@ class UsbStrategyBaselineTest {
         val onBudgets = mutableListOf<Long?>()
         val offTimeouts = mutableListOf<Long?>()
         val offBudgets = mutableListOf<Long?>()
+
+        /** A4：后端收到的不可变请求对象原样留存，用来锁定「固定计划 / 固定恢复目标」。 */
+        val planRequests = mutableListOf<UsbPlanRequest>()
+        val stopRequests = mutableListOf<UsbStopRequest>()
         var turnOnCount = 0
         var turnOffCount = 0
         var recoverOffCount = 0
@@ -92,25 +96,23 @@ class UsbStrategyBaselineTest {
 
         override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> = Result.success(snap)
 
-        override suspend fun turnOnGadget(
-            selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?
-        ): String {
+        override suspend fun turnOnGadget(request: UsbPlanRequest): String {
             turnOnCount++
+            planRequests += request
             log += "turnOn"
-            onTimeouts += timeoutMs
-            onBudgets += budgetCs
-            onMtpArgs += mtpBase
+            onTimeouts += request.timeoutMs
+            onBudgets += request.budgetCs
+            onMtpArgs += request.mtpBase
             return turnOnHandler?.invoke(this) ?: "Success"
         }
 
-        override suspend fun turnOffGadget(
-            recover: Boolean, timeoutMs: Long?, budgetCs: Long?, mtpRestore: MtpRestoreSpec?
-        ): String {
-            log += if (recover) "recoverOff" else "turnOff"
-            if (recover) recoverOffCount++ else turnOffCount++
-            offTimeouts += timeoutMs
-            offBudgets += budgetCs
-            offMtpArgs += mtpRestore
+        override suspend fun turnOffGadget(request: UsbStopRequest): String {
+            stopRequests += request
+            log += if (request.recover) "recoverOff" else "turnOff"
+            if (request.recover) recoverOffCount++ else turnOffCount++
+            offTimeouts += request.timeoutMs
+            offBudgets += request.budgetCs
+            offMtpArgs += request.mtpRestore
             return turnOffHandler?.invoke(this) ?: "Success"
         }
 
@@ -397,6 +399,20 @@ class UsbStrategyBaselineTest {
         )
         assertNull("Legacy 开启不携带 HAL 恢复目标", lb.onMtpArgs.single())
         assertNull("Legacy 关闭必须落在 LEGACY 目标（mtpRestore 为 null）", lb.offMtpArgs.single())
+        // A4：请求对象必须携带固定计划与固定恢复目标（不可变，不随路径漂移）。
+        assertEquals(
+            "Legacy 开启必须携带固定计划 LEGACY_RELINK",
+            UsbPlanKind.LEGACY_RELINK,
+            lb.planRequests.single().plan
+        )
+        assertNull("Legacy 开启请求的 mtpBase 必须为 null", lb.planRequests.single().mtpBase)
+        assertEquals(
+            "Legacy 关闭必须携带固定恢复目标 LEGACY",
+            UsbRestoreTarget.LEGACY,
+            lb.stopRequests.single().target
+        )
+        assertNull("Legacy 关闭请求的 mtpRestore 必须为 null", lb.stopRequests.single().mtpRestore)
+        assertFalse("Legacy 普通关闭请求不得标记 recover", lb.stopRequests.single().recover)
 
         // HAL VendorCharging：必须带 cs 预算，且 Shell 预算严格早于外层进程超时结束。
         val hb = FakeBackend(halChargingBaseline())
@@ -437,6 +453,20 @@ class UsbStrategyBaselineTest {
         )
         assertTrue("HAL 关闭超时上限 7.5s，实际=$offTimeout", offTimeout in 1L..7_500L)
         assertNull("VendorCharging 无 HAL 会话恢复目标", hb.offMtpArgs.single())
+        // A4：VendorCharging 同样必须传递固定计划与固定恢复目标。
+        assertEquals(
+            "VendorCharging 开启必须携带固定计划 VENDOR_CHARGING",
+            UsbPlanKind.VENDOR_CHARGING,
+            hb.planRequests.single().plan
+        )
+        assertNull("VendorCharging 开启请求的 mtpBase 必须为 null", hb.planRequests.single().mtpBase)
+        assertEquals(
+            "VendorCharging 关闭必须携带固定恢复目标 CHARGING",
+            UsbRestoreTarget.CHARGING,
+            hb.stopRequests.single().target
+        )
+        assertNull("VendorCharging 关闭请求的 mtpRestore 必须为 null", hb.stopRequests.single().mtpRestore)
+        assertFalse("VendorCharging 普通关闭请求不得标记 recover", hb.stopRequests.single().recover)
     }
 
     // ---------- 3. Legacy 正常空共享保持 ON（C01） ----------
@@ -595,6 +625,17 @@ class UsbStrategyBaselineTest {
         assertEquals("Success", c.stopSharing())
         val offSpec = requireNotNull(b.offMtpArgs.single())
         assertEquals("关闭必须携带同一 baseKind 的 mtpRestore", "mtp", offSpec.baseKind)
+        // A4：临时 MTP 计划固定为 FRAMEWORK_TEMPORARY_MTP，关闭目标固定为 MTP。
+        assertEquals(
+            "临时 MTP 开启必须携带固定计划 FRAMEWORK_TEMPORARY_MTP",
+            UsbPlanKind.FRAMEWORK_TEMPORARY_MTP,
+            b.planRequests.single().plan
+        )
+        assertEquals(
+            "临时 MTP 关闭必须携带固定恢复目标 MTP",
+            UsbRestoreTarget.MTP,
+            b.stopRequests.single().target
+        )
         assertNull("恢复到 MTP 原基线后会话记录必须被清除", store.peek)
         assertEquals("清除只发生一次", 1, store.clears)
         assertFalse("会话不再 pending", c.state.value.mtpSessionPending)
@@ -629,6 +670,17 @@ class UsbStrategyBaselineTest {
 
         assertEquals("Success", c.stopSharing())
         assertEquals("f000_charge", requireNotNull(b.offMtpArgs.single()).baseKind)
+        // A4：F000 纯存储（充电基线）计划固定为 PURE_STORAGE_CHARGE，关闭目标固定为 NO_ADB。
+        assertEquals(
+            "f000_charge 开启必须携带固定计划 PURE_STORAGE_CHARGE",
+            UsbPlanKind.PURE_STORAGE_CHARGE,
+            b.planRequests.single().plan
+        )
+        assertEquals(
+            "f000_charge 关闭必须携带固定恢复目标 NO_ADB",
+            UsbRestoreTarget.NO_ADB,
+            b.stopRequests.single().target
+        )
         assertNull("恢复到原充电基线后必须清除会话", store.peek)
         assertTrue("恢复回无 ADB 充电基线", c.state.value.isHalNoAdbBaseline)
         assertFalse(c.state.value.recoveryRequired)

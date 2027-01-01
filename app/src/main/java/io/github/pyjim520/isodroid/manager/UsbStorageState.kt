@@ -66,6 +66,30 @@ interface FileOps {
 }
 
 /**
+ * 一次开启事务的不可变计划请求：固定计划、固定会话参数、校验后的预算与介质列表。
+ * 由 Controller 在持有 usbMutex 时构造一次，后端与脚本不得据此猜测或切换另一种策略。
+ */
+@OptIn(InternalSerializationApi::class)
+data class UsbPlanRequest(
+    val plan: UsbPlanKind,
+    val selected: List<DiskItem>,
+    val timeoutMs: Long,
+    val budgetCs: Long?,
+    val mtpBase: MtpBaseSpec?
+)
+
+/**
+ * 一次关闭/恢复事务的不可变目标请求：恢复目标在锁内确定一次后整单不可变。
+ */
+data class UsbStopRequest(
+    val target: UsbRestoreTarget,
+    val recover: Boolean,
+    val timeoutMs: Long,
+    val budgetCs: Long?,
+    val mtpRestore: MtpRestoreSpec?
+)
+
+/**
  * 控制器依赖的最小后端：只覆盖真实 I/O 边界，便于单测注入 fake。
  *
  * 刻意不做成通用任务框架或事件总线 —— 这里只需要「执行一次真实操作」。
@@ -76,27 +100,25 @@ interface UsbBackend {
     suspend fun readSnapshot(timeoutMs: Long? = null): Result<UsbGadgetSnapshot>
 
     /**
-     * 开启 gadget 并在**绑定前**预装这些镜像。
+     * 按 [request] 固定的计划开启 gadget，并在**绑定前**预装 `request.selected` 这些镜像。
      *
      * 一次绑定让主机首次枚举就看到完整设备；逐个挂载会让主机先看到空驱动器，
      * 随后介质逐个出现，导致盘符跳动。
      *
+     * 请求对象在锁内构造一次即整单不可变：计划、介质列表、进程超时与 Shell 预算都已固定，
+     * 实现不得据此猜测或改用另一种计划。
+     *
      * @return "Success" / "Success:waiting-host" / "Error: ..."
      */
-    suspend fun turnOnGadget(
-        selected: List<DiskItem>,
-        timeoutMs: Long? = null,
-        budgetCs: Long? = null,
-        mtpBase: MtpBaseSpec? = null
-    ): String
+    suspend fun turnOnGadget(request: UsbPlanRequest): String
 
-    /** 关闭 gadget；recover=true 表示用户显式请求受控恢复（而非普通关闭）。 */
-    suspend fun turnOffGadget(
-        recover: Boolean = false,
-        timeoutMs: Long? = null,
-        budgetCs: Long? = null,
-        mtpRestore: MtpRestoreSpec? = null
-    ): String
+    /**
+     * 按 [request] 固定的恢复目标关闭 gadget。
+     *
+     * `request.recover = true` 表示用户显式请求受控恢复（而非普通关闭）；
+     * `request.mtpRestore` 只来自本次锁内固定的会话记录，缺省即按该目标的基础模式恢复。
+     */
+    suspend fun turnOffGadget(request: UsbStopRequest): String
 
     /** 探测设备是否支持 `resetprop -n` 静默写属性（结果由后端缓存）。 */
     suspend fun supportsSilentProp(): Boolean = false

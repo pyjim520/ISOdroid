@@ -56,19 +56,15 @@ class UsbStorageMtpControllerTest {
 
         override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> =
             if (snapshotFails) Result.failure(java.io.IOException("io")) else Result.success(snap)
-        override suspend fun turnOnGadget(
-            selected: List<DiskItem>, timeoutMs: Long?, budgetCs: Long?, mtpBase: MtpBaseSpec?
-        ): String {
+        override suspend fun turnOnGadget(request: UsbPlanRequest): String {
             log += "turnOn"
-            onMtpArgs += mtpBase
+            onMtpArgs += request.mtpBase
             return turnOnHandler?.invoke(this) ?: "Success"
         }
-        override suspend fun turnOffGadget(
-            recover: Boolean, timeoutMs: Long?, budgetCs: Long?, mtpRestore: MtpRestoreSpec?
-        ): String {
-            log += if (recover) "recoverOff" else "turnOff"
-            if (recover) recoverCalls++
-            offMtpArgs += mtpRestore
+        override suspend fun turnOffGadget(request: UsbStopRequest): String {
+            log += if (request.recover) "recoverOff" else "turnOff"
+            if (request.recover) recoverCalls++
+            offMtpArgs += request.mtpRestore
             return turnOffHandler?.invoke(this) ?: "Success"
         }
         override suspend fun mountItem(item: DiskItem, timeoutMs: Long?) = "Success:0"

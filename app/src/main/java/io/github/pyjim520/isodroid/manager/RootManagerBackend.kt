@@ -4,6 +4,9 @@ import io.github.pyjim520.isodroid.models.DiskItem
 import io.github.pyjim520.isodroid.models.UsbGadgetSnapshot
 import kotlinx.serialization.InternalSerializationApi
 
+/** 预算不合法（外层超时不为正，或 HAL 的 cs 预算不为正）时不启动新拓扑写入。 */
+private const val INVALID_USB_BUDGET = "Error: Invalid USB budget"
+
 /**
  * 把 [RootManager] 适配成控制器需要的后端。
  *
@@ -16,29 +19,37 @@ class RootManagerBackend(private val rootManager: RootManager) : UsbBackend, Fil
     override suspend fun readSnapshot(timeoutMs: Long?): Result<UsbGadgetSnapshot> =
         rootManager.readGadgetSnapshot(timeoutMs ?: RootManager.USB_SNAPSHOT_TIMEOUT_MS)
 
-    override suspend fun turnOnGadget(
-        selected: List<DiskItem>,
-        timeoutMs: Long?,
-        budgetCs: Long?,
-        mtpBase: MtpBaseSpec?
-    ): String = rootManager.turnOnApp(
-        selected = selected,
-        timeoutMs = timeoutMs ?: RootManager.USB_LEGACY_TURN_TIMEOUT_MS,
-        budgetCs = budgetCs,
-        mtpBase = mtpBase
-    )
+    /**
+     * 按请求对象里固定的计划开启：计划、介质列表、进程超时与 Shell 预算原样转发给 [RootManager]。
+     *
+     * 预算在这里再校验一次（F03/F04 安全契约）：超时不为正，或 HAL 的 cs 预算不为正时
+     * **不启动任何拓扑写入**，直接返回稳定原因码 —— 0 不能被 Shell 解释成「不限时」。
+     * Legacy 的 cs 预算恒为 null（由 Shell 自己的 60s 上限兜底），不受该限制影响。
+     */
+    override suspend fun turnOnGadget(request: UsbPlanRequest): String {
+        if (!usableBudget(request.timeoutMs, request.budgetCs)) return INVALID_USB_BUDGET
+        return rootManager.turnOnApp(
+            selected = request.selected,
+            timeoutMs = request.timeoutMs,
+            budgetCs = request.budgetCs,
+            mtpBase = request.mtpBase
+        )
+    }
 
-    override suspend fun turnOffGadget(
-        recover: Boolean,
-        timeoutMs: Long?,
-        budgetCs: Long?,
-        mtpRestore: MtpRestoreSpec?
-    ): String = rootManager.turnOffApp(
-        recover = recover,
-        timeoutMs = timeoutMs ?: RootManager.USB_LEGACY_TURN_TIMEOUT_MS,
-        budgetCs = budgetCs,
-        mtpRestore = mtpRestore
-    )
+    /** 按请求对象里固定的恢复目标关闭；预算校验与 [turnOnGadget] 同一规则。 */
+    override suspend fun turnOffGadget(request: UsbStopRequest): String {
+        if (!usableBudget(request.timeoutMs, request.budgetCs)) return INVALID_USB_BUDGET
+        return rootManager.turnOffApp(
+            recover = request.recover,
+            timeoutMs = request.timeoutMs,
+            budgetCs = request.budgetCs,
+            mtpRestore = request.mtpRestore
+        )
+    }
+
+    /** 外层进程超时必须为正；cs 预算要么不适用（Legacy 为 null），要么必须为正。 */
+    private fun usableBudget(timeoutMs: Long, budgetCs: Long?): Boolean =
+        timeoutMs > 0L && (budgetCs == null || budgetCs > 0L)
 
     override suspend fun supportsSilentProp(): Boolean = rootManager.supportsSilentProp()
 
