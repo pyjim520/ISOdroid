@@ -184,7 +184,7 @@ class UsbStorageController(
         } catch (_: Exception) {
             // 会话记录读取/损坏异常（M01–M04）：USB 物理事实已经核验成功，绝不作废快照，
             // 也不把旧内存会话或损坏会话当作本次恢复目标 —— 只把会话态标成「读取错误」，
-            // 由锁内门禁拒绝新开启与显式盲恢复；安全弹出与普通关闭照常可用。
+            // 由锁内门禁拒绝新开启与拓扑恢复写入；仅做 eject 的 clearResidualMedia 仍可用。
             verifiedMtpSession = null
             val valid = try {
                 reconcileAssociations(snapshot)
@@ -1166,7 +1166,8 @@ class UsbStorageController(
                 snapshotOk = _state.value.snapshotOk,
                 session = sessionInput,
                 recoveryRequired = _state.value.recoveryRequired,
-                explicitRecover = explicitRecover
+                explicitRecover = explicitRecover,
+                stateUsbModeConflict = _state.value.usbModeConflict
             )) {
                 is UsbDecision.Reject -> {
                     val e = decision.reason

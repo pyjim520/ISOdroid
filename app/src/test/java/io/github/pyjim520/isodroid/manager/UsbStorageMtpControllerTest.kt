@@ -885,6 +885,30 @@ class UsbStorageMtpControllerTest {
     }
 
     @Test
+    fun interruptedSilentPreparationCanBeRecoveredAfterMediaEjectWithoutFalseConflict() = runBlocking {
+        val store = InMemoryMtpSessionStore().apply { write(StoredMtpSession(boot, "", mtpVidPid)) }
+        val b = FakeBackend(mtpBaseline(vendor = "mass_storage").copy(
+            luns = listOf(LunFact("0", "/a.iso", true, true))
+        ))
+        b.turnOffHandler = {
+            assertEquals(true, it.offMtpArgs.last() != null)
+            assertEquals("mtp", it.offMtpArgs.last()!!.baseKind)
+            it.snap = mtpBaseline(vendor = "")
+            "Success"
+        }
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.interruptedMtpPreparation)
+        assertFalse(c.state.value.usbModeConflict)
+        assertEquals("Success", c.clearResidualMedia())
+        // LUN 已清空但仍停在 vendor=mass_storage 中断准备态：显式恢复与普通关闭都不得误报 usbModeConflict
+        assertEquals("Success", c.recoverUsbMode())
+        assertNull(store.read())
+        assertEquals("mtp", b.offMtpArgs.last()!!.baseKind)
+        assertTrue(b.log.none { it == "turnOn" })
+    }
+
+    @Test
     fun mtpCapabilityDisabledWhenSilentPropUnsupported() = runBlocking {
         val b = FakeBackend(mtpBaseline())
         b.silentProp = false

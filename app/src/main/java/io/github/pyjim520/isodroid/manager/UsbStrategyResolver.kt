@@ -242,10 +242,14 @@ object UsbStrategyResolver {
         snapshotOk: Boolean,
         session: UsbSessionInput,
         recoveryRequired: Boolean,
-        explicitRecover: Boolean
+        explicitRecover: Boolean,
+        stateUsbModeConflict: Boolean? = null
     ): UsbDecision {
         if (!snapshotOk) return UsbDecision.Reject(ReasonCodes.VERIFY_USB_STATE)
-        if (snapshot.usbModeConflict) return UsbDecision.Reject(ReasonCodes.USB_MODE_CONFLICT)
+        // Controller 传入状态层冲突结果（含 interruptedMtpPreparation 静默准备中断豁免与纯存储会话判据）；
+        // 未传入时回退模型层冲突标志，保持纯函数直接调用兼容。
+        val conflict = stateUsbModeConflict ?: snapshot.usbModeConflict
+        if (conflict) return UsbDecision.Reject(ReasonCodes.USB_MODE_CONFLICT)
         if (session.status == SessionInputStatus.CORRUPT) {
             return UsbDecision.Reject(ReasonCodes.VERIFY_USB_STATE)
         }

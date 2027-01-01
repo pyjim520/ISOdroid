@@ -256,19 +256,19 @@ fi
 
 # 只读附加属性：四个属性在所有模式下都读取，任一 getprop 失败即整体失败。
 # 空串是合法取值（属性未设置），但「读不到」不能伪装成空串，所以不用 || true。
-USB_CFGFS=$(getprop sys.usb.configfs 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+USB_CFGFS=$(getprop sys.usb.configfs 2>/dev/null) || { printf '%s\n' "Error: Could not read sys.usb.configfs" >&2; echo "Error: Could not verify USB state"; exit 1; }
 USB_CFGFS=$(printf '%s' "$USB_CFGFS" | tr -d '\r\n')
 HAL_MANAGED=0
 if [ "$USB_CFGFS" = "2" ]; then
     HAL_MANAGED=1
 fi
-VENDOR_USB_CFG=$(getprop vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+VENDOR_USB_CFG=$(getprop vendor.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read vendor.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
 VENDOR_USB_CFG=$(printf '%s' "$VENDOR_USB_CFG" | tr -d '\r\n')
-PERSIST_VENDOR_USB_CFG=$(getprop persist.vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+PERSIST_VENDOR_USB_CFG=$(getprop persist.vendor.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read persist.vendor.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
 PERSIST_VENDOR_USB_CFG=$(printf '%s' "$PERSIST_VENDOR_USB_CFG" | tr -d '\r\n')
-PERSIST_SYS_USB_CFG=$(getprop persist.sys.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+PERSIST_SYS_USB_CFG=$(getprop persist.sys.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read persist.sys.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
 PERSIST_SYS_USB_CFG=$(printf '%s' "$PERSIST_SYS_USB_CFG" | tr -d '\r\n')
-SYS_USB_CFG=$(getprop sys.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+SYS_USB_CFG=$(getprop sys.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read sys.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
 SYS_USB_CFG=$(printf '%s' "$SYS_USB_CFG" | tr -d '\r\n')
 
 # 限时 Framework 状态读取：只在物理上像临时 MTP 基线时执行。
