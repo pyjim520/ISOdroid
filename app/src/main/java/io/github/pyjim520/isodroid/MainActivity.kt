@@ -510,6 +510,8 @@ fun HomeScreen(
                     summary = when {
                         busy -> context.getString(R.string.status_applying_usb)
                         !usbState.snapshotOk -> context.getString(R.string.status_usb_unverified)
+                        !sharing && usbState.recoveryRequired ->
+                            context.getString(R.string.status_usb_needs_recovery)
                         !sharing && usbState.anyLunHasMedia -> context.getString(R.string.status_residual_media)
                         sharing -> context.getString(R.string.desc_gadget_luns)
                         selectedCount == 0 -> context.getString(R.string.status_select_images_first)
@@ -519,10 +521,18 @@ fun HomeScreen(
                         (sharing || selectedCount > 0 || usbState.anyLunHasMedia),
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (!sharing && usbState.anyLunHasMedia) {
+                            if (!sharing && usbState.anyLunHasMedia && !usbState.usbModeConflict) {
                                 TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
                                     usbViewModel.clearResidualMedia(::showUsbResult)
                                 }) { Text(context.getString(R.string.action_clear_residual_media)) }
+                            }
+                            // 非共享、无残留介质但存在可确认的恢复需求：给出显式的恢复入口
+                            // （架构 §8.1）。总开关的准入与自动恢复行为保持不变。
+                            if (!sharing && !usbState.usbModeConflict && !usbState.anyLunHasMedia &&
+                                usbState.recoveryRequired) {
+                                TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
+                                    usbViewModel.recoverUsbMode(::showUsbResult)
+                                }) { Text(context.getString(R.string.action_recover_usb_mode)) }
                             }
                             Switch(
                                 checked = sharing,

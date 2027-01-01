@@ -25,7 +25,8 @@ object ScriptMessages {
         Prefixed("Error: Could not execute script - ", R.string.msg_err_exec_failed),
         Prefixed("Error: Could not install ", R.string.msg_err_install_failed),
         Prefixed("Error: Could not set read-only flag on LUN ", R.string.msg_err_ro_flag),
-        Prefixed("Error: Could not set cdrom flag on LUN ", R.string.msg_err_cdrom_flag)
+        Prefixed("Error: Could not set cdrom flag on LUN ", R.string.msg_err_cdrom_flag),
+        Prefixed("Error: Cannot bind UDC ", R.string.msg_err_udc_busy)
     )
 
     /** Fixed messages produced verbatim by the scripts. */
@@ -38,6 +39,10 @@ object ScriptMessages {
         "Error: Could not set charging state" to R.string.msg_err_set_charging_failed,
 
         // turn_on_gadget.sh
+        "Error: Missing backing path in selection" to R.string.msg_err_missing_backing,
+        "Error: Invalid read-only flag in selection" to R.string.msg_err_invalid_ro_flag,
+        "Error: Invalid cdrom flag in selection" to R.string.msg_err_invalid_cdrom_flag,
+        "Error: Selection argument count mismatch" to R.string.msg_err_selection_args,
         "Error: Could not set up mass_storage (toggle off and retry)" to R.string.msg_err_setup_mass_storage,
         "Error: Bind did not stick (unplug cable, enable, replug)" to R.string.msg_err_bind_not_stick,
         "Error: Could not enable USB sharing through system USB service" to R.string.msg_err_enable_usb_service,
@@ -53,6 +58,7 @@ object ScriptMessages {
         "Error: USB sharing is already active with different media" to R.string.msg_err_already_sharing,
         "Error: Another USB operation is still in progress" to R.string.msg_err_usb_busy_other,
         "Error: Could not verify USB state" to R.string.status_usb_unverified,
+        "Error: Could not clear USB session record" to R.string.msg_err_session_clear,
         "Error: A LUN still holds media (turn USB sharing off first)" to R.string.msg_err_media_occupied,
         "Error: Could not verify USB state after starting sharing" to R.string.msg_err_start_unverified,
         "Error: USB mode conflict" to R.string.status_usb_mode_conflict,
@@ -76,6 +82,8 @@ object ScriptMessages {
         // gadget_common.sh
         "Error: ConfigFS usb_gadget not found" to R.string.msg_err_no_configfs,
         "Error: No USB gadget found" to R.string.msg_err_no_gadget,
+        "Error: Cannot set up mass_storage (unbind first)" to R.string.msg_err_setup_mass_storage,
+        "Error: No UDC controller found" to R.string.msg_err_no_udc,
 
         // mount_item.sh / eject_item.sh / force_eject_item.sh
         "Error: Gadget is not bound, toggle USB gadget off and on again" to R.string.msg_err_gadget_not_bound,
@@ -86,6 +94,8 @@ object ScriptMessages {
         "Error: Invalid LUN id" to R.string.msg_err_invalid_lun,
         "Error: LUN not found" to R.string.msg_err_lun_not_found,
         "Error: Force eject failed" to R.string.msg_err_force_eject_failed,
+        "Error: Could not set read-only flag" to R.string.msg_err_set_ro_flag,
+        "Error: Could not set CD-ROM flag" to R.string.msg_err_set_cdrom_flag,
 
         // probe_max_luns.sh
         "Error: Cannot probe (disable the USB gadget and retry)" to R.string.msg_err_probe_disable_first,

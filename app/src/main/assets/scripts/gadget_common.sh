@@ -734,6 +734,20 @@ hal_mtp_baseline_supported() {
     hal_mtp_policy_ok && [ "$FW_CUR" = MTP ] && [ "$FW_APP" = 1 ] && hal_mtp_topology_ok
 }
 
+# 静默写之后、派发 Framework svc 之前的只读复核：属性仍是我们写下的值，
+# 并且物理拓扑与 Framework 目标都没有被外部改过。
+# hal_links_mtp_ok 只认「恰好一个 ffs.mtp + 一个 ffs.adb、没有其它链接」，
+# 因此 ROM 未跳过 usbd 而抢先链出 mass_storage.0（或外部插入 RNDIS）时会拦下。
+hal_mtp_prepared_stable() {
+    local V
+    V=$(getprop vendor.usb.config 2>/dev/null) || return 1
+    [ "$V" = "mass_storage" ] || return 1
+    hal_links_mtp_ok && hal_mtp_identity_ok && gadget_is_bound || return 1
+    hal_read_adb && [ "$FW_ADB" = 1 ] &&
+        hal_read_framework && [ "$FW_LOCKED" = false ] && [ "$FW_UNLOCKED" = NONE ] &&
+        [ "$FW_CUR" = MTP ] && [ "$FW_APP" = 1 ]
+}
+
 hal_mtp_restored_ok() {
     hal_mtp_topology_ok && hal_all_luns_empty && hal_mtp_policy_ok && [ "$FW_CUR" = MTP ] && [ "$FW_APP" = 1 ]
 }

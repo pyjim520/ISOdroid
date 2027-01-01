@@ -7,43 +7,42 @@
 # - 受管链接必须真实解析到 mass_storage function，不能凭名字或 f100 猜测。
 # - 存在无法区分的多个候选时明确报错，不修改任何候选。
 #
-# 输出协议（定长多行，路径字段不 trim）：
+# 输出协议（每行一个字段、UTF-8、路径字段不 trim；无 EXT / EndEXT 块）：
+# 成功路径 stdout 只有协议本身，从第 1 行 STATE 到末行 Success 恰好 23 + 5N 行（N = lunCount），
+# 末尾一个 LF，Success 恒为最后一行。读取失败时以非 0 退出，诊断行不参与协议计数。
 #   STATE
 #   <udcBound 0|1>
 #   <managedLinkPresent 0|1>
 #   <udcState，允许空行>
-#   <lunCount>
-#   LUN
-#   <lunId>
-#   <backingPath，空行表示无介质>
-#   <ro 0|1>
-#   <cdrom 0|1>
-#   ...
-#   <vendorUsbConfig，允许空行>
-#   <persistVendorUsbConfig，允许空行>
-#   <halManaged 0|1>
-#   <adbLinkPresent 0|1>
-#   <transferLinkPresent 0|1>
-#   <vidPid，如 0x18d1:0x4e11，允许空行>
-#   <otherFunctionPresent 0|1>
+#   <lunCount N，非负十进制>
+#   随后每个槽位 5 行，共 N 组：
+#     LUN
+#     <lunId>
+#     <backingPath，允许空行表示无介质，原样不 trim>
+#     <ro 0|1>
+#     <cdrom 0|1>
+#   随后设备块 11 行（dev[0..10]）：
+#     dev[0]  <vendorUsbConfig，当前 vendor.usb.config 原值，允许空行>
+#     dev[1]  <persistVendorUsbConfig，persist.vendor.usb.config 原值，允许空行>
+#     dev[2]  <sysUsbConfigfs，sys.usb.configfs 原值，如 "1" / "2" / 空>
+#     dev[3]  <sysUsbConfig，sys.usb.config 原值，允许空行>
+#     dev[4]  <adbShape NONE|FFS|ADB|MULTIPLE>
+#     dev[5]  <mtpLinkCount，有效（目录存在）ffs.mtp 链接计数>
+#     dev[6]  <mtpLinkForm NONE|GS|FFS_DANGLING|MIXED>
+#     dev[7]  <ptpLinkPresent 0|1>
+#     dev[8]  <otherFunctionPresent 0|1>
+#     dev[9]  <vidPid，如 0x2717:0xff40，允许空行>
+#     dev[10] <persistSysUsbConfig，persist.sys.usb.config 原值，允许空行>
+#   随后 Framework 块 6 行（fw[0..5]）：
+#     fw[0] <fwValid 0|1>
+#     fw[1] <fwCurrentFunctions CHARGING|MTP|OTHER；fwValid=0 时空行>
+#     fw[2] <fwCurrentApplied 0|1；fwValid=0 时空行>
+#     fw[3] <fwUnlockedMode NONE|NON_ZERO|UNKNOWN；fwValid=0 时固定 UNKNOWN>
+#     fw[4] <fwScreenLocked 0|1；fwValid=0 时空行>
+#     fw[5] <fwAdbEnabled 0|1；fwValid=0 时空行>
 #   Success
-#
-# 可选 EXT 事实块追加在第一个 Success 之后（共 12 行），最后再以一行 Success 收尾：
-# 既保持 STATE 行号与原 7 行尾部紧邻第一个 Success 的位置不变，
-# 又让 tail -n1 和 status() 读到的最后一行仍是 Success；新解析器从第一个 Success 之后读 EXT。
-#   EXT
-#   <mtpLinkCount>
-#   <ptpLinkPresent 0|1>
-#   <persistSysUsbConfig，允许空行>
-#   <fwValid 0|1>
-#   <fwCurrentFunctions，允许空行>
-#   <fwCurrentApplied 1|0，允许空行>
-#   <fwUnlockedMode NONE|NON_ZERO|UNKNOWN>
-#   <fwScreenLocked true|false，允许空行>
-#   <fwAdbEnabled 1|0，允许空行>
-#   EndEXT
-# 物理上像临时 MTP 基线时才执行一次限时 dumpsys；dumpsys 失败只令 fwValid=0，
-# 绝不影响普通 STATE 快照（充电 / Legacy / 残留清理完全不受 dumpsys 影响）。
+# 只在 HAL 模式且物理上像临时 MTP 基线时执行一次限时 dumpsys；dumpsys 失败、或解析结果不在
+# 上述合法取值内，整组降级为固定的 fwValid=0 六行占位，绝不影响其余协议行。
 
 # 只在已挂载的位置查找，绝不尝试挂载。
 iso_snapshot_root() {
@@ -101,6 +100,11 @@ TRANSFER_LINK=0
 OTHER_LINK=0
 MTP_LINK_COUNT=0
 PTP_LINK=0
+# A2 新增形态统计（不改变既有 OTHER_LINK / TRANSFER_LINK 行为）。
+VALID_ADB_CNT=0
+FIRST_ADB_FUNC=""
+HAS_GS_MTP=0
+HAS_DANGLING_FFS_MTP=0
 for cfg_dir in "$G_DIR"/configs/*; do
     [ -d "$cfg_dir" ] || continue
     for entry in "$cfg_dir"/*; do
@@ -110,12 +114,27 @@ for cfg_dir in "$G_DIR"/configs/*; do
         case "$RESOLVED" in
             */functions/mass_storage*) ;;
             */functions/ffs.adb|*/functions/adb)
+                # 有效 ADB 链接 = 目标目录存在；悬空链接仍按原规则进 OTHER_LINK。
+                if [ -d "$RESOLVED" ]; then
+                    VALID_ADB_CNT=$((VALID_ADB_CNT + 1))
+                    if [ -z "$FIRST_ADB_FUNC" ]; then
+                        case "$RESOLVED" in
+                            */functions/ffs.adb) FIRST_ADB_FUNC=ffs.adb ;;
+                            *)                   FIRST_ADB_FUNC=adb ;;
+                        esac
+                    fi
+                fi
                 if [ -d "$RESOLVED" ] && [ "$ADB_LINK" -eq 0 ]; then ADB_LINK=1; else OTHER_LINK=1; fi
                 continue ;;
-            */functions/mtp.gs*) TRANSFER_LINK=1; OTHER_LINK=1; continue ;;
+            */functions/mtp.gs*) TRANSFER_LINK=1; OTHER_LINK=1; HAS_GS_MTP=1; continue ;;
             */functions/ffs.mtp)
                 TRANSFER_LINK=1
-                if [ -d "$RESOLVED" ]; then MTP_LINK_COUNT=$((MTP_LINK_COUNT + 1)); else OTHER_LINK=1; fi
+                if [ -d "$RESOLVED" ]; then
+                    MTP_LINK_COUNT=$((MTP_LINK_COUNT + 1))
+                else
+                    OTHER_LINK=1
+                    HAS_DANGLING_FFS_MTP=1
+                fi
                 continue ;;
             */functions/ptp.gs*|*/functions/ffs.ptp)
                 TRANSFER_LINK=1; PTP_LINK=1; continue ;;
@@ -137,6 +156,28 @@ done
 if [ "$AMBIGUOUS" -eq 1 ]; then
     echo "Error: Ambiguous mass_storage link"
     exit 1
+fi
+
+# 形态字段：只由上面的统计推导，不做额外探测。
+if [ "$VALID_ADB_CNT" -eq 0 ]; then
+    ADB_SHAPE=NONE
+elif [ "$VALID_ADB_CNT" -ge 2 ]; then
+    ADB_SHAPE=MULTIPLE
+else
+    case "$FIRST_ADB_FUNC" in
+        ffs.adb) ADB_SHAPE=FFS ;;
+        adb)     ADB_SHAPE=ADB ;;
+        *)       ADB_SHAPE=NONE ;;
+    esac
+fi
+if [ "$HAS_GS_MTP" = 1 ] && [ "$HAS_DANGLING_FFS_MTP" = 1 ]; then
+    MTP_LINK_FORM=MIXED
+elif [ "$HAS_GS_MTP" = 1 ]; then
+    MTP_LINK_FORM=GS
+elif [ "$HAS_DANGLING_FFS_MTP" = 1 ]; then
+    MTP_LINK_FORM=FFS_DANGLING
+else
+    MTP_LINK_FORM=NONE
 fi
 
 # UDC 绑定与状态。
@@ -213,48 +254,83 @@ if [ -n "$ISO_LUN_DIRS" ]; then
     LUN_COUNT=$(printf '%s' "$ISO_LUN_DIRS" | grep -c .)
 fi
 
-# 只读附加属性：HAL 模式下才读取 vendor / persist 属性。
-USB_CFGFS=$(getprop sys.usb.configfs 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
+# 只读附加属性：四个属性在所有模式下都读取，任一 getprop 失败即整体失败。
+# 空串是合法取值（属性未设置），但「读不到」不能伪装成空串，所以不用 || true。
+USB_CFGFS=$(getprop sys.usb.configfs 2>/dev/null) || { printf '%s\n' "Error: Could not read sys.usb.configfs" >&2; echo "Error: Could not verify USB state"; exit 1; }
+USB_CFGFS=$(printf '%s' "$USB_CFGFS" | tr -d '\r\n')
 HAL_MANAGED=0
-VENDOR_USB_CFG=""
-PERSIST_VENDOR_USB_CFG=""
-PERSIST_SYS_USB_CFG=""
 if [ "$USB_CFGFS" = "2" ]; then
     HAL_MANAGED=1
-    VENDOR_USB_CFG=$(getprop vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
-    PERSIST_VENDOR_USB_CFG=$(getprop persist.vendor.usb.config 2>/dev/null) || { echo "Error: Could not verify USB state"; exit 1; }
-    PERSIST_SYS_USB_CFG=$(getprop persist.sys.usb.config 2>/dev/null || true)
-    PERSIST_SYS_USB_CFG=$(printf '%s' "$PERSIST_SYS_USB_CFG" | tr -d '\r\n')
 fi
+VENDOR_USB_CFG=$(getprop vendor.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read vendor.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
+VENDOR_USB_CFG=$(printf '%s' "$VENDOR_USB_CFG" | tr -d '\r\n')
+PERSIST_VENDOR_USB_CFG=$(getprop persist.vendor.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read persist.vendor.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
+PERSIST_VENDOR_USB_CFG=$(printf '%s' "$PERSIST_VENDOR_USB_CFG" | tr -d '\r\n')
+PERSIST_SYS_USB_CFG=$(getprop persist.sys.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read persist.sys.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
+PERSIST_SYS_USB_CFG=$(printf '%s' "$PERSIST_SYS_USB_CFG" | tr -d '\r\n')
+SYS_USB_CFG=$(getprop sys.usb.config 2>/dev/null) || { printf '%s\n' "Error: Could not read sys.usb.config" >&2; echo "Error: Could not verify USB state"; exit 1; }
+SYS_USB_CFG=$(printf '%s' "$SYS_USB_CFG" | tr -d '\r\n')
 
 # 限时 Framework 状态读取：只在物理上像临时 MTP 基线时执行。
+# 输出变量一律带 _OUT 后缀，与 hal_read_framework / hal_read_adb 写入的 FW_* 原始值分开，
+# 保证「要么严格合法的 fwValid=1 六行，要么固定 fwValid=0 占位六行」。
 FW_VALID=0
-FW_CUR=""
-FW_APP=""
-FW_UNLOCKED="UNKNOWN"
-FW_LOCKED=""
-FW_ADB=""
+FW_CUR_OUT=""
+FW_APP_OUT=""
+FW_UNLOCKED_OUT="UNKNOWN"
+FW_LOCKED_OUT=""
+FW_ADB_OUT=""
 # 静默写完、svc 前中断时 vendor 已是 mass_storage 物理仍是 MTP；
 # 无 ADB 充电基线（含厂商默认的 ff40 组合）也读取一次 Framework 状态供精确准入与恢复比对。
 if [ "$HAL_MANAGED" = 1 ] && [ "$PTP_LINK" = 0 ] && [ "$OTHER_LINK" = 0 ] &&
    { { [ "$LINK_PRESENT" = 0 ] && [ "$MTP_LINK_COUNT" = 1 ]; } ||
      { [ "$LINK_PRESENT" = 1 ] && [ "$PERSIST_SYS_USB_CFG" = none ] && [ "$ADB_LINK" = 0 ]; }; }; then
     if hal_read_framework && hal_read_adb; then
-        FW_VALID=1
-    else
-        FW_CUR=""
-        FW_APP=""
-        FW_UNLOCKED="UNKNOWN"
-        FW_LOCKED=""
-        FW_ADB=""
+        # 逐项校验取值域；任何一项越界就把整组降级成 fwValid=0，绝不输出半截非法块。
+        FW_CUR_UP=$(printf '%s' "${FW_CUR:-}" | tr 'a-z' 'A-Z')
+        case "$FW_CUR_UP" in
+            CHARGING) FW_CUR_OUT=CHARGING ;;
+            MTP)      FW_CUR_OUT=MTP ;;
+            *)        FW_CUR_OUT=OTHER ;;
+        esac
+        FW_OK=1
+        case "${FW_APP:-}" in
+            1) FW_APP_OUT=1 ;;
+            0) FW_APP_OUT=0 ;;
+            *) FW_OK=0 ;;
+        esac
+        case "${FW_UNLOCKED:-}" in
+            NONE|NON_ZERO|UNKNOWN) FW_UNLOCKED_OUT=$FW_UNLOCKED ;;
+            *) FW_OK=0 ;;
+        esac
+        case "${FW_LOCKED:-}" in
+            true)  FW_LOCKED_OUT=1 ;;
+            false) FW_LOCKED_OUT=0 ;;
+            *) FW_OK=0 ;;
+        esac
+        case "${FW_ADB:-}" in
+            0|1) FW_ADB_OUT=$FW_ADB ;;
+            *) FW_OK=0 ;;
+        esac
+        if [ "$FW_OK" = 1 ]; then
+            FW_VALID=1
+        else
+            FW_CUR_OUT=""
+            FW_APP_OUT=""
+            FW_UNLOCKED_OUT="UNKNOWN"
+            FW_LOCKED_OUT=""
+            FW_ADB_OUT=""
+        fi
     fi
 fi
 
-echo "STATE"
-echo "$UDC_BOUND"
-echo "$LINK_PRESENT"
-echo "$UDC_STATE"
-echo "$LUN_COUNT"
+# 协议输出一律用 printf '%s\n'：路径/属性原值可能含反斜线，echo 在部分 sh 实现
+# （如 dash）会解释转义，破坏「原样不 trim」的契约。
+printf '%s\n' STATE
+printf '%s\n' "$UDC_BOUND"
+printf '%s\n' "$LINK_PRESENT"
+printf '%s\n' "$UDC_STATE"
+printf '%s\n' "$LUN_COUNT"
 
 IDX=0
 while [ "$IDX" -lt "$LUN_COUNT" ]; do
@@ -297,11 +373,11 @@ while [ "$IDX" -lt "$LUN_COUNT" ]; do
     CDROM_RAW=$(printf '%s' "$CDROM_RAW" | tr -d '\r\n')
     [ "$CDROM_RAW" = "0" ] || CDROM_RAW=1
 
-    echo "LUN"
-    echo "$LUN_ID"
-    echo "$BACKING"
-    echo "$RO_RAW"
-    echo "$CDROM_RAW"
+    printf '%s\n' LUN
+    printf '%s\n' "$LUN_ID"
+    printf '%s\n' "$BACKING"
+    printf '%s\n' "$RO_RAW"
+    printf '%s\n' "$CDROM_RAW"
 
     IDX=$((IDX + 1))
 done
@@ -315,23 +391,23 @@ if [ "$HAL_MANAGED" = 1 ] && [ -z "$PID" ]; then
     exit 1
 fi
 
-echo "$VENDOR_USB_CFG"
-echo "$PERSIST_VENDOR_USB_CFG"
-echo "$HAL_MANAGED"
-echo "$ADB_LINK"
-echo "$TRANSFER_LINK"
-echo "$VID:$PID"
-echo "$OTHER_LINK"
-echo "Success"
-echo "EXT"
-echo "$MTP_LINK_COUNT"
-echo "$PTP_LINK"
-echo "$PERSIST_SYS_USB_CFG"
-echo "$FW_VALID"
-echo "$FW_CUR"
-echo "$FW_APP"
-echo "$FW_UNLOCKED"
-echo "$FW_LOCKED"
-echo "$FW_ADB"
-echo "EndEXT"
-echo "Success"
+# 设备块 11 行（dev[0..10]）。
+printf '%s\n' "$VENDOR_USB_CFG"
+printf '%s\n' "$PERSIST_VENDOR_USB_CFG"
+printf '%s\n' "$USB_CFGFS"
+printf '%s\n' "$SYS_USB_CFG"
+printf '%s\n' "$ADB_SHAPE"
+printf '%s\n' "$MTP_LINK_COUNT"
+printf '%s\n' "$MTP_LINK_FORM"
+printf '%s\n' "$PTP_LINK"
+printf '%s\n' "$OTHER_LINK"
+printf '%s\n' "$VID:$PID"
+printf '%s\n' "$PERSIST_SYS_USB_CFG"
+# Framework 块 6 行（fw[0..5]）；非法解析已在采样处整组降级成 fwValid=0 占位。
+printf '%s\n' "$FW_VALID"
+printf '%s\n' "$FW_CUR_OUT"
+printf '%s\n' "$FW_APP_OUT"
+printf '%s\n' "$FW_UNLOCKED_OUT"
+printf '%s\n' "$FW_LOCKED_OUT"
+printf '%s\n' "$FW_ADB_OUT"
+printf '%s\n' Success

@@ -5,7 +5,6 @@ import io.github.pyjim520.isodroid.models.DiskItem
 import io.github.pyjim520.isodroid.models.LunFact
 import io.github.pyjim520.isodroid.models.MountAssociation
 import io.github.pyjim520.isodroid.models.MountAssociationSet
-import io.github.pyjim520.isodroid.models.UnlockedUsbMode
 import io.github.pyjim520.isodroid.models.UsbGadgetSnapshot
 import kotlinx.serialization.InternalSerializationApi
 import java.util.UUID
@@ -67,6 +66,30 @@ interface FileOps {
 }
 
 /**
+ * 一次开启事务的不可变计划请求：固定计划、固定会话参数、校验后的预算与介质列表。
+ * 由 Controller 在持有 usbMutex 时构造一次，后端与脚本不得据此猜测或切换另一种策略。
+ */
+@OptIn(InternalSerializationApi::class)
+data class UsbPlanRequest(
+    val plan: UsbPlanKind,
+    val selected: List<DiskItem>,
+    val timeoutMs: Long,
+    val budgetCs: Long?,
+    val mtpBase: MtpBaseSpec?
+)
+
+/**
+ * 一次关闭/恢复事务的不可变目标请求：恢复目标在锁内确定一次后整单不可变。
+ */
+data class UsbStopRequest(
+    val target: UsbRestoreTarget,
+    val recover: Boolean,
+    val timeoutMs: Long,
+    val budgetCs: Long?,
+    val mtpRestore: MtpRestoreSpec?
+)
+
+/**
  * 控制器依赖的最小后端：只覆盖真实 I/O 边界，便于单测注入 fake。
  *
  * 刻意不做成通用任务框架或事件总线 —— 这里只需要「执行一次真实操作」。
@@ -77,27 +100,25 @@ interface UsbBackend {
     suspend fun readSnapshot(timeoutMs: Long? = null): Result<UsbGadgetSnapshot>
 
     /**
-     * 开启 gadget 并在**绑定前**预装这些镜像。
+     * 按 [request] 固定的计划开启 gadget，并在**绑定前**预装 `request.selected` 这些镜像。
      *
      * 一次绑定让主机首次枚举就看到完整设备；逐个挂载会让主机先看到空驱动器，
      * 随后介质逐个出现，导致盘符跳动。
      *
+     * 请求对象在锁内构造一次即整单不可变：计划、介质列表、进程超时与 Shell 预算都已固定，
+     * 实现不得据此猜测或改用另一种计划。
+     *
      * @return "Success" / "Success:waiting-host" / "Error: ..."
      */
-    suspend fun turnOnGadget(
-        selected: List<DiskItem>,
-        timeoutMs: Long? = null,
-        budgetCs: Long? = null,
-        mtpBase: MtpBaseSpec? = null
-    ): String
+    suspend fun turnOnGadget(request: UsbPlanRequest): String
 
-    /** 关闭 gadget；recover=true 表示用户显式请求受控恢复（而非普通关闭）。 */
-    suspend fun turnOffGadget(
-        recover: Boolean = false,
-        timeoutMs: Long? = null,
-        budgetCs: Long? = null,
-        mtpRestore: MtpRestoreSpec? = null
-    ): String
+    /**
+     * 按 [request] 固定的恢复目标关闭 gadget。
+     *
+     * `request.recover = true` 表示用户显式请求受控恢复（而非普通关闭）；
+     * `request.mtpRestore` 只来自本次锁内固定的会话记录，缺省即按该目标的基础模式恢复。
+     */
+    suspend fun turnOffGadget(request: UsbStopRequest): String
 
     /** 探测设备是否支持 `resetprop -n` 静默写属性（结果由后端缓存）。 */
     suspend fun supportsSilentProp(): Boolean = false
@@ -148,7 +169,14 @@ data class UsbStorageState(
     /** 存在尚未核验完成的会话恢复目标。 */
     val mtpSessionPending: Boolean = false,
     /** 经同一 boot 的会话与原始身份核实，静默准备后尚未发布共享。 */
-    val interruptedMtpPreparation: Boolean = false
+    val interruptedMtpPreparation: Boolean = false,
+    /**
+     * 本次核验已读到可信 USB 物理快照，但会话记录读取/损坏异常（M01–M04）。
+     *
+     * 此时绝不把旧内存会话或损坏会话当作恢复目标：新开启与显式盲恢复在锁内被拒绝，
+     * 安全弹出与普通关闭照常可用；下一次成功读取会话后自动清除该标记。
+     */
+    val sessionReadError: Boolean = false
 ) {
     /** 本应用正在共享：UDC 已绑定且受管链接存在。 */
     val isSharing: Boolean
@@ -225,27 +253,17 @@ data class UsbStorageState(
             return snapshotOk && s.isHalNoAdbBaseline
         }
 
-    /** 点击开启时的准入原因码；界面常驻摘要不展示此字段，失败原因通过 Snackbar 一次性反馈。 */
+    /**
+     * 点击开启时的准入原因码；界面常驻摘要不展示此字段，失败原因通过 Snackbar 一次性反馈。
+     *
+     * 判据统一在 [UsbStrategyResolver]：这里只做委托，避免 UI 与锁内各留一份会漂移的规则。
+     * 原因码字符串即现行 UI/脚本消息契约（`ScriptMessages` 已映射中英文），不在此处新增。
+     */
     val startBlockReason: String?
-        get() {
-            val s = snapshot ?: return null
-            if (!snapshotOk || !s.halManaged || isSharing || recoveryRequired) return null
-            if (!mtpSessionPending && (isHalSupportedBaseline || isHalTemporaryMtpBaseline || isHalNoAdbBaseline)) return null
-            val foreignMode = s.ptpLinkPresent || s.otherFunctionPresent ||
-                s.effectiveVendorConfig !in setOf("", "adb", "mass_storage") ||
-                (s.persistSysUsbConfig.isNotEmpty() && s.persistSysUsbConfig !in setOf("adb", "none"))
-            return when {
-                foreignMode && (s.ptpLinkPresent || s.otherFunctionPresent) -> "Error: Unsupported USB baseline"
-                s.fwScreenLocked == true -> "Error: USB screen locked"
-                s.unlockedMode == UnlockedUsbMode.NON_ZERO -> "Error: USB default functions enabled"
-                s.fwCurrentApplied != true || s.unlockedMode == UnlockedUsbMode.UNKNOWN ->
-                    "Error: Could not verify USB state"
-                s.isHalTemporaryMtpBaseline && !mtpSilentPropSupported ->
-                    "Error: USB root capability unavailable"
-                mtpSessionPending -> "Error: Recover USB mode before enabling sharing"
-                foreignMode -> "Error: Unsupported USB baseline"
-                else -> "Error: Could not verify USB state"
-            }
+        get() = if (sessionReadError) {
+            "Error: Could not clear USB session record"
+        } else {
+            UsbStrategyResolver.startBlockReason(this)
         }
 
     val unsupportedHalBaseline: Boolean get() = startBlockReason != null

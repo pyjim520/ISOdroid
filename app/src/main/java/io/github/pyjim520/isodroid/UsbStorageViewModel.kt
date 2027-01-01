@@ -694,6 +694,10 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
         onResult(controller.stopSharing())
     }
 
+    /** 用户显式确认的非共享待恢复入口；不改变默认自动恢复与开启准入。 */
+    fun recoverUsbMode(onResult: (String) -> Unit) =
+        viewModelScope.launch { onResult(controller.recoverUsbMode()) }
+
     fun mountItem(item: DiskItem, onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.mountSelected(item)) }
 

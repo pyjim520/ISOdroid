@@ -35,8 +35,64 @@ private const val LEGACY_OPERATION_BUDGET_NS = 75_000_000_000L
 /** 预留外层 su 退出与结果文件读取余量，Shell 内部预算比进程超时更早结束。 */
 private const val SCRIPT_EXIT_MARGIN_MS = 600L
 
+/**
+ * 关闭/恢复脚本在 Shell 内部还要用轮询收敛一次，这里为那次轮询留出的额外余量（毫秒）。
+ *
+ * 预算推导（数值是 A1 基线钉死的行为，只做命名，不改数值）：
+ * - 开启：`timeoutMs = min(剩余预算 - SCRIPT_EXIT_MARGIN_MS, 栈上限)`，
+ *   `budgetCs = (timeoutMs - SCRIPT_EXIT_MARGIN_MS) / 10`；
+ * - 关闭/恢复：`timeoutMs = min(剩余预算 - SCRIPT_EXIT_MARGIN_MS, 栈上限)`，
+ *   `budgetCs = (timeoutMs - SHELL_CLOSE_POLL_MARGIN_MS) / 10`。
+ *
+ * 两处都满足同一条不变量：**Shell 内部 deadline 严格早于外层 su 进程超时**，
+ * 于是脚本总有机会自己收尾并打印状态行，而不会被外层直接杀掉。
+ * 注意 `timeoutMs` 本身已经比端到端 deadline 提前了 [SCRIPT_EXIT_MARGIN_MS]，
+ * 所以关闭路径上 Shell 相对端到端 deadline 的总余量是 600 + 200 = 800ms（开启是 600 + 600 = 1200ms）。
+ */
+private const val SHELL_CLOSE_POLL_MARGIN_MS = 200L
+
 /** 剩余预算低于该值不再发起新的 USB 写操作（避免续命突破总预算）。 */
 private const val MIN_NEW_WRITE_BUDGET_MS = 1_500L
+
+/**
+ * `turn_off_gadget.sh` 跑完恢复动作、并自检过当前拓扑之后，报告「没能恢复干净」的固定协议尾缀。
+ *
+ * HAL 的 `Error: USB mode did not restore cleanly` 与 Legacy 的
+ * `Error: USB config did not restore cleanly` 共用这一个尾缀；它是 Shell 协议的稳定部分，
+ * 和界面本地化文案（`ScriptMessages` 只翻译展示副本）是两回事。
+ */
+private const val CLOSE_SELF_CHECK_FAILED_SUFFIX = "did not restore cleanly"
+
+/**
+ * 一次关闭派发给后端之后的**执行类别**：只回答「脚本到底跑没跑」，不看具体文案。
+ *
+ * 之所以需要它：关闭脚本的失败原因分两类，处理方式相反 ——
+ * - 脚本真的跑完并自检（[SELF_CHECK_FAILED]）：物理动作已经发生过，可以在快照事实允许时
+ *   做一次受控的属性事件补救；
+ * - 外层根本没拿到脚本结论（[NOT_DISPATCHED]）：进程被超时杀掉、脚本入口的全局锁被占、
+ *   入口守卫拒绝、或没有状态行。这时不能追加任何拓扑写入。
+ */
+private enum class CloseDispatchOutcome {
+    /** 脚本报成功（最终仍以回读的快照事实为准，不以状态行定成败）。 */
+    SUCCEEDED,
+
+    /** 脚本跑完恢复动作并自检，报告未能恢复干净。 */
+    SELF_CHECK_FAILED,
+
+    /** 外层没拿到脚本结论：没有真正执行关闭。 */
+    NOT_DISPATCHED
+}
+
+/**
+ * 把一次关闭的状态行归到 [CloseDispatchOutcome]。
+ *
+ * 只有「成功」与「脚本自检失败」两种结果算作关闭动作真的执行过；其余一律按没执行处理。
+ */
+private fun closeDispatchOutcome(result: String): CloseDispatchOutcome = when {
+    result.startsWith("Success") -> CloseDispatchOutcome.SUCCEEDED
+    result.trimEnd().endsWith(CLOSE_SELF_CHECK_FAILED_SUFFIX) -> CloseDispatchOutcome.SELF_CHECK_FAILED
+    else -> CloseDispatchOutcome.NOT_DISPATCHED
+}
 
 /**
  * 某个条目底层文件的占用判定。
@@ -108,6 +164,12 @@ class UsbStorageController(
     }
 
     private suspend fun refreshLockedWithBudget(timeoutMs: Long?): Boolean {
+        // 预算耗尽时不再发起只读子进程：0 超时在运行器里没有明确语义，
+        // 也绝不能被 Shell 解释成「不限时」（F03）。只把快照标记为不可信。
+        if (timeoutMs != null && timeoutMs <= 0L) {
+            invalidateSnapshotLocked()
+            return false
+        }
         val snapshotResult = backend.readSnapshot(timeoutMs)
         val snapshot = snapshotResult.getOrNull()
         if (snapshot == null) {
@@ -120,10 +182,40 @@ class UsbStorageController(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            invalidateSnapshotLocked("Error: Could not verify USB state")
-            return false
+            // 会话记录读取/损坏异常（M01–M04）：USB 物理事实已经核验成功，绝不作废快照，
+            // 也不把旧内存会话或损坏会话当作本次恢复目标 —— 只把会话态标成「读取错误」，
+            // 由锁内门禁拒绝新开启与拓扑恢复写入；仅做 eject 的 clearResidualMedia 仍可用。
+            verifiedMtpSession = null
+            val valid = try {
+                reconcileAssociations(snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 连 bootId 都读不到时宁可不采纳任何关联：占用事实按「未关联介质」暴露。
+                emptyList()
+            }
+            adoptSelectionLocked(valid)
+            _state.value = _state.value.copy(
+                snapshotOk = true,
+                snapshotError = null,
+                snapshot = snapshot,
+                verified = true,
+                validAssociations = valid,
+                unassociatedLuns = computeUnassociated(snapshot, valid),
+                recoveryPending = false,
+                pureStorageSession = false,
+                mtpSessionPending = true,
+                sessionReadError = true,
+                interruptedMtpPreparation = false,
+                lastError = "Error: Could not clear USB session record"
+            )
+            return true
         }
         verifiedMtpSession = session
+        lastSessionClearError?.let { err ->
+            lastSessionClearError = null
+            _state.value = _state.value.copy(lastError = err)
+        }
         val valid = reconcileAssociations(snapshot)
         adoptSelectionLocked(valid)
         val silentOk = if (snapshot.isHalTemporaryMtpBaseline && session == null) {
@@ -145,7 +237,9 @@ class UsbStorageController(
             pureStorageSession = session?.usesNoAdbBaseline == true,
             mtpSessionPending = session != null && !snapshot.isSharing,
             interruptedMtpPreparation = session?.baseKind == SessionBaseKind.MTP.wire &&
-                snapshot.interruptedMtpPreparation(session.expectedVidPid)
+                snapshot.interruptedMtpPreparation(session.expectedVidPid),
+            // 正常读取到会话（含「确实没有会话」）即恢复：下一次刷新自动消除读取错误标记。
+            sessionReadError = false
         )
         return true
     }
@@ -159,17 +253,71 @@ class UsbStorageController(
         val currentBoot = bootId()
         if (currentBoot.isBlank()) throw IOException("Unknown boot ID")
         if (stored.bootId != currentBoot || mtpBaselineRestored(snapshot, stored)) {
-            withContext(Dispatchers.IO) { mtpSessionStore.clear() }
+            try {
+                withContext(Dispatchers.IO) { mtpSessionStore.clear() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                lastSessionClearError = "Error: Could not clear USB session record"
+                return stored
+            }
             return null
         }
         if (!snapshot.halManaged) throw IOException("MTP session requires HAL")
-        // 外部已明确切到健康的无 ADB MTP 且介质已清空时，该外部选择取代原「仅充电」恢复目标。
-        if (stored.expectedFunction == "CHARGING" && snapshot.isHalNoAdbBaseline &&
-            snapshot.fwCurrentFunctions == "MTP" && snapshot.luns.none { it.hasMedia }) {
-            withContext(Dispatchers.IO) { mtpSessionStore.clear() }
-            return null
-        }
         return stored
+    }
+
+    private var lastSessionClearError: String? = null
+
+    /** 外部已接管的稳定真 MTP（可无 ADB 或带 ADB）；只用于让出私有 f000_charge 意图，不授权拓扑写入。 */
+    private fun isExternalMtpTakeover(s: UsbGadgetSnapshot): Boolean {
+        val expectedPid = if (s.fwAdbEnabled == true) "0x2717:0xff48" else "0x2717:0xff40"
+        return s.halManaged && s.udcBound && !s.managedLinkPresent &&
+            s.vidPid.equals(expectedPid, ignoreCase = true) &&
+            s.mtpLinkCount == 1 && s.transferLinkPresent &&
+            s.adbLinkPresent == (s.fwAdbEnabled == true) &&
+            !s.ptpLinkPresent && !s.otherFunctionPresent &&
+            s.vendorUsbConfig != "mass_storage" && s.persistVendorUsbConfig in setOf("", "adb") &&
+            s.persistSysUsbConfig in setOf("none", "adb") &&
+            s.fwCurrentFunctions == "MTP" && s.fwCurrentApplied == true &&
+            !s.isSharing
+    }
+
+    /** 仅由显式用户动作调用：外部真 MTP 稳定接管时结束旧 f000_charge 私有记录，绝不写 USB 拓扑。 */
+    private suspend fun yieldChargeSessionIfExternalMtp(
+        before: UsbGadgetSnapshot,
+        after: UsbGadgetSnapshot?,
+        fixed: StoredMtpSession?
+    ): String? {
+        if (fixed == null || fixed.baseKind != SessionBaseKind.NO_ADB.wire || after == null ||
+            !before.halManaged || before.isSharing || after.isSharing ||
+            before.vidPid != after.vidPid ||
+            !isExternalMtpTakeover(before) || !isExternalMtpTakeover(after) || after.luns.any { it.hasMedia }
+        ) return null
+        val currentBoot = try {
+            bootId()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
+        if (currentBoot.isBlank() || currentBoot != fixed.bootId) return null
+        return try {
+            val unchanged = withContext(Dispatchers.IO) { mtpSessionStore.read() } == fixed
+            if (!unchanged) return null
+            withContext(Dispatchers.IO) { mtpSessionStore.clear() }
+            verifiedMtpSession = null
+            _state.value = _state.value.copy(
+                mtpSessionPending = false,
+                pureStorageSession = false,
+                recoveryPending = false
+            )
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            "Error: Could not clear USB session record"
+        }
     }
 
     private suspend fun saveSession(session: StoredMtpSession): Boolean {
@@ -188,23 +336,95 @@ class UsbStorageController(
         }
     }
 
-    /** 关闭或恢复操作的固定恢复目标：一旦选定，本次操作内不再改变。 */
-    private fun resolveRestoreTarget(snapshot: UsbGadgetSnapshot, session: StoredMtpSession?): UsbRestoreTarget = when {
-        !snapshot.halManaged -> UsbRestoreTarget.LEGACY
-        session?.usesNoAdbBaseline == true -> UsbRestoreTarget.NO_ADB
-        session != null -> UsbRestoreTarget.MTP
-        else -> UsbRestoreTarget.CHARGING
+    /**
+     * 把已核验的会话映射成纯函数输入：null → 无会话，非空 → 有效会话。
+     *
+     * 会话文件的读取异常/损坏在 [refreshLockedWithBudget] 里被降级成 `sessionReadError`：
+     * 物理快照照常可信，但 [verifiedMtpSession] 已被置空，于是这里只剩「有/无」两态；
+     * 读取异常期间新开启与显式恢复由锁内门禁拒绝，不会被折叠成「无会话 → 充电」。
+     */
+    private fun sessionInputOf(session: StoredMtpSession?): UsbSessionInput =
+        if (session == null) UsbSessionInput(SessionInputStatus.NONE)
+        else UsbSessionInput(SessionInputStatus.VALID, session.baseKind)
+
+    /**
+     * 开启计划 → 需要落盘的会话基线类型。
+     *
+     * null 表示该计划不写会话记录：只有 Legacy（没有 HAL 会话）；HAL 的
+     * [UsbPlanKind.VENDOR_CHARGING] 也要落盘恢复意图（`vendor_charging`），
+     * 这样进程被杀后仍能知道要收回厂商充电基线。
+     */
+    private fun sessionBaseKindFor(plan: UsbPlanKind): SessionBaseKind? = when (plan) {
+        UsbPlanKind.LEGACY_RELINK -> null
+        UsbPlanKind.VENDOR_CHARGING -> SessionBaseKind.VENDOR_CHARGING
+        UsbPlanKind.FRAMEWORK_TEMPORARY_MTP -> SessionBaseKind.MTP
+        UsbPlanKind.PURE_STORAGE_CHARGE -> SessionBaseKind.NO_ADB
+        UsbPlanKind.PURE_STORAGE_TEMPORARY_MTP -> SessionBaseKind.MTP_NO_ADB
     }
 
-    private fun mtpBaselineRestored(s: UsbGadgetSnapshot, session: StoredMtpSession): Boolean =
-        if (session.usesNoAdbBaseline) {
+    /**
+     * 固定开启计划 → 本次请求必须携带的 HAL 基线参数。
+     *
+     * 计划与会话参数**同源派生**，不会出现「计划是 A、参数是 B」：
+     * - Legacy（无会话）与 [UsbPlanKind.VENDOR_CHARGING] 一律不带参数：后者虽然落了
+     *   `vendor_charging` 会话记录，但**绝不能把 `vendor_charging` 传给 Shell** ——
+     *   `mtpBase == null` 时 `RootManager.turnOnApp` 走原有 `turn_on_gadget.sh` 厂商组合路径，
+     *   不会进 `pure_storage.sh`；
+     * - 其余计划只能带同一计划生成的会话基线，基线类型对不上时宁可不带，也不切换成另一种计划的参数。
+     */
+    private fun startMtpBase(plan: UsbPlanKind, session: StoredMtpSession?): MtpBaseSpec? {
+        if (plan == UsbPlanKind.LEGACY_RELINK || plan == UsbPlanKind.VENDOR_CHARGING) return null
+        val expected = sessionBaseKindFor(plan) ?: return null
+        if (session == null || session.baseKind != expected.wire) return null
+        return MtpBaseSpec(
+            session.origVendorConfig, session.expectedVidPid, session.baseKind,
+            session.origPersistSys, session.origMtpLink
+        )
+    }
+
+    /**
+     * 构造一次关闭/恢复的不可变请求，保证「恢复目标 ↔ 会话恢复参数」不脱节。
+     *
+     * - 会话目标（[UsbRestoreTarget.MTP] / [UsbRestoreTarget.NO_ADB]）：参数只来自本次锁内
+     *   固定的会话记录；
+     * - 非会话目标（[UsbRestoreTarget.CHARGING] / [UsbRestoreTarget.LEGACY]）：本就不该带会话参数
+     *   （Legacy 没有 HAL 会话，充电基线不落会话），即使调用方误传也不转发 ——
+     *   杜绝「目标写着充电、脚本却按 MTP 恢复」。
+     */
+    private fun stopRequest(
+        target: UsbRestoreTarget,
+        recover: Boolean,
+        timeoutMs: Long,
+        budgetCs: Long?,
+        mtpSession: StoredMtpSession?
+    ): UsbStopRequest {
+        val sessionTarget = target == UsbRestoreTarget.MTP || target == UsbRestoreTarget.NO_ADB
+        return UsbStopRequest(
+            target = target,
+            recover = recover,
+            timeoutMs = timeoutMs,
+            budgetCs = budgetCs,
+            mtpRestore = if (sessionTarget) mtpSession?.toSpec() else null
+        )
+    }
+
+    /** 关闭或恢复操作的固定恢复目标：一旦选定，本次操作内不再改变（规则统一在 [UsbStrategyResolver]）。 */
+    private fun resolveRestoreTarget(snapshot: UsbGadgetSnapshot, session: StoredMtpSession?): UsbRestoreTarget {
+        // vendor_charging 会话锁定为充电目标：即使解析器的映射以后变化，也绝不按 MTP / F000 恢复。
+        if (session?.isVendorCharging == true) return UsbRestoreTarget.CHARGING
+        return UsbStrategyResolver.restoreTarget(snapshot, sessionInputOf(session))
+    }
+
+    private fun mtpBaselineRestored(s: UsbGadgetSnapshot, session: StoredMtpSession): Boolean = when {
+        // 厂商组合基线：有效厂商属性基础值、无受管链接、LUN 全空、有 ADB 链接、无 MTP/PTP PID 冲突。
+        session.isVendorCharging -> halBaselineRestored(s)
+        session.usesNoAdbBaseline ->
             s.halNoAdbBaselineRestored(
                 session.expectedVidPid, session.origVendorConfig,
                 session.origPersistSys, session.expectedFunction
             )
-        } else {
-            s.vendorUsbConfig == session.origVendorConfig && s.halMtpBaselineRestored(session.expectedVidPid)
-        }
+        else -> s.vendorUsbConfig == session.origVendorConfig && s.halMtpBaselineRestored(session.expectedVidPid)
+    }
 
     /**
      * HAL 模式恢复完成判据：有效厂商组合为基础值、无受管链接、无残留介质、
@@ -363,6 +583,12 @@ class UsbStorageController(
                 _state.value = _state.value.copy(lastError = e)
                 return@withLock e
             }
+            // 会话记录读取/损坏异常期间绝不新开启：没有可信的恢复目标就不能再叠一层拓扑写入。
+            if (_state.value.sessionReadError) {
+                val e = "Error: Could not clear USB session record"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
             val preSnapshot = _state.value.snapshot!!
             if (preSnapshot.usbModeConflict) return@withLock "Error: USB mode conflict"
             val isHal = preSnapshot.halManaged
@@ -380,6 +606,11 @@ class UsbStorageController(
                 _state.value = _state.value.copy(lastError = e)
                 return@withLock e
             }
+            // 外部已稳定接管为系统真 MTP 且无残留介质时，开启动作本身结束旧 f000_charge 私有意图。
+            yieldChargeSessionIfExternalMtp(preSnapshot, preSnapshot, verifiedMtpSession)?.let { err ->
+                _state.value = _state.value.copy(lastError = err)
+                return@withLock err
+            }
             // 上次会话关闭未完全收敛且无残留介质时，开启前先自动完成恢复目标，无需额外恢复按钮。
             if (_state.value.recoveryRequired) {
                 wroteDevice = true
@@ -391,40 +622,56 @@ class UsbStorageController(
                 if (_state.value.recoveryRequired) return@withLock budgetExhaustedError(deadlineNs)
             }
             var sessionForStart: StoredMtpSession? = null
-            if (isHal) {
-                val effVendor = preSnapshot.effectiveVendorConfig
-                if (effVendor.isNotEmpty() && effVendor != "adb") {
-                    val e = "Error: Unsupported vendor USB composition override"
-                    _state.value = _state.value.copy(lastError = e)
+            // 准入与会话基线类型统一由 UsbStrategyResolver 判定：界面 startBlockReason 与这里锁内准入
+            // 共用同一份原因码核心，不再各自维护一套规则。恢复块之后一律用刷新后的最新快照 ——
+            // 旧变量 preSnapshot 可能还停在恢复前的中间帧（原实现读的 isHalNoAdbBaseline 已是新的）。
+            val admission = _state.value
+            val admissionSnapshot = admission.snapshot
+                ?: return@withLock "Error: Could not verify USB state"
+            val singleOpticalIso = visible.singleOrNull()?.let { it.mode == "ISO" && it.cdrom } == true
+            // 本次开启的固定计划：由锁内准入唯一决定，之后的请求对象与 HAL 基线参数都从它派生。
+            // 计划、介质列表、超时与 Shell 预算一起构成不可变请求，后端不得再猜或换另一种策略。
+            val startPlan: UsbPlanKind = when (val decision = UsbStrategyResolver.resolveStart(
+                snapshot = admissionSnapshot,
+                snapshotOk = admission.snapshotOk,
+                mtpSilentPropSupported = admission.mtpSilentPropSupported,
+                session = sessionInputOf(verifiedMtpSession),
+                recoveryRequired = admission.recoveryRequired,
+                isSharing = admission.isSharing,
+                selectedHasValidSingleOpticalIso = singleOpticalIso
+            )) {
+                is UsbDecision.AllowStart -> {
+                    val baseKind = sessionBaseKindFor(decision.plan)
+                    if (baseKind != null) {
+                        val curBoot = bootId()
+                        if (curBoot.isBlank()) return@withLock "Error: Could not verify USB state"
+                        sessionForStart = StoredMtpSession(
+                            curBoot, admissionSnapshot.vendorUsbConfig, admissionSnapshot.vidPid,
+                            baseKind.wire,
+                            if (baseKind == SessionBaseKind.MTP) "" else admissionSnapshot.persistSysUsbConfig,
+                            // 只有两种 F000 无 ADB 基线才是「原拓扑为假 MTP 链接」；
+                            // vendor_charging 基线必须是 origMtpLink=false（原持久偏好 adb），
+                            // 否则 MtpBaseSpec 的 init 会直接拒绝。
+                            baseKind == SessionBaseKind.NO_ADB || baseKind == SessionBaseKind.MTP_NO_ADB
+                        )
+                    }
+                    decision.plan
+                }
+                is UsbDecision.Reject -> {
+                    val e = decision.reason
+                    // 与旧实现一致：只有「纯存储需要恰好一个 ISO」这一条不写 lastError。
+                    if (e != UsbStrategyResolver.ReasonCodes.PURE_STORAGE_REQUIRES_ONE_ISO) {
+                        _state.value = _state.value.copy(lastError = e)
+                    }
                     return@withLock e
                 }
-                val reason = _state.value.startBlockReason
-                if (reason != null && reason != "Error: Recover USB mode before enabling sharing") {
-                    _state.value = _state.value.copy(lastError = reason)
-                    return@withLock reason
+                is UsbDecision.AllowStop -> {
+                    // resolveStart 只在 recoveryRequired 时返回 AllowStop（先恢复再重试），
+                    // 而上面的自动恢复块已经执行并复核过 recoveryRequired，走到这里说明恢复目标仍未达成。
+                    return@withLock "Error: Could not verify USB state"
                 }
-                if (!_state.value.isHalSupportedBaseline) {
-                    if (verifiedMtpSession != null) {
-                        val e = "Error: Could not verify USB state"
-                        _state.value = _state.value.copy(lastError = e)
-                        return@withLock e
-                    }
-                    val noAdb = _state.value.isHalNoAdbBaseline
-                    if (noAdb && visible.singleOrNull()?.let { it.mode == "ISO" && it.cdrom } != true) {
-                        return@withLock "Error: Pure storage requires one ISO"
-                    }
-                    val curBoot = bootId()
-                    if (curBoot.isBlank()) return@withLock "Error: Could not verify USB state"
-                    val kind = when {
-                        !noAdb -> SessionBaseKind.MTP
-                        preSnapshot.fwCurrentFunctions == "MTP" -> SessionBaseKind.MTP_NO_ADB
-                        else -> SessionBaseKind.NO_ADB
-                    }
-                    sessionForStart = StoredMtpSession(
-                        curBoot, preSnapshot.vendorUsbConfig, preSnapshot.vidPid, kind.wire,
-                        if (noAdb) preSnapshot.persistSysUsbConfig else "", noAdb
-                    )
-                }
+                // 开启路径不会产生 EjectOnly / NoOpAlreadySatisfied / ReadOnlyVerify，按核验失败兜底。
+                else -> return@withLock "Error: Could not verify USB state"
             }
 
             if (remainingMs(deadlineNs) - SCRIPT_EXIT_MARGIN_MS < MIN_NEW_WRITE_BUDGET_MS) {
@@ -439,15 +686,16 @@ class UsbStorageController(
             if (scriptBudget < MIN_NEW_WRITE_BUDGET_MS) return@withLock budgetExhaustedError(deadlineNs)
             wroteDevice = true
             val onTimeoutMs = minOf(scriptBudget, if (isHal) RootManager.USB_HAL_TURN_TIMEOUT_MS else RootManager.USB_LEGACY_TURN_TIMEOUT_MS)
+            // Shell 内部预算：比外层进程超时再早 SCRIPT_EXIT_MARGIN_MS 结束（HAL 才有 cs 预算，Legacy 恒为 null）。
             val onBudgetCs = if (isHal) (onTimeoutMs - SCRIPT_EXIT_MARGIN_MS) / 10L else null
             val turnedOn = backend.turnOnGadget(
-                visible, timeoutMs = onTimeoutMs, budgetCs = onBudgetCs,
-                mtpBase = sessionForStart?.let {
-                    MtpBaseSpec(
-                        it.origVendorConfig, it.expectedVidPid, it.baseKind,
-                        it.origPersistSys, it.origMtpLink
-                    )
-                }
+                UsbPlanRequest(
+                    plan = startPlan,
+                    selected = visible,
+                    timeoutMs = onTimeoutMs,
+                    budgetCs = onBudgetCs,
+                    mtpBase = startMtpBase(startPlan, sessionForStart)
+                )
             )
             if (!turnedOn.startsWith("Success")) {
                 refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))
@@ -619,9 +867,12 @@ class UsbStorageController(
      * 遇主机锁定立即停止后续关闭，不自动强制弹出，也不谎报关闭。
      * 在 HAL 模式下，若设备未在共享、无残留介质且不处于待恢复状态（例如用户正常开着系统 MTP），
      * 直接幂等返回 Success，绝不改动用户当前的系统 USB 功能。
+     *
+     * @param chargeOnly 改选「仅充电」：`f000_mtp` 会话在弹出介质或关闭设备**之前**把磁盘记录
+     *   原子改写为 `f000_charge`，于是即便中途进程被杀，重启后也只会恢复充电而不会重放 MTP 授权。
      */
-    suspend fun stopSharing(): String =
-        stopSharingInternal(explicitRecover = false)
+    suspend fun stopSharing(chargeOnly: Boolean = false): String =
+        stopSharingInternal(explicitRecover = false, chargeOnly = chargeOnly)
 
     /** 执行一次受控会话恢复（供开启前自动收尾与后端恢复测试调用，不嵌套自动重发）。 */
     suspend fun recoverUsbMode(): String =
@@ -639,24 +890,26 @@ class UsbStorageController(
 
     /**
      * 仅弹出残留介质，系统 USB 模式保持现状。
-     * 外部已接管并进入健康的未共享基线时，由 readMtpSession 清理过期会话。
      */
     suspend fun clearResidualMedia(): String = usbMutex.withLock {
         _state.value = _state.value.copy(busy = true, lastError = null)
         var wroteDevice = false
+        var ejectedCount = 0
         val startedNs = nanoTime()
         try {
             if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
             val pre = _state.value.snapshot!!
+            val fixedSession = verifiedMtpSession
             if (_state.value.isSharing) {
                 val e = "Error: USB sharing is already active with different media"
                 _state.value = _state.value.copy(lastError = e)
                 return@withLock e
             }
+            if (_state.value.usbModeConflict) return@withLock "Error: USB mode conflict"
             val isHal = pre.halManaged
             val deadlineNs = startedNs + if (isHal) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
             for (lun in pre.luns.filter { it.hasMedia }) {
-                val t = ejectTimeoutMs(deadlineNs, isHal, capMs = 8_000L)
+                val t = lunWriteBudgetMs(deadlineNs, isHal, capMs = 8_000L)
                     ?: return@withLock budgetExhaustedError(deadlineNs)
                 wroteDevice = true
                 val result = backend.ejectItem(lun.lunId, timeoutMs = t)
@@ -665,12 +918,19 @@ class UsbStorageController(
                     _state.value = _state.value.copy(lastError = result)
                     return@withLock result
                 }
+                ejectedCount++
             }
             if (wroteDevice) associations.clearAll()
             val refreshed = refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))
             if (!refreshed) return@withLock "Error: Could not verify USB state"
             val after = _state.value.snapshot
             if (after != null && after.luns.none { it.hasMedia }) {
+                if (ejectedCount > 0) {
+                    yieldChargeSessionIfExternalMtp(pre, after, fixedSession)?.let { err ->
+                        _state.value = _state.value.copy(lastError = err)
+                        return@withLock err
+                    }
+                }
                 _state.value = _state.value.copy(lastError = null)
                 "Success"
             } else {
@@ -697,7 +957,7 @@ class UsbStorageController(
             val deadlineNs = startedNs + if (pre.halManaged) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
             val targets = if (unassociatedOnly || pre.isSharing) _state.value.unassociatedLuns else pre.luns.filter { it.hasMedia }
             for (lun in targets) {
-                val t = ejectTimeoutMs(deadlineNs, pre.halManaged, capMs = 8_000L)
+                val t = lunWriteBudgetMs(deadlineNs, pre.halManaged, capMs = 8_000L)
                     ?: return@withLock budgetExhaustedError(deadlineNs)
                 wroteDevice = true
                 val result = backend.ejectItem(lun.lunId, timeoutMs = t)
@@ -744,10 +1004,13 @@ class UsbStorageController(
         if (callBudgetMs < MIN_NEW_WRITE_BUDGET_MS) return budgetExhaustedError(deadlineNs)
         val budgetCs = if (isHal) (callBudgetMs - SCRIPT_EXIT_MARGIN_MS) / 10L else null
         val result = backend.turnOffGadget(
-            recover = true,
-            timeoutMs = callBudgetMs,
-            budgetCs = budgetCs,
-            mtpRestore = mtpSession?.toSpec()
+            stopRequest(
+                target = target,
+                recover = true,
+                timeoutMs = callBudgetMs,
+                budgetCs = budgetCs,
+                mtpSession = mtpSession
+            )
         )
         val verified = refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))
         val s = _state.value.snapshot
@@ -781,8 +1044,11 @@ class UsbStorageController(
         if (s.systemModeActive || s.luns.any { it.hasMedia } || (s.halManaged && s.halBaseTopologyOk)) return false
         if (_state.value.recoveryPending) return true
         // Legacy 拆链后未重绑也要保留重试，但普通刷新看到未绑定不能凭空产生关闭失败。
+        // 最后一个条件按「关闭脚本是否真的跑完并自检失败」判定（执行类别），不比对某一句错误文案：
+        // 只有确实执行过关闭、却报未恢复干净时，才在 Legacy 看起来健康时仍保留恢复入口；
+        // 超时被杀、锁被占用这类「根本没执行关闭」的结果不能凭空造出恢复按钮。
         return stopError != null && (s.halManaged || s.managedLinkPresent || !s.udcBound ||
-            stopError == "Error: USB config did not restore cleanly")
+            closeDispatchOutcome(stopError) == CloseDispatchOutcome.SELF_CHECK_FAILED)
     }
 
     private suspend fun recordStopFailure(
@@ -835,8 +1101,15 @@ class UsbStorageController(
     private fun snapshotBudgetMs(deadlineNs: Long): Long =
         minOf(RootManager.USB_SNAPSHOT_TIMEOUT_MS, remainingMs(deadlineNs))
 
-    /** 弹出单个 LUN 的预算；剩余预算不足完成一次安全弹出时返回 null（不续命、不写）。 */
-    private fun ejectTimeoutMs(deadlineNs: Long, isHal: Boolean, capMs: Long): Long? {
+    /**
+     * 单次 LUN 写操作（挂载 / 弹出 / 强制弹出）可用的外层进程超时。
+     *
+     * 预算是单调的：先给外层 su 留出 [SCRIPT_EXIT_MARGIN_MS] 的收尾余量，再受脚本自身
+     * 上限约束（HAL 用调用方给的 cap；Legacy 再受 15s 的 LUN 脚本上限约束）。
+     * 剩余预算不足 [MIN_NEW_WRITE_BUDGET_MS] 时返回 null —— 调用方必须停手并报预算耗尽，
+     * 不靠把超时调小来「续命」多写一次。
+     */
+    private fun lunWriteBudgetMs(deadlineNs: Long, isHal: Boolean, capMs: Long): Long? {
         val rem = remainingMs(deadlineNs) - SCRIPT_EXIT_MARGIN_MS
         if (rem < MIN_NEW_WRITE_BUDGET_MS) return null
         return minOf(capMs, if (isHal) rem else minOf(rem, RootManager.USB_LUN_SCRIPT_TIMEOUT_MS))
@@ -850,43 +1123,85 @@ class UsbStorageController(
         return e
     }
 
-    private suspend fun stopSharingInternal(explicitRecover: Boolean): String = usbMutex.withLock {
+    private suspend fun stopSharingInternal(
+        explicitRecover: Boolean,
+        chargeOnly: Boolean = false
+    ): String = usbMutex.withLock {
         _state.value = _state.value.copy(busy = true, lastError = null)
         var wroteDevice = false
         val startedNs = nanoTime()
         try {
             if (!refreshLockedWithBudget(RootManager.USB_SNAPSHOT_TIMEOUT_MS)) return@withLock "Error: Could not verify USB state"
+            // 会话记录读取异常时绝不盲用会话或默认充电目标发拓扑恢复写入；仅做 eject 的 clearResidualMedia 不受影响。
+            if (_state.value.sessionReadError) {
+                val e = "Error: Could not clear USB session record"
+                _state.value = _state.value.copy(lastError = e)
+                return@withLock e
+            }
             val pre = _state.value.snapshot!!
             if (_state.value.usbModeConflict) return@withLock "Error: USB mode conflict"
             val isHal = pre.halManaged
             // 会话恢复目标在操作开始即固定，后续任何快照或会话文件变化都不改变本次目标。
-            val fixedMtpSession = verifiedMtpSession
+            var fixedMtpSession = verifiedMtpSession
+            // X06：f000_mtp 改选仅充电。在任何弹出介质、任何关闭设备写入之前先把恢复意图
+            // 原子改写为 f000_charge（saveSession 内部写入后回读逐字段比对）；
+            // 保存失败立即返回，零 eject、零 turnOff。
+            val mtpNoAdbSession = fixedMtpSession
+            if (chargeOnly && !explicitRecover && mtpNoAdbSession != null &&
+                mtpNoAdbSession.baseKind == SessionBaseKind.MTP_NO_ADB.wire
+            ) {
+                val chargeSession = mtpNoAdbSession.copy(baseKind = SessionBaseKind.NO_ADB.wire)
+                if (!saveSession(chargeSession)) return@withLock "Error: Could not verify USB state"
+                // verifiedMtpSession 已由 saveSession 同步为 chargeSession；这里固定同一份供本次关闭使用。
+                fixedMtpSession = chargeSession
+            }
+            val sessionInput = sessionInputOf(fixedMtpSession)
             val target = resolveRestoreTarget(pre, fixedMtpSession)
             val deadlineNs = startedNs + if (isHal) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
 
-            if (explicitRecover) {
-                if (pre.luns.any { it.hasMedia }) {
-                    val e = "Error: Media is now mounted; eject it before recovery"
-                    _state.value = _state.value.copy(lastError = e)
+            // 关闭/恢复的安全出口由纯函数判定：开启准入不支持新拓扑时，这里的弹出与恢复路径照常可用，
+            // 真实占用也照常暴露（EjectOnly），绝不隐藏、不阻断安全退出。
+            when (val decision = UsbStrategyResolver.resolveStopOrRecover(
+                snapshot = pre,
+                snapshotOk = _state.value.snapshotOk,
+                session = sessionInput,
+                recoveryRequired = _state.value.recoveryRequired,
+                explicitRecover = explicitRecover,
+                stateUsbModeConflict = _state.value.usbModeConflict
+            )) {
+                is UsbDecision.Reject -> {
+                    val e = decision.reason
+                    // 旧实现只在「有介质却要显式恢复」时写入 lastError，其余预检拒绝不写。
+                    if (e == UsbStrategyResolver.ReasonCodes.MEDIA_MOUNTED_BEFORE_RECOVERY) {
+                        _state.value = _state.value.copy(lastError = e)
+                    }
                     return@withLock e
                 }
-                // 旧按钮排队期间可能已经切到正常空共享或系统 MTP，不得强行关闭。
-                if (!_state.value.recoveryRequired) {
-                    if (isHal && target != UsbRestoreTarget.MTP && target != UsbRestoreTarget.NO_ADB && !pre.isSharing && !pre.systemModeActive && !halBaselineRestored(pre)) {
+                is UsbDecision.NoOpAlreadySatisfied -> {
+                    // 旧按钮排队期间可能已经切到正常空共享或系统 MTP，不得强行关闭。
+                    if (explicitRecover && isHal && target != UsbRestoreTarget.MTP &&
+                        target != UsbRestoreTarget.NO_ADB && !pre.isSharing &&
+                        !pre.systemModeActive && !halBaselineRestored(pre)
+                    ) {
                         return@withLock "Error: Could not verify USB state"
                     }
                     return@withLock "Success"
                 }
-                wroteDevice = true
-                return@withLock runExplicitRecoveryOnce(deadlineNs, isHal, target, fixedMtpSession)
+                is UsbDecision.AllowStop -> {
+                    if (explicitRecover) {
+                        wroteDevice = true
+                        return@withLock runExplicitRecoveryOnce(deadlineNs, isHal, target, fixedMtpSession)
+                    }
+                    // 非显式关闭：此刻无残留介质，继续走下面的固定目标关闭流程。
+                }
+                // 有残留介质：先逐个安全弹出（下面的循环），再关闭共享。
+                is UsbDecision.EjectOnly -> Unit
+                else -> return@withLock "Error: Could not verify USB state"
             }
 
             val occupied = pre.luns.filter { it.hasMedia }
-            if (!pre.isSharing && occupied.isEmpty() && !_state.value.recoveryRequired) {
-                return@withLock "Success"
-            }
             for (lun in occupied) {
-                val t = ejectTimeoutMs(deadlineNs, isHal, capMs = 4_000L)
+                val t = lunWriteBudgetMs(deadlineNs, isHal, capMs = 4_000L)
                 if (t == null) return@withLock budgetExhaustedError(deadlineNs)
                 wroteDevice = true
                 val result = backend.ejectItem(lun.lunId, timeoutMs = t)
@@ -903,18 +1218,25 @@ class UsbStorageController(
                 return@withLock budgetExhaustedError(deadlineNs)
             }
             wroteDevice = true
-            // HAL normal close polling budget passed to script (centiseconds) so shell stops before outer su.
+            // 外层超时 = min(剩余端到端预算 - SCRIPT_EXIT_MARGIN_MS, 目标上限)；
+            // HAL 再把「比外层超时更早结束」的 Shell 预算按 (firstBudget - SHELL_CLOSE_POLL_MARGIN_MS) / 10 换算成 cs，
+            // 于是脚本总能在 su 被杀之前自己打印状态行（Legacy 没有 cs 预算，走 Shell 自己的上限）。
             val firstBudget = minOf(remBeforeOff - SCRIPT_EXIT_MARGIN_MS, when {
                 !isHal -> RootManager.USB_LEGACY_TURN_TIMEOUT_MS
                 target == UsbRestoreTarget.NO_ADB -> 12_000L
                 else -> 7_500L
             })
-            val budgetCs = if (isHal) (firstBudget - 200L) / 10L else null
+            val budgetCs = if (isHal) (firstBudget - SHELL_CLOSE_POLL_MARGIN_MS) / 10L else null
             val turnedOff = backend.turnOffGadget(
-                recover = false,
-                timeoutMs = firstBudget,
-                budgetCs = budgetCs,
-                mtpRestore = fixedMtpSession?.toSpec()
+                // 目标与恢复参数取自同一份锁内固定值：会话目标只带固定会话的恢复参数，
+                // 非会话目标（CHARGING / LEGACY）不带参数，二者不会脱节。
+                stopRequest(
+                    target = target,
+                    recover = false,
+                    timeoutMs = firstBudget,
+                    budgetCs = budgetCs,
+                    mtpSession = fixedMtpSession
+                )
             )
             val scriptSucceeded = turnedOff.startsWith("Success")
             val verified = refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))
@@ -947,7 +1269,11 @@ class UsbStorageController(
                     // 会话目标第一版策略：只自动只读复核，绝不自动二次派发恢复（用户可点显式恢复再试一次）。
                     return@withLock recordStopFailure(turnedOff, target, fixedMtpSession)
                 }
-                val offCompleted = scriptSucceeded || turnedOff == "Error: USB mode did not restore cleanly"
+                // 是否「真的执行过关闭」按执行类别判定，不比对某一句英文错误文案（A4）：
+                // 脚本跑完并自检失败、或直接报成功才算完成；超时被杀、脚本入口锁被占用
+                // 这类根本没进入关闭派发的结果不算完成，绝不据此追加第二次拓扑写入。
+                val offCompleted = scriptSucceeded ||
+                    closeDispatchOutcome(turnedOff) == CloseDispatchOutcome.SELF_CHECK_FAILED
                 val canRecover = target == UsbRestoreTarget.CHARGING &&
                     offCompleted && first.halManaged && !first.systemModeActive &&
                     first.luns.none { it.hasMedia } &&
@@ -974,8 +1300,16 @@ class UsbStorageController(
     suspend fun mountSelected(item: DiskItem): String = usbMutex.withLock {
         _state.value = _state.value.copy(busy = true, lastError = null)
         var wroteDevice = false
+        val startedNs = nanoTime()
         try {
-            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            // 热挂载同样受单调 deadline 约束（F04）：读到快照之前还不知道是不是 HAL，
+            // 先按 HAL 预算计时（只读核验），读到快照后按实际栈换成该栈的端到端预算。
+            var deadlineNs = startedNs + HAL_OPERATION_BUDGET_NS
+            if (!refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))) {
+                return@withLock "Error: Could not verify USB state"
+            }
+            val pre = _state.value.snapshot ?: return@withLock "Error: Could not verify USB state"
+            deadlineNs = startedNs + if (pre.halManaged) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
             if (_state.value.usbModeConflict) return@withLock "Error: USB mode conflict"
             if (_state.value.pureStorageSession &&
                 (item.mode != "ISO" || !item.cdrom || !_state.value.isSharing || _state.value.anyLunHasMedia)) {
@@ -991,21 +1325,24 @@ class UsbStorageController(
                 return@withLock e
             }
 
+            // 剩余预算不足一次安全写入时停手：不靠调小超时续命，也不启动新的写子进程。
+            val mountBudgetMs = lunWriteBudgetMs(deadlineNs, pre.halManaged, RootManager.USB_LUN_SCRIPT_TIMEOUT_MS)
+                ?: return@withLock budgetExhaustedError(deadlineNs)
             wroteDevice = true
-            val result = backend.mountItem(item)
+            val result = backend.mountItem(item, timeoutMs = mountBudgetMs)
             if (!result.startsWith("Success")) {
-                refreshLocked()
+                refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))
                 _state.value = _state.value.copy(lastError = result)
                 return@withLock result
             }
             // 回读没确认就不能报成功：否则界面显示已装载，再次操作可能重复占用。
-            if (!recordAssociationAfterMount(item, result)) {
+            if (!recordAssociationAfterMount(item, result, deadlineNs)) {
                 val e = "Error: Could not confirm the image was mounted"
-                refreshLocked()
+                refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))
                 _state.value = _state.value.copy(lastError = e)
                 return@withLock e
             }
-            if (!refreshLocked() || !isMounted(item)) {
+            if (!refreshLockedWithBudget(snapshotBudgetMs(deadlineNs)) || !isMounted(item)) {
                 return@withLock "Error: Could not confirm the image was mounted"
             }
             result
@@ -1027,8 +1364,14 @@ class UsbStorageController(
     suspend fun ejectSelected(item: DiskItem): String = usbMutex.withLock {
         _state.value = _state.value.copy(busy = true, lastError = null)
         var wroteDevice = false
+        val startedNs = nanoTime()
         try {
-            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            var deadlineNs = startedNs + HAL_OPERATION_BUDGET_NS
+            if (!refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))) {
+                return@withLock "Error: Could not verify USB state"
+            }
+            val pre = _state.value.snapshot ?: return@withLock "Error: Could not verify USB state"
+            deadlineNs = startedNs + if (pre.halManaged) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
             if (_state.value.usbModeConflict) return@withLock "Error: USB mode conflict"
             val lunId = lunIdOf(item)
             if (lunId == null) {
@@ -1043,15 +1386,19 @@ class UsbStorageController(
                         "Error: Cannot confirm this image is unmounted"
                 }
             }
+            val ejectBudgetMs = lunWriteBudgetMs(deadlineNs, pre.halManaged, RootManager.USB_LUN_SCRIPT_TIMEOUT_MS)
+                ?: return@withLock budgetExhaustedError(deadlineNs)
             wroteDevice = true
-            val result = backend.ejectItem(lunId)
+            val result = backend.ejectItem(lunId, timeoutMs = ejectBudgetMs)
             if (result.startsWith("Success")) {
                 updateItem(item) { it.copy(isSelected = false) }
                 associations.clearItem(item.id)
             } else {
                 _state.value = _state.value.copy(lastError = result)
             }
-            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            if (!refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))) {
+                return@withLock "Error: Could not verify USB state"
+            }
             result
         } catch (t: Throwable) {
             if (wroteDevice) invalidateSnapshotLocked()
@@ -1065,17 +1412,27 @@ class UsbStorageController(
     suspend fun forceEjectSelected(item: DiskItem): String = usbMutex.withLock {
         _state.value = _state.value.copy(busy = true, lastError = null)
         var wroteDevice = false
+        val startedNs = nanoTime()
         try {
-            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            var deadlineNs = startedNs + HAL_OPERATION_BUDGET_NS
+            if (!refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))) {
+                return@withLock "Error: Could not verify USB state"
+            }
+            val pre = _state.value.snapshot ?: return@withLock "Error: Could not verify USB state"
+            deadlineNs = startedNs + if (pre.halManaged) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
             if (_state.value.usbModeConflict) return@withLock "Error: USB mode conflict"
             val lunId = lunIdOf(item) ?: return@withLock "Error: Not mounted"
+            val ejectBudgetMs = lunWriteBudgetMs(deadlineNs, pre.halManaged, RootManager.USB_LUN_SCRIPT_TIMEOUT_MS)
+                ?: return@withLock budgetExhaustedError(deadlineNs)
             wroteDevice = true
-            val result = backend.forceEjectItem(lunId)
+            val result = backend.forceEjectItem(lunId, timeoutMs = ejectBudgetMs)
             if (result.startsWith("Success")) {
                 updateItem(item) { it.copy(isSelected = false) }
                 associations.clearItem(item.id)
             }
-            if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
+            if (!refreshLockedWithBudget(snapshotBudgetMs(deadlineNs))) {
+                return@withLock "Error: Could not verify USB state"
+            }
             result
         } catch (t: Throwable) {
             if (wroteDevice) invalidateSnapshotLocked()
@@ -1137,11 +1494,15 @@ class UsbStorageController(
      * （实测 `/storage/emulated/0/...` 被回报为 `/0/...`），要求相等就永远建不了关联。
      * 回读失败时不建立关联：没有内核事实就不猜测。
      */
-    private suspend fun recordAssociationAfterMount(item: DiskItem, mountResult: String): Boolean {
+    private suspend fun recordAssociationAfterMount(
+        item: DiskItem,
+        mountResult: String,
+        deadlineNs: Long
+    ): Boolean {
         val lunId = mountResult.substringAfter("Success:", "").trim().trimStart(':')
         if (lunId.isEmpty()) return false
 
-        val observed = observeLun(lunId)
+        val observed = observeLun(lunId, deadlineNs)
         val lun = observed.lun ?: return false
         if (observed.forms.isEmpty()) return false
         if (lun.readOnly != (item.cdrom || item.effectiveReadOnly()) || lun.cdrom != item.cdrom) return false
@@ -1197,12 +1558,18 @@ class UsbStorageController(
      *
      * 只记录观测值，不推断任何未观测形态。顺带返回最后一次读到的 LUN 事实，
      * 避免为了取 ro/cdrom 再多读一次内核。
+     *
+     * 观测属于同一次热挂载事务：每次采样都带上当时的剩余预算，预算耗尽就停止采样
+     * （[LunObservation.lun] 保持已观测到的值，调用方按「未能确认」处理），
+     * 既不发 0 超时的读子进程，也不让观测把事务拖出端到端 deadline。
      */
-    private suspend fun observeLun(lunId: String): LunObservation {
+    private suspend fun observeLun(lunId: String, deadlineNs: Long): LunObservation {
         val result = LunObservation()
         repeat(OBSERVE_SAMPLES) { index ->
             if (index > 0) delay(OBSERVE_INTERVAL_MS)
-            val lun = backend.readSnapshot().getOrNull()
+            val budgetMs = snapshotBudgetMs(deadlineNs)
+            if (budgetMs <= 0L) return result
+            val lun = backend.readSnapshot(budgetMs).getOrNull()
                 ?.luns?.firstOrNull { it.lunId == lunId && it.hasMedia } ?: return result
             result.lun = lun
             if (lun.backingPath !in result.forms) result.forms += lun.backingPath

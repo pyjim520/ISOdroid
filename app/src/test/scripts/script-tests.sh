@@ -218,6 +218,38 @@ field() {
     printf '%s' "$1" | sed -n "$((SLINE + $2 - 1))p"
 }
 
+# A2 协议（23 + 5N 行、单行 Success 收尾、无 EXT/EndEXT）的命名字段 helper。
+#
+# dev_field <快照> <1..11>：设备块第 k 行（k=1 即 dev[0]）。
+#   设备块起始行 = STATE行 + 4 + 5*lunCount + 1，故第 k 个字段 = STATE行 + 4 + 5*lunCount + k。
+#   dev 索引：1=vendorUsbConfig 2=persistVendorUsbConfig 3=sysUsbConfigfs 4=sysUsbConfig
+#             5=adbShape 6=mtpLinkCount 7=mtpLinkForm 8=ptpLinkPresent
+#             9=otherFunctionPresent 10=vidPid 11=persistSysUsbConfig
+dev_field() {
+    local SLINE LC
+    SLINE=$(printf '%s\n' "$1" | grep -n '^STATE$' | tail -n1 | cut -d: -f1)
+    [ -z "$SLINE" ] && SLINE=1
+    LC=$(printf '%s\n' "$1" | sed -n "$((SLINE + 4))p")
+    case "$LC" in ''|*[!0-9]*) LC=0 ;; esac
+    printf '%s\n' "$1" | sed -n "$((SLINE + 4 + 5 * LC + $2))p"
+}
+
+# fw_field <快照> <1..6>：Framework 块第 k 行（k=1 即 fw[0]）。
+#   协议末尾固定是 fw 6 行 + Success 1 行，末行 Success 行号为 ENDL 时 fw[k] = ENDL - 7 + k。
+#   fw 索引：1=fwValid 2=fwCurrentFunctions 3=fwCurrentApplied 4=fwUnlockedMode
+#            5=fwScreenLocked 6=fwAdbEnabled
+fw_field() {
+    local ENDL
+    ENDL=$(printf '%s\n' "$1" | grep -n '^Success$' | tail -n1 | cut -d: -f1)
+    [ -z "$ENDL" ] && { printf '%s\n' "<missing>"; return 0; }
+    printf '%s\n' "$1" | sed -n "$((ENDL - 7 + $2))p"
+}
+
+# snap_total_lines <快照>：从 STATE 行到末尾的行数，成功协议应等于 23 + 5*lunCount。
+snap_total_lines() {
+    printf '%s\n' "$1" | awk '/^STATE$/ && !s { s = NR } END { if (s) print NR - s + 1; else print 0 }'
+}
+
 echo "=== 缺陷 1：链接缺失时仍必须报告 function 的占用 ==="
 R="$WORK/t1"; make_tree "$R" no
 mk_read "$R" "$WORK/read1.sh"
@@ -1450,7 +1482,7 @@ check "受控恢复触发一次有效切换并成功恢复" "Success" "$(printf 
 check "受控恢复后链接已清除且无残留介质" "0/no" "$([ -L "$R/usb_gadget/g1/configs/b.1/function2" ] && echo 1 || echo 0)/$([ -s "$(LUN_DIR "$R" 0)/file" ] && echo yes || echo no)"
 check "受控恢复只调用 0 次 svc、仅 1 次 HAL" "0/1" "$(cat "$R/svc_count")/$(cat "$R/hal_calls")"
 
-# ---------- 只读快照附加字段验证 ----------
+# ---------- 只读快照附加字段验证（A2：23+5N 行、单行 Success 收尾、无 EXT） ----------
 setup_hal_tree hal-read-snap
 mk_read "$R" "$WORK/hal-read.sh"
 OUT=$(sh "$WORK/hal-read.sh" 2>&1)
@@ -1460,20 +1492,18 @@ field_rel() {
     SL=$(printf '%s\n' "$1" | grep -n '^STATE$' | tail -n1 | cut -d: -f1)
     printf '%s\n' "$1" | sed -n "$((SL + $2 - 1))p"
 }
-# 第一个 Success 相对偏移：-2=vidPid -3=transferLink -5=halManaged -1=otherFunction
-rel_succ() {
-    local SL
-    SL=$(printf '%s\n' "$1" | grep -n '^Success$' | head -n1 | cut -d: -f1)
-    printf '%s\n' "$1" | sed -n "$((SL + $2))p"
-}
-check "只读快照主协议结束行 Success" "Success" "$(printf '%s\n' "$OUT" | awk '/^Success$/{print; exit}')"
-check "只读快照 halManaged=1" "1" "$(rel_succ "$OUT" -5)"
-check "只读快照 vidPid 为 0x18d1:0x4e11" "0x18d1:0x4e11" "$(rel_succ "$OUT" -2)"
+# 旧的 rel_succ（相对「第一个 Success」的负偏移）随 A2 单 Success 协议删除：
+# Success 恒为最后一行，设备事实改用 dev_field、Framework 事实改用 fw_field。
+check "只读快照只有一行 Success 且为末行" "Success|1" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(printf '%s\n' "$OUT" | grep -c '^Success$')"
+check "只读快照无 EXT/EndEXT 残留" "0" "$(printf '%s\n' "$OUT" | grep -cE '^(EXT|EndEXT)$')"
+check "只读快照 halManaged=1（dev[2] sys.usb.configfs=2）" "2" "$(dev_field "$OUT" 3)"
+check "只读快照 vidPid 为 0x18d1:0x4e11" "0x18d1:0x4e11" "$(dev_field "$OUT" 10)"
 printf 'none' > "$R/usb_gadget/g1/UDC"
 mkdir -p "$R/usb_gadget/g1/functions/gsi.rndis"
 ln -s "../../functions/gsi.rndis" "$R/usb_gadget/g1/configs/b.1/function1"
 OUT=$(sh "$WORK/hal-read.sh" 2>&1)
-check "UDC=none 不是绑定，额外功能必须可见" "0/1" "$(field_rel "$OUT" 2)/$(rel_succ "$OUT" -1)"
+check "UDC=none 不是绑定，额外功能必须可见" "0/1" "$(field_rel "$OUT" 2)/$(dev_field "$OUT" 9)"
 mk_hal_off "$R" "$WORK/hal-foreign-off.sh"
 OUT=$(sh "$WORK/hal-foreign-off.sh" recover 2>&1)
 check "显式恢复不覆盖外部 RNDIS 组合" "0" "$(wc -l < "$R/setprop.log" | tr -d ' ')"
@@ -1955,10 +1985,21 @@ printf 'mass_storage' > "$R/props/vendor.usb.config"
 mk_read "$R" "$WORK/interrupted-read.sh"
 mk_hal_off "$R" "$WORK/interrupted-off.sh"
 OUT=$(sh "$WORK/interrupted-read.sh")
-check "静默准备中断仍可读到 Framework=MTP" "MTP" "$(printf '%s\n' "$OUT" | awk '/^EXT$/{n=NR+5} NR==n{print}')"
+check "静默准备中断仍可读到 Framework=MTP" "MTP" "$(fw_field "$OUT" 2)"
 OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/interrupted-off.sh" recover 500 2>&1)
 check "静默准备中断仅撤销覆盖，不派发 svc" "Success||0" "$(printf '%s\n' "$OUT" | tail -1)|$(cat "$R/props/vendor.usb.config")|$(cat "$R/svc_count")"
-check "只读探测和恢复均不写自定义调试属性" "0" "$(grep -c silent_probe "$R/resetprop.log" || true)"
+# 原断言 grep -c silent_probe 恒为 0（生产代码里没有该字符串），换成真正能判红的形式：
+# resetprop 只允许 --help 探测与 vendor.usb.config 覆盖；剥离属性名与 flag 后仍有残留即判红。
+# （注意不能用 /[a-z]/ 判断残留：flag "-n" 本身就含字母，且 UTF-8 locale 下 [a-z] 还会误配标点。）
+A1_RP_BAD=$(awk '{
+    if ($0 == "--help") next
+    t = $0
+    gsub(/vendor\.usb\.config/, "", t)
+    gsub(/(^| )( *)(-n|--skip-svc|-d|--delegate-setprop)( |$)/, " ", t)
+    gsub(/[[:space:]]/, "", t)
+    if (length(t) > 0) print $0
+}' "$R/resetprop.log")
+check "只读探测与恢复只触碰 vendor.usb.config，未写任何其它属性" "" "$A1_RP_BAD"
 
 setup_hal_mtp_tree hal-inconsistent
 mk_hal_on "$R" "$WORK/inconsistent-on.sh"
@@ -1966,7 +2007,7 @@ mk_hal_off "$R" "$WORK/inconsistent-off.sh"
 mk_read "$R" "$WORK/inconsistent-read.sh"
 printf 'handler={\ncurrent_functions=MTP\ncurrent_functions_applied=true\nscreen_locked=false\n}\n' > "$R/custom_dump"
 OUT=$(sh "$WORK/inconsistent-read.sh")
-check "无 device_manager 的孤立 handler 不能令快照通过准入" "0" "$(printf '%s\n' "$OUT" | awk '/^EXT$/{n=NR+4} NR==n{print}')"
+check "无 device_manager 的孤立 handler 不能令快照通过准入" "0" "$(fw_field "$OUT" 1)"
 rm -f "$R/custom_dump"
 printf 'addressed' > "$R/class/udc/fake-udc/state"
 OUT=$(ISO_USB_RESTORE_KIND=mtp sh "$WORK/inconsistent-off.sh" normal 300 2>&1)
@@ -2214,6 +2255,9 @@ echo "" > "$(LUN_DIR "$R" 0)/file"
 OUT=$(PATH="$WORK/noadb_leg_bin:$PATH" sh "$WORK/leg-na-none-off.sh" 2>&1)
 check "Legacy 原 none 基线关闭后链接集合精确还原" "Success|0|0" \
     "$(printf '%s\n' "$OUT" | tail -n1)|$(find "$R/usb_gadget/g1/configs/b.1" -type l | wc -l | tr -d ' ')|$(ls -l "$R/usb_gadget/g1/configs/b.1/" | grep -c 'mass_storage')"
+# gadget_common.sh:306-308：原基线为纯 none（零链接）时必须同步还原 sys.usb.config=none，
+# 否则残留的 mtp 字符串会在下次重连时把链接拉回来。
+check "Legacy 原 none 基线关闭后 sys.usb.config 同步还原为 none" "none" "$(cat "$R/sys_cfg")"
 
 setup_legacy_no_adb leg-na-mtp
 ln -s "../../functions/mtp.gs0" "$R/usb_gadget/g1/configs/b.1/f1"
@@ -2392,7 +2436,7 @@ for target in f000_charge f000_mtp; do
     check "$target 只有 mass_storage.0" yes "$([ "$C/function0" -ef "$G/functions/mass_storage.0" ] && echo yes)"
     mk_read "$R" "$R/read.sh"
     SNAP=$(env PATH="$PB:$WORK/halbin:$PATH" sh "$R/read.sh")
-    check "$target 共享中也回读逻辑功能与调试设置" 'CHARGING|0' "$(printf '%s\n' "$SNAP"|awk '/^EXT$/{n=NR} n&&NR==n+5{f=$0} n&&NR==n+9{print f "|" $0}')"
+    check "$target 共享中也回读逻辑功能与调试设置" 'CHARGING|0' "$(fw_field "$SNAP" 2)|$(fw_field "$SNAP" 6)"
     pure_run off "$target" 1000
     check "$target 有介质不能拆链" "1|$H_ISO" "$RC|$(cat "$L/file")"
     : > "$L/file";echo 0 > "$L/ro";echo 0 > "$L/cdrom"
@@ -2444,6 +2488,1332 @@ pure_run off f000_mtp 900
 check "HAL 回调成功但拓扑未恢复：限时失败不继续 MTP" "1|CHARGING,NONE,RESTORE|900" "$RC|$(actions)|$(( $(cat "$R/vtime") - off_start ))"
 
 unset FAKE_ROOT ISO_UPTIME_FILE
+export PATH="$WORK/test-bin:$PATH"
+
+# =====================================================================
+# A1 阶段补齐（只新增测试，不改生产脚本）。三块：
+#   A1-a Legacy 无 ADB 真 MTP 恢复的硬顺序断言 + 反向变异验证
+#   A1-b Legacy 有 ADB（mtp,adb）基线闭环 + 品牌无关对照
+#   A1-c D04 只读路径写入哨兵（read_gadget_state / probe_silent_prop / pure probe）
+# 替身全部放在独立目录，与 halbin / test-bin / noadb_leg_bin 不共享状态。
+# =====================================================================
+unset FAKE_ROOT FAKE_COMMON_ROOT ISO_UPTIME_FILE ISO_USB_STATE_FILE ISO_USB_LOCK_DIR \
+      ISO_USB_EXPECTED_VIDPID ISO_USB_ORIG_VENDOR ISO_USB_ORIG_PERSIST ISO_USB_ORIG_MTP \
+      ISO_USB_BASE_KIND ISO_USB_RESTORE_KIND ISO_GADGET_APK ISO_PROC_ROOT
+
+# A2：旧的 EXT 块（ext_field）与「第一个 Success 前 7 个尾部字段」（tail_field）随
+# 23+5N 单 Success 协议删除，A1 的 C1 断言已改用文件头的 dev_field / fw_field：
+#   旧 ext_field 1..9  -> dev_field 6 (mtpLinkCount) / 8 (ptpLinkPresent) / 11 (persistSysUsbConfig) /
+#                         fw_field 1 (fwValid) / 2 (fwCurrentFunctions) / 3 (fwCurrentApplied) /
+#                         4 (fwUnlockedMode) / 5 (fwScreenLocked) / 6 (fwAdbEnabled)
+#   旧 tail_field 1..7 -> dev_field 1 (vendorUsbConfig) / 2 (persistVendorUsbConfig) /
+#                         dev_field 3 == "2" 即 halManaged / dev_field 5 (adbShape 取代 adbLinkPresent) /
+#                         dev_field 6 + 7 + 8 (mtpLinkCount/mtpLinkForm/ptpLinkPresent 取代 transferLinkPresent) /
+#                         dev_field 10 (vidPid) / dev_field 9 (otherFunctionPresent)
+
+echo
+echo "=== A1-a：Legacy 无 ADB 真 MTP 恢复硬顺序（解绑 → 等旧 MtpServer 退出 → 解绑态建链 → 绑定 → 唯一 svc） ==="
+
+A1ISO=$(mkbacking a1-mtp.iso)
+A1_LEG_BIN="$WORK/a1-leg-bin"
+mkdir -p "$A1_LEG_BIN"
+# 真实命令绝对路径写进 realpaths，替身用它 exec，避免 PATH 被劫持后递归调用自身。
+A1_REAL_LN=$(command -v ln)
+case "$A1_REAL_LN" in /*) ;; *) A1_REAL_LN=/usr/bin/ln ;; esac
+A1_REAL_RM=$(command -v rm)
+case "$A1_REAL_RM" in /*) ;; *) A1_REAL_RM=/usr/bin/rm ;; esac
+A1_REAL_SHA=$(command -v sha256sum)
+case "$A1_REAL_SHA" in /*) ;; *) A1_REAL_SHA=/usr/bin/sha256sum ;; esac
+A1_REAL_SLEEP=/usr/bin/sleep
+[ -x "$A1_REAL_SLEEP" ] || A1_REAL_SLEEP=/bin/sleep
+printf '%s\n%s\n%s\n' "$A1_REAL_LN" "$A1_REAL_RM" "$A1_REAL_SLEEP" > "$A1_LEG_BIN/realpaths"
+
+# ln/rm：只在参数命中 configs/ 时记录（即被测脚本对 $CONFIG_PATH 的每次建链/删链）。
+cat > "$A1_LEG_BIN/ln" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+case "$*" in
+    *configs/*)
+        U=$(cat "$R/usb_gadget/g1/UDC" 2>/dev/null | tr -d ' \t\r\n')
+        [ -z "$U" ] && U=empty
+        printf 'LN %s udc=%s\n' "$*" "$U" >> "$R/order.log"
+        ;;
+esac
+exec "$(sed -n 1p "$(dirname "$0")/realpaths")" "$@"
+SHIM
+cat > "$A1_LEG_BIN/rm" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+case "$*" in
+    *configs/*) printf 'RMLINK %s\n' "$*" >> "$R/order.log" ;;
+esac
+exec "$(sed -n 2p "$(dirname "$0")/realpaths")" "$@"
+SHIM
+# ps：UDC 非空 -> 旧 MtpServer 还活着（2 个线程）；UDC 已空 -> 前 2 次仍报 1 个，第 3 次起 0 个。
+cat > "$A1_LEG_BIN/ps" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+N=$(cat "$R/ps_polls" 2>/dev/null || echo 0)
+N=$((N + 1))
+printf '%s' "$N" > "$R/ps_polls"
+UDCV=$(cat "$R/usb_gadget/g1/UDC" 2>/dev/null | tr -d ' \t\r\n')
+if [ -n "$UDCV" ]; then
+    CNT=2
+else
+    if [ "$N" -le 2 ]; then CNT=1; else CNT=0; fi
+fi
+printf 'PS %s\n' "$CNT" >> "$R/order.log"
+i=0
+while [ "$i" -lt "$CNT" ]; do echo MtpServer; i=$((i + 1)); done
+exit 0
+SHIM
+# sleep：瞬时返回；只有 hal_svc_usb 在等后台 svc 标记文件时才让出极短真实时间。
+cat > "$A1_LEG_BIN/sleep" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+if [ -d "$R/tmp" ] && ls "$R"/tmp/.isodroid_svc_*.sh >/dev/null 2>&1; then
+    S=$(sed -n 3p "$(dirname "$0")/realpaths")
+    [ -x "$S" ] && "$S" 0.02
+fi
+exit 0
+SHIM
+# svc：UsbDeviceManager/UsbHandlerLegacy 替身。Framework 侧自己的重建走 realpaths 里的真实
+# rm/ln，不写 order.log —— order.log 只记被测脚本自己做的拓扑动作。
+cat > "$A1_LEG_BIN/svc" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+[ "$1" = "usb" ] || exit 0
+G="$R/usb_gadget/g1"; CFG="$G/configs/b.1"
+RLN=$(sed -n 1p "$(dirname "$0")/realpaths")
+RRM=$(sed -n 2p "$(dirname "$0")/realpaths")
+printf 'SVC %s\n' "${3:-}" >> "$R/order.log"
+N=$(cat "$R/svc_count" 2>/dev/null || echo 0)
+printf '%s' "$((N + 1))" > "$R/svc_count"
+HAS_ADB=$(cat "$R/base_has_adb" 2>/dev/null || echo 0)
+CUR=$(cat "$R/sys_cfg" 2>/dev/null)
+FW_OLD=$(cat "$R/fw_fn" 2>/dev/null)
+case "${3:-}" in
+    mtp) NEW_FW="MTP" ;;
+    ptp) NEW_FW="PTP" ;;
+    *)   NEW_FW="" ;;
+esac
+if [ "$HAS_ADB" = "1" ]; then
+    case "$NEW_FW" in
+        MTP) TGT="mtp,adb" ;;
+        PTP) TGT="ptp,adb" ;;
+        *)   TGT="adb" ;;
+    esac
+else
+    case "$NEW_FW" in
+        PTP) TGT="ptp" ;;
+        *)   TGT="mtp" ;;
+    esac
+fi
+if [ -n "$NEW_FW" ]; then printf '%s\n' "$NEW_FW" > "$R/fw_fn"; else : > "$R/fw_fn"; fi
+printf 'true' > "$R/fw_applied"
+if [ "$CUR" = "$TGT" ]; then
+    if [ -z "$FW_OLD" ] && [ -z "$NEW_FW" ]; then exit 0; fi
+    if [ -n "$FW_OLD" ] && [ -n "$NEW_FW" ]; then exit 0; fi
+fi
+for l in "$CFG"/*; do [ -L "$l" ] && "$RRM" -f "$l"; done
+if [ "$HAS_ADB" = "1" ]; then
+    case "$NEW_FW" in
+        MTP)
+            "$RLN" -s "../../functions/mtp.gs0" "$CFG/f1" 2>/dev/null
+            "$RLN" -s "../../functions/ffs.adb" "$CFG/f2" 2>/dev/null
+            printf '0xff48' > "$G/idProduct" ;;
+        PTP)
+            "$RLN" -s "../../functions/ptp.gs1" "$CFG/f1" 2>/dev/null
+            "$RLN" -s "../../functions/ffs.adb" "$CFG/f2" 2>/dev/null
+            printf '0xff18' > "$G/idProduct" ;;
+        *)
+            "$RLN" -s "../../functions/ffs.adb" "$CFG/f1" 2>/dev/null
+            printf '0x4e11' > "$G/idProduct" ;;
+    esac
+else
+    case "$NEW_FW" in
+        PTP)
+            "$RLN" -s "../../functions/ptp.gs1" "$CFG/f1" 2>/dev/null
+            printf '0xff60' > "$G/idProduct" ;;
+        *)
+            "$RLN" -s "../../functions/mtp.gs0" "$CFG/f1" 2>/dev/null
+            printf '0xff40' > "$G/idProduct" ;;
+    esac
+fi
+printf '0x2717' > "$G/idVendor"
+printf '%s' "$TGT" > "$R/sys_cfg"
+printf '%s' "$TGT" > "$R/prop_sys.usb.state"
+printf '1' > "$R/prop_sys.usb.ffs.ready"
+printf 'fake-udc' > "$G/UDC"
+printf 'configured' > "$R/class/udc/fake-udc/state"
+exit 0
+SHIM
+# dumpsys：只读，输出完整 handler 块；写 read_marks.log 便于断言"确实读过"。
+cat > "$A1_LEG_BIN/dumpsys" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+[ "$1" = "usb" ] || { echo "USB MANAGER STATE (dumpsys usb):"; exit 0; }
+printf 'dumpsys\n' >> "$R/read_marks.log"
+CUR=$(cat "$R/fw_fn" 2>/dev/null | tr -d '\n')
+APP=$(cat "$R/fw_applied" 2>/dev/null || echo true)
+SL=$(cat "$R/fw_locked" 2>/dev/null || echo false)
+printf 'USB MANAGER STATE (dumpsys usb):\n{\n  device_manager={\n    handler={\n'
+[ -n "$CUR" ] && printf '      current_functions=%s\n' "$CUR"
+printf '      current_functions_applied=%s\n' "$APP"
+printf '      screen_locked=%s\n' "$SL"
+printf '    }\n  }\n}\n'
+exit 0
+SHIM
+cat > "$A1_LEG_BIN/settings" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+if [ "$1" = "get" ] && [ "$3" = "adb_enabled" ]; then
+    cat "$R/adb_enabled" 2>/dev/null || echo 0
+    exit 0
+fi
+exit 0
+SHIM
+cat > "$A1_LEG_BIN/setprop" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+printf 'setprop %s=%s\n' "$1" "$2" >> "$R/setprop_calls.log"
+if [ "$1" = "sys.usb.config" ]; then
+    printf '%s' "$2" > "$R/sys_cfg"
+    printf '%s' "$2" > "$R/prop_sys.usb.state"
+fi
+exit 0
+SHIM
+cat > "$A1_LEG_BIN/setsid" <<'SHIM'
+#!/bin/sh
+exec "$@"
+SHIM
+cat > "$A1_LEG_BIN/timeout" <<'SHIM'
+#!/bin/sh
+shift
+exec "$@"
+SHIM
+chmod +x "$A1_LEG_BIN/"*
+
+# 记录函数包装：在拼接脚本里覆盖 bind_gadget，先写 BIND 再做真实绑定（生产脚本未改）。
+cat > "$WORK/a1-bind-wrapper.sh" <<'WRAP'
+# --- 测试专用包装（只在测试拼接脚本里生效）---
+bind_gadget() {
+    if [ -z "$UDC_NAME" ]; then
+        echo "Error: No UDC controller found"
+        return 1
+    fi
+    printf 'BIND\n' >> "$FAKE_ROOT/order.log"
+    echo "$UDC_NAME" > "$UDC_FILE" 2>/dev/null || true
+    if gadget_is_bound; then
+        return 0
+    fi
+    echo "Error: Cannot bind UDC $UDC_NAME (controller busy)"
+    return 1
+}
+WRAP
+
+# 带包装的关闭脚本：common -> 包装 -> turn_off（与 mk_off 同样的 ROOT_SUBST 替换）。
+mk_off_order() {  # $1=假树根 $2=输出脚本
+    { ROOT_SUBST "$1" < "$SRC_DIR/gadget_common.sh"
+      cat "$WORK/a1-bind-wrapper.sh"
+      ROOT_SUBST "$1" < "$SRC_DIR/turn_off_gadget.sh"; } > "$2"
+}
+
+# 恢复阶段硬顺序检查器。返回 0 表示 order.log 满足全部不变量；非 0 时 A1_ORDER_REASON 给出原因。
+# 不变量：
+#   1) 至少有 1 次 ps 轮询，且记录到非零 MtpServer；
+#   2) 最后一个非零 MtpServer 轮询早于第一个 BIND（等旧线程退出后才抢绑）；
+#   3) 每次建链 LN 都发生在 UDC 为空（解绑态）；
+#   4) 恰好 1 次 SVC，且全部 LN 都在该 SVC 之前；
+#   5) 该 SVC 之后不再出现任何 LN / RMLINK / BIND / SVC。
+a1_order_check() {
+    local LOGF="$1" L N=0 FIRST_BIND=0 LAST_NZ_PS=0 PS_COUNT=0
+    local LN_TOTAL=0 LN_BOUND=0 SVC_COUNT=0 SVC_LINE=0 LAST_LN=0 POST=0
+    A1_ORDER_REASON=""
+    [ -f "$LOGF" ] || { A1_ORDER_REASON="order.log 缺失"; return 1; }
+    while IFS= read -r L; do
+        N=$((N + 1))
+        case "$L" in
+            BIND) [ "$FIRST_BIND" -eq 0 ] && FIRST_BIND=$N ;;
+            PS\ *)
+                PS_COUNT=$((PS_COUNT + 1))
+                case "$L" in
+                    'PS 0') ;;
+                    *) LAST_NZ_PS=$N ;;
+                esac
+                ;;
+            LN\ *)
+                LN_TOTAL=$((LN_TOTAL + 1))
+                LAST_LN=$N
+                case "$L" in
+                    *"udc=empty") LN_BOUND=$((LN_BOUND + 1)) ;;
+                esac
+                ;;
+            SVC\ *)
+                SVC_COUNT=$((SVC_COUNT + 1))
+                SVC_LINE=$N
+                ;;
+        esac
+    done < "$LOGF"
+    N=0
+    while IFS= read -r L; do
+        N=$((N + 1))
+        [ "$N" -gt "$SVC_LINE" ] || continue
+        case "$L" in
+            LN\ *|RMLINK\ *|BIND*|SVC\ *) POST=$((POST + 1)) ;;
+        esac
+    done < "$LOGF"
+    [ "$PS_COUNT" -gt 0 ] || { A1_ORDER_REASON="没有任何 ps 轮询"; return 1; }
+    [ "$LAST_NZ_PS" -gt 0 ] || { A1_ORDER_REASON="从未记录到非零 MtpServer"; return 1; }
+    [ "$FIRST_BIND" -gt 0 ] || { A1_ORDER_REASON="没有记录到 BIND"; return 1; }
+    [ "$LAST_NZ_PS" -lt "$FIRST_BIND" ] || { A1_ORDER_REASON="最后一个非零 MtpServer(第 $LAST_NZ_PS 行) 不早于首个 BIND(第 $FIRST_BIND 行)"; return 1; }
+    [ "$LN_TOTAL" -gt 0 ] || { A1_ORDER_REASON="没有记录到建链"; return 1; }
+    [ "$LN_BOUND" -eq "$LN_TOTAL" ] || { A1_ORDER_REASON="$((LN_TOTAL - LN_BOUND)) 次建链发生在 UDC 仍绑定态"; return 1; }
+    [ "$SVC_COUNT" -eq 1 ] || { A1_ORDER_REASON="svc 调用 $SVC_COUNT 次，应为 1 次"; return 1; }
+    [ "$LAST_LN" -lt "$SVC_LINE" ] || { A1_ORDER_REASON="建链(第 $LAST_LN 行) 不在唯一 svc(第 $SVC_LINE 行) 之前"; return 1; }
+    [ "$POST" -eq 0 ] || { A1_ORDER_REASON="唯一 svc 之后仍有 $POST 个拓扑动作"; return 1; }
+    return 0
+}
+
+a1_slot_kind() {
+    case "$1" in
+        *'/functions/ffs.adb') echo adb ;;
+        *'/functions/mtp.gs0') echo mtp.gs0 ;;
+        *'/functions/ptp.gs1') echo ptp.gs1 ;;
+        *'/functions/mass_storage.0') echo mass_storage.0 ;;
+        '') echo none ;;
+        *) echo "other:$1" ;;
+    esac
+}
+
+# 干净的 Legacy 无 ADB 真 MTP 基线假树（不复用 leg-na-root 软链，避免状态串台）。
+a1_setup_leg_mtp() {
+    R="$WORK/$1"
+    make_tree "$R" no
+    export FAKE_ROOT="$R" FAKE_COMMON_ROOT="$R"
+    mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" \
+             "$R/usb_gadget/g1/functions/mtp.gs0" \
+             "$R/usb_gadget/g1/functions/ptp.gs1"
+    ln -s "../../functions/mtp.gs0" "$R/usb_gadget/g1/configs/b.1/f1"
+    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+    printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+    printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+    printf 'configured' > "$R/class/udc/fake-udc/state"
+    printf 'mtp' > "$R/sys_cfg"
+    printf 'mtp' > "$R/prop_sys.usb.state"
+    printf '1' > "$R/prop_sys.usb.ffs.ready"
+    printf '1' > "$R/prop_sys.usb.configfs"
+    printf '0' > "$R/adb_enabled"
+    printf '0' > "$R/base_has_adb"
+    printf 'MTP\n' > "$R/fw_fn"
+    printf 'true' > "$R/fw_applied"
+    printf 'false' > "$R/fw_locked"
+    printf '0' > "$R/ps_polls"
+    : > "$R/order.log"
+    : > "$R/read_marks.log"
+    : > "$R/svc_count"
+    : > "$R/actions"
+    mk_on "$R" "$WORK/$1-on.sh"
+    mk_off_order "$R" "$WORK/$1-off.sh"
+}
+
+a1_setup_leg_mtp a1-leg-mtp-order
+OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$WORK/a1-leg-mtp-order-on.sh" 1 "" "" "" 1 "$(tuple "$A1ISO" a1.iso 1 1)" 2>&1)
+check "A1-a 无 ADB 真 MTP 基线（sys.usb.config=mtp）开启 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+A1_SNAP="$R/tmp/.isodroid_usb_state_g1"
+check "A1-a 开启快照记录真实基线：SYSCFG=mtp/BASELINKS=mtp.gs0/VMODE=mtp/VID-PID" "mtp|mtp.gs0|mtp|0x2717|0xff40" \
+    "$(grep -m1 '^SYSCFG' "$A1_SNAP" | cut -f2)|$(grep -m1 '^BASELINKS' "$A1_SNAP" | cut -f2)|$(grep -m1 '^VMODE' "$A1_SNAP" | cut -f2)|$(grep -m1 '^VID' "$A1_SNAP" | cut -f2)|$(grep -m1 '^PID' "$A1_SNAP" | cut -f2)"
+check "A1-a 开启后槽位 f1=ffs.adb / f2=mass_storage.0 且共享身份 05C6:9015" "adb|mass_storage.0|0x05C6:0x9015" \
+    "$(a1_slot_kind "$(readlink "$R/usb_gadget/g1/configs/b.1/f1" 2>/dev/null)")|$(a1_slot_kind "$(readlink "$R/usb_gadget/g1/configs/b.1/f2" 2>/dev/null)")|$(cat "$R/usb_gadget/g1/idVendor"):$(cat "$R/usb_gadget/g1/idProduct")"
+
+# 弹空介质后再跑关闭；order.log 只保留恢复阶段。
+echo "" > "$(LUN_DIR "$R" 0)/file"
+: > "$R/order.log"
+printf '0' > "$R/ps_polls"
+: > "$R/svc_count"
+: > "$R/read_marks.log"
+OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$WORK/a1-leg-mtp-order-off.sh" 2>&1)
+check "A1-a 无 ADB 真 MTP 基线关闭 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+echo "  A1-a 恢复阶段事件序列: $(awk '{print $1}' "$R/order.log" | tr '\n' ',')"
+
+A1_ORDER_EVENTS=$(awk '{print $1}' "$R/order.log" | tr '\n' ',')
+A1_ORDER_ACCEPT=no
+if a1_order_check "$R/order.log"; then A1_ORDER_ACCEPT=yes; fi
+check "A1-a 顺序检查器接受真实恢复日志（全部不变量成立）" "yes" "$A1_ORDER_ACCEPT"
+A1_FIRST_BIND=$(grep -n '^BIND$' "$R/order.log" | head -n1 | cut -d: -f1)
+A1_LAST_NZ_PS=$(grep -n '^PS [1-9]' "$R/order.log" | tail -n1 | cut -d: -f1)
+A1_SVC_COUNT=$(grep -c '^SVC ' "$R/order.log" || true)
+A1_SVC_LINE=$(grep -n '^SVC ' "$R/order.log" | tail -n1 | cut -d: -f1)
+A1_LN_COUNT=$(grep -c '^LN ' "$R/order.log" || true)
+A1_LN_BOUND=$(grep -c '^LN .*udc=empty' "$R/order.log" || true)
+A1_LN_LAST=$(grep -n '^LN ' "$R/order.log" | tail -n1 | cut -d: -f1)
+A1_POST=$(awk -v s="$A1_SVC_LINE" 'NR>s && /^(LN|RMLINK|BIND|SVC)/ {n++} END{print n+0}' "$R/order.log")
+check "A1-a 不变量1：至少一次 ps 轮询记录到非零 MtpServer，且最后一次非零早于首个 BIND" "yes|before" \
+    "$([ -n "$A1_LAST_NZ_PS" ] && [ -n "$A1_FIRST_BIND" ] && echo yes || echo no)|$([ -n "$A1_LAST_NZ_PS" ] && [ -n "$A1_FIRST_BIND" ] && [ "$A1_LAST_NZ_PS" -lt "$A1_FIRST_BIND" ] && echo before || echo "after($A1_LAST_NZ_PS/$A1_FIRST_BIND)")"
+check "A1-a 不变量2：每次建链都在 UDC 解绑态（udc=empty）" "$A1_LN_COUNT/$A1_LN_COUNT" "$A1_LN_COUNT/$A1_LN_BOUND"
+check "A1-a 不变量3：全部建链都在唯一 svc 之前" "before" "$([ -n "$A1_LN_LAST" ] && [ -n "$A1_SVC_LINE" ] && [ "$A1_LN_LAST" -lt "$A1_SVC_LINE" ] && echo before || echo "after($A1_LN_LAST/$A1_SVC_LINE)")"
+check "A1-a 不变量4：恢复阶段恰好 1 次 svc 且参数为 mtp" "1|SVC mtp" "$A1_SVC_COUNT|$(grep '^SVC ' "$R/order.log" | head -n1)"
+check "A1-a 不变量5：唯一 svc 之后没有任何 LN/RMLINK/BIND/SVC" "0" "$A1_POST"
+check "A1-a 关闭后精确还原 mtp.gs0 链接、0xff40 PID、0x2717 VID 且无 mass_storage 残留" "mtp.gs0|none|0x2717|0xff40" \
+    "$(a1_slot_kind "$(readlink "$R/usb_gadget/g1/configs/b.1/f1" 2>/dev/null)")|$(a1_slot_kind "$(readlink "$R/usb_gadget/g1/configs/b.1/f2" 2>/dev/null)")|$(cat "$R/usb_gadget/g1/idVendor")|$(cat "$R/usb_gadget/g1/idProduct")"
+# 替身自检：ps 替身确实随 UDC 状态变化（已绑定态报 2 个 MtpServer 线程），等待循环才可能真正收敛。
+A1_PS_BOUND=$(env FAKE_ROOT="$R" PATH="$A1_LEG_BIN:$PATH" ps -T -A -o COMM 2>/dev/null | grep -c '^MtpServer$' || true)
+check "A1-a ps 替身自检：UDC 已绑定时报 2 个 MtpServer 线程" "2" "$A1_PS_BOUND"
+
+# ---- 反向验证：在唯一 svc 之后多插一次解绑重绑 + 建链，检查器必须判红 ----
+a1_setup_leg_mtp a1-leg-mtp-mut
+A1_MUT="$WORK/a1-leg-mtp-mut-off-mut.sh"
+while IFS= read -r A1_LINE; do
+    printf '%s\n' "$A1_LINE"
+    case "$A1_LINE" in
+        *'legacy_no_adb_svc_once "$SVC_ARG"'*)
+            printf '%s\n' '                clear_managed_ms_links; echo "" > "$UDC_FILE"; sleep 0.2; ln -s "$G_DIR/functions/mtp.gs0" "$CONFIG_PATH/f1" 2>/dev/null; bind_gadget >/dev/null 2>&1'
+            ;;
+    esac
+done < "$WORK/a1-leg-mtp-mut-off.sh" > "$A1_MUT"
+check "A1-a 反向变异副本确实注入了 svc 之后的额外拓扑动作" "1" \
+    "$(grep -c 'clear_managed_ms_links; echo "" > "$UDC_FILE"' "$A1_MUT" || true)"
+OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$WORK/a1-leg-mtp-mut-on.sh" 1 "" "" "" 1 "$(tuple "$A1ISO" a1.iso 1 1)" 2>&1)
+echo "" > "$(LUN_DIR "$R" 0)/file"
+: > "$R/order.log"
+printf '0' > "$R/ps_polls"
+: > "$R/svc_count"
+OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$A1_MUT" 2>&1)
+A1_MUT_LAST=$(printf '%s\n' "$OUT" | tail -n1)
+A1_MUT_REJECT=no
+if a1_order_check "$R/order.log"; then A1_MUT_REJECT=no; else A1_MUT_REJECT=yes; fi
+check "A1-a 反向变异：注入 svc 后多余解绑建链，顺序检查器返回失败（抓到红灯）" "yes" "$A1_MUT_REJECT"
+echo "  A1-a 变异用例事件序列: $(awk '{print $1}' "$R/order.log" | tr '\n' ',')；脚本末行: $A1_MUT_LAST；检查器拒绝原因: $A1_ORDER_REASON"
+if [ "${A1_ORDER_EVENTS:-}" = "" ]; then echo "  (无恢复事件)"; fi
+
+# ---- 充电目标分叉反例：无 ADB 充电基线（VMODE=charging）关闭时不走 ps/svc 那条路 ----
+echo
+echo "=== A1-a2：无 ADB 充电目标（VMODE=charging）关闭分支：不轮询 MtpServer、不发 svc ==="
+a1_setup_leg_mtp a1-leg-chg-branch
+printf '' > "$R/fw_fn"                 # 开启前 Framework 目标就是 charging（充电基线）
+OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$WORK/a1-leg-chg-branch-on.sh" 1 "" "" "" 1 "$(tuple "$A1ISO" a1.iso 1 1)" 2>&1)
+check "A1-a2 无 ADB 充电基线开启 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "A1-a2 充电基线快照 VMODE=charging / SYSCFG=mtp / BASELINKS=mtp.gs0" "charging|mtp|mtp.gs0" \
+    "$(grep -m1 '^VMODE' "$R/tmp/.isodroid_usb_state_g1" | cut -f2)|$(grep -m1 '^SYSCFG' "$R/tmp/.isodroid_usb_state_g1" | cut -f2)|$(grep -m1 '^BASELINKS' "$R/tmp/.isodroid_usb_state_g1" | cut -f2)"
+echo "" > "$(LUN_DIR "$R" 0)/file"
+: > "$R/order.log"
+printf '0' > "$R/ps_polls"
+: > "$R/svc_count"
+: > "$R/read_marks.log"
+OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$WORK/a1-leg-chg-branch-off.sh" 2>&1)
+check "A1-a2 无 ADB 充电基线关闭 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+echo "  A1-a2 充电分支事件序列: $(awk '{print $1}' "$R/order.log" | tr '\n' ',')"
+check "A1-a2 充电分支不轮询 ps、不发 svc（与真 MTP 分支彻底分开）" "0|0" \
+    "$(grep -c '^PS ' "$R/order.log" || true)|$(grep -c '^SVC ' "$R/order.log" || true)"
+A1_CHG_LN=$(grep -n '^LN ' "$R/order.log" | head -n1 | cut -d: -f1)
+A1_CHG_BIND=$(grep -n '^BIND$' "$R/order.log" | head -n1 | cut -d: -f1)
+check "A1-a2 充电分支仍在解绑态建链并绑回 UDC（LN 早于 BIND，且只绑 1 次）" "before|1" \
+    "$([ -n "$A1_CHG_LN" ] && [ -n "$A1_CHG_BIND" ] && [ "$A1_CHG_LN" -lt "$A1_CHG_BIND" ] && echo before || echo "after($A1_CHG_LN/$A1_CHG_BIND)")|$(grep -c '^BIND$' "$R/order.log" || true)"
+check "A1-a2 充电分支关闭后精确还原 mtp.gs0 链接与 0x2717:0xff40" "mtp.gs0|0x2717|0xff40" \
+    "$(a1_slot_kind "$(readlink "$R/usb_gadget/g1/configs/b.1/f1" 2>/dev/null)")|$(cat "$R/usb_gadget/g1/idVendor")|$(cat "$R/usb_gadget/g1/idProduct")"
+A1_CHG_REJECT=no
+if a1_order_check "$R/order.log"; then A1_CHG_REJECT=no; else A1_CHG_REJECT=yes; fi
+check "A1-a2 顺序检查器对充电分支日志返回失败（该分支本就不该出现 ps/svc）" "yes" "$A1_CHG_REJECT"
+
+echo
+echo "=== A1-b：Legacy 有 ADB 基线（mtp,adb）开启/关闭闭环 + 品牌无关对照 ==="
+
+a1_setup_leg_adb() {   # $1=用例名 $2=ro.product.brand $3=ro.product.device
+    R="$WORK/$1"
+    make_tree "$R" no
+    export FAKE_ROOT="$R" FAKE_COMMON_ROOT="$R"
+    mkdir -p "$R/usb_gadget/g1/functions/ffs.adb" \
+             "$R/usb_gadget/g1/functions/mtp.gs0" \
+             "$R/usb_gadget/g1/functions/ptp.gs1"
+    ln -s "../../functions/mtp.gs0" "$R/usb_gadget/g1/configs/b.1/f1"
+    ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/f2"
+    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+    printf '0xff48' > "$R/usb_gadget/g1/idProduct"
+    printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+    printf 'configured' > "$R/class/udc/fake-udc/state"
+    printf 'mtp,adb' > "$R/sys_cfg"
+    printf 'mtp,adb' > "$R/prop_sys.usb.state"
+    printf '1' > "$R/prop_sys.usb.ffs.ready"
+    printf '1' > "$R/prop_sys.usb.configfs"
+    printf '1' > "$R/adb_enabled"
+    printf '1' > "$R/base_has_adb"
+    printf 'MTP\n' > "$R/fw_fn"
+    printf 'true' > "$R/fw_applied"
+    printf 'false' > "$R/fw_locked"
+    printf '%s' "$2" > "$R/prop_ro.product.brand"
+    printf '%s' "$3" > "$R/prop_ro.product.device"
+    printf 'SN-%s' "$3" > "$R/prop_ro.serialno"
+    printf '0' > "$R/ps_polls"
+    : > "$R/order.log"
+    : > "$R/read_marks.log"
+    : > "$R/svc_count"
+    : > "$R/setprop_calls.log"
+    : > "$R/actions"
+    mk_on "$R" "$WORK/$1-on.sh"
+    mk_off_order "$R" "$WORK/$1-off.sh"
+}
+
+a1_leg_adb_run() {   # $1=用例名；结果落在 A1_ON_* / A1_OFF_* / A1_SIG
+    R="$WORK/$1"
+    A1_ON_OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$WORK/$1-on.sh" 1 "" "" "" 1 "$(tuple "$A1ISO" a1.iso 1 1)" 2>&1)
+    A1_ON_LAST=$(printf '%s\n' "$A1_ON_OUT" | tail -n1)
+    A1_ON_F1=$(a1_slot_kind "$(readlink "$R/usb_gadget/g1/configs/b.1/f1" 2>/dev/null)")
+    A1_ON_F2=$(a1_slot_kind "$(readlink "$R/usb_gadget/g1/configs/b.1/f2" 2>/dev/null)")
+    A1_ON_VID=$(cat "$R/usb_gadget/g1/idVendor" 2>/dev/null)
+    A1_ON_PID=$(cat "$R/usb_gadget/g1/idProduct" 2>/dev/null)
+    echo "" > "$(LUN_DIR "$R" 0)/file"
+    A1_OFF_OUT=$(PATH="$A1_LEG_BIN:$WORK/test-bin:$PATH" sh "$WORK/$1-off.sh" 2>&1)
+    A1_OFF_LAST=$(printf '%s\n' "$A1_OFF_OUT" | tail -n1)
+    A1_OFF_F1_RAW=$(readlink "$R/usb_gadget/g1/configs/b.1/f1" 2>/dev/null)
+    A1_OFF_F2_RAW=$(readlink "$R/usb_gadget/g1/configs/b.1/f2" 2>/dev/null)
+    A1_OFF_F1=$(a1_slot_kind "$A1_OFF_F1_RAW")
+    A1_OFF_F2=$(a1_slot_kind "$A1_OFF_F2_RAW")
+    A1_OFF_VID=$(cat "$R/usb_gadget/g1/idVendor" 2>/dev/null)
+    A1_OFF_PID=$(cat "$R/usb_gadget/g1/idProduct" 2>/dev/null)
+    A1_OFF_CFG=$(cat "$R/sys_cfg" 2>/dev/null)
+    A1_SIG="$A1_ON_LAST|$A1_ON_F1|$A1_ON_F2|$A1_ON_VID:$A1_ON_PID|$A1_OFF_LAST|$A1_OFF_F1|$A1_OFF_F2|$A1_OFF_VID:$A1_OFF_PID|$A1_OFF_CFG"
+}
+
+a1_setup_leg_adb a1-leg-adb-x Xiaomi cas
+a1_leg_adb_run a1-leg-adb-x
+A1_SIG_X="$A1_SIG"
+check "A1-b Legacy mtp,adb 基线开启 Success" "Success" "$A1_ON_LAST"
+check "A1-b 开启对齐 charging 后 f1 指向 ffs.adb、f2 指向 mass_storage.0（槽位顺序）" "adb|mass_storage.0" "$A1_ON_F1|$A1_ON_F2"
+check "A1-b 开启后共享身份为 05C6:9015" "0x05C6:0x9015" "$A1_ON_VID:$A1_ON_PID"
+check "A1-b Legacy mtp,adb 基线关闭 Success" "Success" "$A1_OFF_LAST"
+check "A1-b 关闭后槽位恢复 f1=mtp.gs0 / f2=ffs.adb、VID/PID 与 sys.usb.config 还原" "mtp.gs0|adb|0x2717:0xff48|mtp,adb" \
+    "$A1_OFF_F1|$A1_OFF_F2|$A1_OFF_VID:$A1_OFF_PID|$A1_OFF_CFG"
+check "A1-b 关闭后 f1/f2 链接目标指向 functions/mtp.gs0 与 functions/ffs.adb 且可解析" "yes|yes|yes|yes" \
+    "$(case "$A1_OFF_F1_RAW" in */functions/mtp.gs0) echo yes ;; *) echo "$A1_OFF_F1_RAW" ;; esac)|$(case "$A1_OFF_F2_RAW" in */functions/ffs.adb) echo yes ;; *) echo "$A1_OFF_F2_RAW" ;; esac)|$([ -d "$R/usb_gadget/g1/configs/b.1/f1" ] && echo yes || echo no)|$([ -d "$R/usb_gadget/g1/configs/b.1/f2" ] && echo yes || echo no)"
+
+a1_setup_leg_adb a1-leg-adb-y OtherBrand mystery
+a1_leg_adb_run a1-leg-adb-y
+A1_SIG_Y="$A1_SIG"
+check "A1-b 两个对照基线确实用了不同 brand/device（对照非空洞）" "Xiaomi|cas|OtherBrand|mystery" \
+    "$(cat "$WORK/a1-leg-adb-x/prop_ro.product.brand")|$(cat "$WORK/a1-leg-adb-x/prop_ro.product.device")|$(cat "$WORK/a1-leg-adb-y/prop_ro.product.brand")|$(cat "$WORK/a1-leg-adb-y/prop_ro.product.device")"
+check "A1-b 品牌/代号不同时开启与关闭结果完全一致（Success/槽位/VID-PID/链接目标/sys.usb.config）" "$A1_SIG_X" "$A1_SIG_Y"
+
+echo
+echo "=== A1-c：D04 只读路径写入哨兵（禁止 setprop/resetprop 写/svc/modprobe/insmod/mount/umount） ==="
+
+A1_SENT="$WORK/a1-sentinel-bin"
+mkdir -p "$A1_SENT"
+# 哨兵 PATH：只允许哨兵目录 + 系统只读工具（不含 test-bin / halbin，避免写替身被误用）。
+A1_SENT_PATH="$A1_SENT:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+a1_sent_forbid() {
+    cat > "$A1_SENT/$1" <<'SHIM'
+#!/bin/sh
+printf 'FORBIDDEN %s %s\n' "$(basename "$0")" "$*" >> "$FAKE_ROOT/forbidden_calls.log"
+exit 1
+SHIM
+    chmod +x "$A1_SENT/$1"
+}
+a1_sent_forbid modprobe
+a1_sent_forbid insmod
+a1_sent_forbid mount
+a1_sent_forbid umount
+a1_sent_forbid svc
+a1_sent_forbid setprop
+
+# resetprop：只放行「唯一参数为 --help」的探测；任何带属性名/值的调用都记禁止并返回非 0。
+cat > "$A1_SENT/resetprop" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+if [ "$#" -eq 1 ] && [ "$1" = "--help" ]; then
+    printf 'resetprop --help\n' >> "$R/read_marks.log"
+    if [ -f "$R/rp_no_skip" ]; then
+        echo "Usage: resetprop [options] <name> [value]"
+    else
+        echo "Usage: resetprop --skip-svc [options] <name> [value]"
+    fi
+    exit 0
+fi
+printf 'FORBIDDEN resetprop %s\n' "$*" >> "$R/forbidden_calls.log"
+exit 1
+SHIM
+# timeout：只透传（丢弃时长参数），不依赖宿主是否装了 coreutils timeout。
+cat > "$A1_SENT/timeout" <<'SHIM'
+#!/bin/sh
+shift
+exec "$@"
+SHIM
+cat > "$A1_SENT/sleep" <<'SHIM'
+#!/bin/sh
+exit 0
+SHIM
+cat > "$A1_SENT/setsid" <<'SHIM'
+#!/bin/sh
+exec "$@"
+SHIM
+cat > "$A1_SENT/getprop" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+if [ "$1" = "sys.usb.config" ] && [ -f "$R/sys_cfg" ]; then cat "$R/sys_cfg"; exit 0; fi
+[ -f "$R/prop_$1" ] && { cat "$R/prop_$1"; exit 0; }
+exit 0
+SHIM
+# 只读 dumpsys：输出完整 device_manager={ handler={ ... } }，并留读标记。
+cat > "$A1_SENT/dumpsys" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+printf 'dumpsys\n' >> "$R/read_marks.log"
+[ "$1" = "usb" ] || { echo "USB MANAGER STATE (dumpsys usb):"; exit 0; }
+CUR=$(cat "$R/fw_fn" 2>/dev/null | tr -d '\n')
+APP=$(cat "$R/fw_applied" 2>/dev/null || echo true)
+SL=$(cat "$R/fw_locked" 2>/dev/null || echo false)
+printf 'USB MANAGER STATE (dumpsys usb):\n{\n  device_manager={\n    handler={\n'
+[ -n "$CUR" ] && printf '      current_functions=%s\n' "$CUR"
+printf '      current_functions_applied=%s\n' "$APP"
+printf '      screen_locked=%s\n' "$SL"
+printf '    }\n  }\n}\n'
+exit 0
+SHIM
+cat > "$A1_SENT/settings" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+if [ "$1" = "get" ] && [ "$3" = "adb_enabled" ]; then
+    cat "$R/adb_enabled" 2>/dev/null || echo 0
+    exit 0
+fi
+exit 0
+SHIM
+# F000 client 替身：只读 get；其余动作（none/restore）在只读用例里属越权写入。
+cat > "$A1_SENT/app_process" <<'SHIM'
+#!/bin/sh
+R="$FAKE_ROOT"
+printf 'app_process %s\n' "${3:-}" >> "$R/read_marks.log"
+if [ "${3:-}" = "get" ]; then echo "4:2"; exit 0; fi
+printf 'FORBIDDEN app_process %s\n' "${3:-}" >> "$R/forbidden_calls.log"
+exit 1
+SHIM
+cat > "$A1_SENT/sha256sum" <<'SHIM'
+#!/bin/sh
+echo "5bbbe759f98daddd6f98bd6f13a89180d77009e0b73b4ad5a9e2798c0c6bd743  ${1:-}"
+SHIM
+chmod +x "$A1_SENT/"*
+
+# 哨兵自检：直接打替身必须留下禁止记录并返回非 0，--help 探测必须放行，证明哨兵不是摆设。
+A1_SELFROOT="$WORK/a1-sent-selfroot"
+mkdir -p "$A1_SELFROOT"
+: > "$A1_SELFROOT/forbidden_calls.log"
+: > "$A1_SELFROOT/read_marks.log"
+env FAKE_ROOT="$A1_SELFROOT" PATH="$A1_SENT_PATH" setprop sys.usb.config adb >/dev/null 2>&1; A1_SELF1=$?
+env FAKE_ROOT="$A1_SELFROOT" PATH="$A1_SENT_PATH" svc usb setFunctions mtp >/dev/null 2>&1; A1_SELF2=$?
+env FAKE_ROOT="$A1_SELFROOT" PATH="$A1_SENT_PATH" resetprop -n vendor.usb.config adb >/dev/null 2>&1; A1_SELF3=$?
+env FAKE_ROOT="$A1_SELFROOT" PATH="$A1_SENT_PATH" mount -t configfs configfs /sys/kernel/config >/dev/null 2>&1; A1_SELF4=$?
+env FAKE_ROOT="$A1_SELFROOT" PATH="$A1_SENT_PATH" resetprop --help >/dev/null 2>&1; A1_SELF5=$?
+check "C0 哨兵自检：setprop/svc/resetprop写/mount 全部被记禁止并返回非 0，resetprop --help 放行" \
+    "1|1|1|1|0|4|1" \
+    "$A1_SELF1|$A1_SELF2|$A1_SELF3|$A1_SELF4|$A1_SELF5|$(grep -c '^FORBIDDEN ' "$A1_SELFROOT/forbidden_calls.log" || true)|$(grep -c 'resetprop --help' "$A1_SELFROOT/read_marks.log" || true)"
+
+# 只读指纹：假树里任何写脚本都会碰的东西（链接目标 / LUN 内容 / 属性文件 / sys_cfg）。
+a1_tree_fp() {
+    {
+        find "$1/usb_gadget" -exec ls -ld {} + 2>/dev/null | sed "s#$1##g"
+        find "$1/usb_gadget" -type l 2>/dev/null | sort | while IFS= read -r p; do
+            printf 'link %s -> %s\n' "${p#$1}" "$(readlink "$p")"
+        done
+        for f in "$1"/usb_gadget/g1/functions/mass_storage.0/lun*/file \
+                 "$1"/usb_gadget/g1/functions/mass_storage.0/lun*/ro \
+                 "$1"/usb_gadget/g1/functions/mass_storage.0/lun*/cdrom \
+                 "$1"/usb_gadget/g1/functions/mass_storage.0/lun*/removable; do
+            [ -f "$f" ] || continue
+            printf 'node %s=[%s]\n' "${f#$1}" "$(cat "$f" 2>/dev/null)"
+        done
+        for f in "$1"/prop_* "$1"/sys_cfg "$1"/adb_enabled; do
+            [ -f "$f" ] || continue
+            printf 'prop %s=[%s]\n' "${f##*/}" "$(cat "$f" 2>/dev/null)"
+        done
+    } | "$A1_REAL_SHA" | cut -d' ' -f1
+}
+
+a1_ro_run() {   # $1=脚本 $2=ISO_GADGET_APK（可空） $3..=传给脚本的参数
+    A1_RO_SCRIPT="$1"
+    A1_RO_APK="${2:-}"
+    shift 2 2>/dev/null || true
+    if [ -n "$A1_RO_APK" ]; then
+        A1_RO_OUT=$(env PATH="$A1_SENT_PATH" ISO_GADGET_APK="$A1_RO_APK" sh "$A1_RO_SCRIPT" "$@" 2>"$WORK/a1-ro-err.txt")
+    else
+        A1_RO_OUT=$(env PATH="$A1_SENT_PATH" sh "$A1_RO_SCRIPT" "$@" 2>"$WORK/a1-ro-err.txt")
+    fi
+    A1_RO_RC=$?
+    A1_RO_LAST=$(printf '%s\n' "$A1_RO_OUT" | tail -n1)
+    A1_RO_FORBIDDEN=$(grep -c . "$FAKE_ROOT/forbidden_calls.log" 2>/dev/null || true)
+    [ -n "$A1_RO_FORBIDDEN" ] || A1_RO_FORBIDDEN=0
+}
+
+# prop_ 布局的干净假树 + 三个只读脚本的拼接副本（common 必须前置，与生产一致）。
+a1_ro_base() {
+    R="$WORK/$1"
+    make_tree "$R" no
+    export FAKE_ROOT="$R" FAKE_COMMON_ROOT="$R"
+    mkdir -p "$R/usb_gadget/g1/functions/ffs.mtp" \
+             "$R/usb_gadget/g1/functions/ffs.adb" \
+             "$R/usb_gadget/g1/functions/ffs.ptp" \
+             "$R/usb_gadget/g1/functions/mtp.gs0"
+    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+    printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+    printf 'fake-udc' > "$R/usb_gadget/g1/UDC"
+    printf 'configured' > "$R/class/udc/fake-udc/state"
+    printf 'false' > "$R/fw_locked"
+    printf 'true' > "$R/fw_applied"
+    : > "$R/fw_fn"
+    : > "$R/read_marks.log"
+    : > "$R/forbidden_calls.log"
+    : > "$R/actions"
+    mk_read "$R" "$WORK/$1-read.sh"
+    { ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh"; ROOT_SUBST "$R" < "$SRC_DIR/probe_silent_prop.sh"; } > "$WORK/$1-probe.sh"
+}
+
+# ---- C1-1：houji 充电无 ADB 基线（HAL，ffs.mtp 链接 + 无 current_functions） ----
+a1_ro_base a1-ro-charge
+R="$WORK/a1-ro-charge"
+printf '2' > "$R/prop_sys.usb.configfs"
+printf 'houji' > "$R/prop_ro.product.device"
+printf 'none' > "$R/prop_persist.sys.usb.config"
+printf '' > "$R/prop_vendor.usb.config"
+printf '' > "$R/prop_persist.vendor.usb.config"
+printf '0' > "$R/adb_enabled"
+ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-ro-charge-read.sh" ""
+check "C1-1 houji 充电无 ADB 基线只读快照 Success" "Success" "$A1_RO_LAST"
+check "C1-1 假树指纹不变、禁止调用 0 次" "$A1_FP|0" "$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C1-1 udcBound=1 / managedLinkPresent=0 / lunCount=0" "1|0|0" "$(field "$A1_RO_OUT" 2)|$(field "$A1_RO_OUT" 3)|$(field "$A1_RO_OUT" 5)"
+check "C1-1 Framework 块 fwValid=1 / fwCurrent=CHARGING / fwApp=1 / fwUnlocked=NONE / fwLocked=0 / fwAdb=0" "1|CHARGING|1|NONE|0|0" \
+    "$(fw_field "$A1_RO_OUT" 1)|$(fw_field "$A1_RO_OUT" 2)|$(fw_field "$A1_RO_OUT" 3)|$(fw_field "$A1_RO_OUT" 4)|$(fw_field "$A1_RO_OUT" 5)|$(fw_field "$A1_RO_OUT" 6)"
+check "C1-1 走只读 dumpsys 分支（读标记非空）且零写调用" "yes|0" "$([ -s "$R/read_marks.log" ] && echo yes || echo no)|$A1_RO_FORBIDDEN"
+
+# ---- C1-2：houji 临时 MTP+ADB 基线（触发 dumpsys 读取分支） ----
+a1_ro_base a1-ro-tmpmtp
+R="$WORK/a1-ro-tmpmtp"
+printf '2' > "$R/prop_sys.usb.configfs"
+printf 'houji' > "$R/prop_ro.product.device"
+printf 'adb' > "$R/prop_persist.sys.usb.config"
+printf '' > "$R/prop_vendor.usb.config"
+printf '' > "$R/prop_persist.vendor.usb.config"
+printf '1' > "$R/adb_enabled"
+printf 'MTP\n' > "$R/fw_fn"
+ln -s "../../functions/ffs.mtp" "$R/usb_gadget/g1/configs/b.1/function0"
+ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/function1"
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-ro-tmpmtp-read.sh" ""
+check "C1-2 houji 临时 MTP+ADB 基线只读快照 Success" "Success" "$A1_RO_LAST"
+check "C1-2 假树指纹不变、禁止调用 0 次" "$A1_FP|0" "$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C1-2 设备块 mtpLinkCount=1 / adbShape=FFS / mtpLinkForm=NONE 且 Framework fwValid=1 / fwCurrent=MTP / fwApp=1 / fwUnlocked=NONE / fwLocked=0 / fwAdb=1" "1|FFS|NONE|1|MTP|1|NONE|0|1" \
+    "$(dev_field "$A1_RO_OUT" 6)|$(dev_field "$A1_RO_OUT" 5)|$(dev_field "$A1_RO_OUT" 7)|$(fw_field "$A1_RO_OUT" 1)|$(fw_field "$A1_RO_OUT" 2)|$(fw_field "$A1_RO_OUT" 3)|$(fw_field "$A1_RO_OUT" 4)|$(fw_field "$A1_RO_OUT" 5)|$(fw_field "$A1_RO_OUT" 6)"
+check "C1-2 只读 dumpsys 恰好被调用 1 次且零写调用" "1|0" "$(grep -c '^dumpsys$' "$R/read_marks.log" || true)|$A1_RO_FORBIDDEN"
+
+# ---- C1-3：cas Legacy mtp,adb 基线（不读 dumpsys） ----
+a1_ro_base a1-ro-legacy
+R="$WORK/a1-ro-legacy"
+printf '1' > "$R/prop_sys.usb.configfs"
+printf 'cas' > "$R/prop_ro.product.device"
+printf 'mtp,adb' > "$R/prop_sys.usb.config"
+printf 'mtp,adb' > "$R/prop_sys.usb.state"
+printf '1' > "$R/adb_enabled"
+printf '0xff48' > "$R/usb_gadget/g1/idProduct"
+ln -s "../../functions/mtp.gs0" "$R/usb_gadget/g1/configs/b.1/f1"
+ln -s "../../functions/ffs.adb" "$R/usb_gadget/g1/configs/b.1/f2"
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-ro-legacy-read.sh" ""
+check "C1-3 cas Legacy mtp,adb 基线只读快照 Success" "Success" "$A1_RO_LAST"
+check "C1-3 假树指纹不变、禁止调用 0 次" "$A1_FP|0" "$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C1-3 Legacy 基线：sys.usb.configfs=1 / sys.usb.config=mtp,adb / adbShape=FFS / mtpLinkForm=GS / otherFunction=1 / vidPid" "1|mtp,adb|FFS|GS|1|0x2717:0xff48" \
+    "$(dev_field "$A1_RO_OUT" 3)|$(dev_field "$A1_RO_OUT" 4)|$(dev_field "$A1_RO_OUT" 5)|$(dev_field "$A1_RO_OUT" 7)|$(dev_field "$A1_RO_OUT" 9)|$(dev_field "$A1_RO_OUT" 10)"
+check "C1-3 Legacy 不触发 dumpsys（读标记为空）" "0" "$(grep -c . "$R/read_marks.log" || true)"
+
+# ---- C1-4：F000 共享中（function0 -> mass_storage.0 + lun.0 有介质） ----
+a1_ro_base a1-ro-f000
+R="$WORK/a1-ro-f000"
+printf '2' > "$R/prop_sys.usb.configfs"
+printf 'houji' > "$R/prop_ro.product.device"
+printf 'none' > "$R/prop_persist.sys.usb.config"
+printf '' > "$R/prop_vendor.usb.config"
+printf '' > "$R/prop_persist.vendor.usb.config"
+printf '0' > "$R/adb_enabled"
+printf '0x05c6' > "$R/usb_gadget/g1/idVendor"
+printf '0xf000' > "$R/usb_gadget/g1/idProduct"
+mkdir -p "$R/usb_gadget/g1/functions/mass_storage.0/lun.0"
+printf '%s' "$A1ISO" > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/file"
+printf '1' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/ro"
+printf '1' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/cdrom"
+printf '1' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/removable"
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function0"
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-ro-f000-read.sh" ""
+check "C1-4 F000 共享中只读快照 Success" "Success" "$A1_RO_LAST"
+check "C1-4 假树指纹不变、禁止调用 0 次" "$A1_FP|0" "$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C1-4 managedLinkPresent=1 / lunCount=1 且如实报出本次介质路径" "1|1|yes" \
+    "$(field "$A1_RO_OUT" 3)|$(field "$A1_RO_OUT" 5)|$(printf '%s\n' "$A1_RO_OUT" | grep -qxF "$A1ISO" && echo yes || echo no)"
+check "C1-4 Framework 块 fwValid=1 / fwCurrent=CHARGING / fwAdb=0" "1|CHARGING|0" \
+    "$(fw_field "$A1_RO_OUT" 1)|$(fw_field "$A1_RO_OUT" 2)|$(fw_field "$A1_RO_OUT" 6)"
+check "C1-4 vidPid 回读为 0x05c6:0xf000" "0x05c6:0xf000" "$(dev_field "$A1_RO_OUT" 10)"
+
+# ---- C2：probe_silent_prop.sh（--help 支持 / 不支持两种输入） ----
+a1_ro_base a1-ro-probe
+R="$WORK/a1-ro-probe"
+printf '2' > "$R/prop_sys.usb.configfs"
+printf 'houji' > "$R/prop_ro.product.device"
+printf '0' > "$R/adb_enabled"
+: > "$R/read_marks.log"
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-ro-probe-probe.sh" ""
+check "C2 resetprop 支持 --skip-svc 时探测 Success" "Success|0" "$A1_RO_LAST|$A1_RO_RC"
+check "C2 支持分支：假树指纹不变、零禁止调用" "$A1_FP|0" "$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C2 支持分支：唯一 resetprop 调用是 --help" "1|resetprop --help" "$(grep -c . "$R/read_marks.log" || true)|$(head -n1 "$R/read_marks.log")"
+printf '1' > "$R/rp_no_skip"
+: > "$R/read_marks.log"
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-ro-probe-probe.sh" ""
+check "C2 resetprop 不支持 --skip-svc 时探测拒绝（非 0 且非 Success）" "Error: Silent property write is not supported on this device|1" "$A1_RO_LAST|$A1_RO_RC"
+check "C2 不支持分支：假树指纹不变、零禁止调用" "$A1_FP|0" "$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C2 不支持分支：仍只调用了一次 resetprop --help，零 svc/零 setprop" "1|0|0" \
+    "$(grep -c . "$R/read_marks.log" || true)|$(grep -c 'FORBIDDEN svc' "$R/forbidden_calls.log" || true)|$(grep -c 'FORBIDDEN setprop' "$R/forbidden_calls.log" || true)"
+
+# ---- C3：pure_storage.sh probe 白名单（正对照 + 两个反例） ----
+a1_pure_tree() {   # $1=用例名 $2=ro.product.device $3=sys.usb.configfs
+    R="$WORK/$1"
+    make_tree "$R" no
+    export FAKE_ROOT="$R" FAKE_COMMON_ROOT="$R"
+    rm -rf "$R/class/udc/fake-udc"
+    mkdir -p "$R/class/udc/a600000.dwc3"
+    printf 'configured' > "$R/class/udc/a600000.dwc3/state"
+    printf 'a600000.dwc3' > "$R/usb_gadget/g1/UDC"
+    printf 'a600000.dwc3' > "$R/prop_sys.usb.controller"
+    printf '%s' "$2" > "$R/prop_ro.product.device"
+    printf '%s' "$3" > "$R/prop_sys.usb.configfs"
+    printf 'none' > "$R/prop_persist.sys.usb.config"
+    printf '' > "$R/prop_vendor.usb.config"
+    printf '' > "$R/prop_persist.vendor.usb.config"
+    printf 'stopped' > "$R/prop_init.svc.usbd"
+    printf 'running' > "$R/prop_init.svc.vendor.usbgadget-hal"
+    printf '0' > "$R/adb_enabled"
+    printf '0x2717' > "$R/usb_gadget/g1/idVendor"
+    printf '0xff40' > "$R/usb_gadget/g1/idProduct"
+    mkdir -p "$R/usb_gadget/g1/functions/mass_storage.0/lun.0"
+    printf '1' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/removable"
+    : > "$R/read_marks.log"
+    : > "$R/forbidden_calls.log"
+    : > "$R/actions"
+    { ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh"; ROOT_SUBST "$R" < "$SRC_DIR/pure_storage.sh"; } > "$WORK/$1-pure.sh"
+}
+
+a1_pure_tree a1-pure-ok houji 2
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-pure-ok-pure.sh" "/fake/app.apk" probe
+check "C3 正对照（houji + HAL + 匹配 sha256）：probe Success 且零写入" "Success|0|$A1_FP|0|0" \
+    "$A1_RO_LAST|$A1_RO_RC|$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN|$(wc -c < "$R/actions" | tr -d ' ')"
+check "C3 正对照确实进到了只读 F000 client get" "1" "$(grep -c '^app_process get$' "$R/read_marks.log" || true)"
+
+a1_pure_tree a1-pure-cas cas 2
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-pure-cas-pure.sh" "/fake/app.apk" probe
+check "C3 白名单反例（ro.product.device=cas）：probe 拒绝（非 0 且非 Success）" "Error: USB root capability unavailable|1" "$A1_RO_LAST|$A1_RO_RC"
+check "C3 cas 反例：actions 为空、假树指纹不变、零禁止调用" "0|$A1_FP|0" \
+    "$(wc -c < "$R/actions" | tr -d ' ')|$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C3 cas 反例：未进入 F000 client（零 app_process 调用）" "0" "$(grep -c . "$R/read_marks.log" || true)"
+
+a1_pure_tree a1-pure-legacy houji 1
+A1_FP=$(a1_tree_fp "$R")
+a1_ro_run "$WORK/a1-pure-legacy-pure.sh" "/fake/app.apk" probe
+check "C3 白名单反例（houji 但 sys.usb.configfs=1）：probe 拒绝（非 0 且非 Success）" "Error: USB root capability unavailable|1" "$A1_RO_LAST|$A1_RO_RC"
+check "C3 configfs=1 反例：actions 为空、假树指纹不变、零禁止调用" "0|$A1_FP|0" \
+    "$(wc -c < "$R/actions" | tr -d ' ')|$(a1_tree_fp "$R")|$A1_RO_FORBIDDEN"
+check "C3 configfs=1 反例：未进入 F000 client（零 app_process 调用）" "0" "$(grep -c . "$R/read_marks.log" || true)"
+
+# =====================================================================
+# S01 / S03：A2 只读快照协议格式（23 + 5N 行、单行 Success 收尾、无 EXT/EndEXT）
+# 复用 A1 的哨兵替身（A1_SENT_PATH）与 a1_ro_base 假树：getprop/dumpsys/settings
+# 全是只读替身，dumpsys 输出完整 device_manager={ handler={ ... } }。
+# =====================================================================
+
+# ---- S01-1：N=1 标准形态（HAL 充电基线 + mass_storage 受管链接 + LUN0 空） ----
+a1_ro_base a2-s01-n1
+R="$WORK/a2-s01-n1"
+printf '2' > "$R/prop_sys.usb.configfs"
+printf 'none' > "$R/prop_persist.sys.usb.config"
+: > "$R/prop_vendor.usb.config"
+: > "$R/prop_persist.vendor.usb.config"
+: > "$R/prop_sys.usb.config"
+printf '0' > "$R/adb_enabled"
+mkdir -p "$R/usb_gadget/g1/functions/mass_storage.0/lun.0"
+: > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/file"
+printf '0' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/ro"
+printf '0' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/cdrom"
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function0"
+a1_ro_run "$WORK/a2-s01-n1-read.sh" ""
+check "S01-1 N=1 只读快照 Success 且零禁止调用" "Success|0" "$A1_RO_LAST|$A1_RO_FORBIDDEN"
+# 原始 stdout 单独落盘：验证只有一个 LF 结尾、无多余诊断污染协议。
+env PATH="$A1_SENT_PATH" sh "$WORK/a2-s01-n1-read.sh" \
+    > "$WORK/a2-s01-n1-raw.txt" 2>"$WORK/a2-s01-n1-err.txt"
+A2_RAW_RC=$?
+check "S01-1 N=1 退出码 0 且 stderr 为空" "0|0" "$A2_RAW_RC|$(grep -c . "$WORK/a2-s01-n1-err.txt" || true)"
+check "S01-1 协议行数 23+5N=28（STATE 行到末尾 Success）" "28" \
+    "$(snap_total_lines "$(cat "$WORK/a2-s01-n1-raw.txt")")"
+check "S01-1 原始 stdout 恰好 28 行、无 CR、单 LF 结尾" "28|0|0a" \
+    "$(wc -l < "$WORK/a2-s01-n1-raw.txt" | tr -d ' ')|$(grep -c "$(printf '\r')" "$WORK/a2-s01-n1-raw.txt" || true)|$(tail -c 1 "$WORK/a2-s01-n1-raw.txt" | od -An -tx1 | tr -d ' \n')"
+check "S01-1 第 1 行 STATE、末行 Success 且全文只有 1 行 Success" "STATE|Success|1" \
+    "$(head -n1 "$WORK/a2-s01-n1-raw.txt")|$(tail -n1 "$WORK/a2-s01-n1-raw.txt")|$(grep -c '^Success$' "$WORK/a2-s01-n1-raw.txt")"
+check "S01-1 无 EXT/EndEXT 残留" "0" "$(grep -cE '^(EXT|EndEXT)$' "$WORK/a2-s01-n1-raw.txt" || true)"
+check "S01-1 设备块定位：configfs=2 / adbShape=NONE / mtpLinkCount=0 / mtpLinkForm=NONE / other=0 / vidPid / persistSys=none" \
+    "2|NONE|0|NONE|0|0x2717:0xff40|none" \
+    "$(dev_field "$A1_RO_OUT" 3)|$(dev_field "$A1_RO_OUT" 5)|$(dev_field "$A1_RO_OUT" 6)|$(dev_field "$A1_RO_OUT" 7)|$(dev_field "$A1_RO_OUT" 9)|$(dev_field "$A1_RO_OUT" 10)|$(dev_field "$A1_RO_OUT" 11)"
+check "S01-1 Framework 块定位：fwValid=1 / fwCurrent=CHARGING / fwApp=1 / fwUnlocked=NONE / fwLocked=0 / fwAdb=0" \
+    "1|CHARGING|1|NONE|0|0" \
+    "$(fw_field "$A1_RO_OUT" 1)|$(fw_field "$A1_RO_OUT" 2)|$(fw_field "$A1_RO_OUT" 3)|$(fw_field "$A1_RO_OUT" 4)|$(fw_field "$A1_RO_OUT" 5)|$(fw_field "$A1_RO_OUT" 6)"
+
+# ---- S03-1：N=0（无 mass_storage function 也无链接）→ 23 行 ----
+a1_ro_base a2-s03-n0
+R="$WORK/a2-s03-n0"
+rm -rf "$R/usb_gadget/g1/functions/mass_storage.0"
+printf '1' > "$R/prop_sys.usb.configfs"
+printf 'mtp,adb' > "$R/prop_sys.usb.config"
+printf '1' > "$R/prop_persist.sys.usb.config"
+a1_ro_run "$WORK/a2-s03-n0-read.sh" ""
+check "S03-1 N=0 协议为 23 行" "23" "$(snap_total_lines "$A1_RO_OUT")"
+check "S03-1 N=0 时设备块紧跟第 5 行（dev[0] 空 / configfs=1 / sys.usb.config=mtp,adb）" "|1|mtp,adb" \
+    "$(dev_field "$A1_RO_OUT" 1)|$(dev_field "$A1_RO_OUT" 3)|$(dev_field "$A1_RO_OUT" 4)"
+check "S03-1 N=0 且 Legacy 不采样 Framework：fwValid=0 / fwUnlocked=UNKNOWN 占位" "0|UNKNOWN" \
+    "$(fw_field "$A1_RO_OUT" 1)|$(fw_field "$A1_RO_OUT" 4)"
+
+# ---- S03-2：N=2（中文/空格/引号/反斜线路径）→ 33 行，路径原样不 trim ----
+a1_ro_base a2-s03-n2
+R="$WORK/a2-s03-n2"
+printf '2' > "$R/prop_sys.usb.configfs"
+printf 'none' > "$R/prop_persist.sys.usb.config"
+printf '0' > "$R/adb_enabled"
+A2_WEIRD='/mnt/中文 空格/"引号" 与 \反斜线/lun0.iso'
+A2_WEIRD2='/mnt/第二槽 two.img'
+mkdir -p "$R/usb_gadget/g1/functions/mass_storage.0/lun.0" "$R/usb_gadget/g1/functions/mass_storage.0/lun.1"
+printf '%s' "$A2_WEIRD" > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/file"
+printf '1' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/ro"
+printf '1' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.0/cdrom"
+printf '%s' "$A2_WEIRD2" > "$R/usb_gadget/g1/functions/mass_storage.0/lun.1/file"
+printf '0' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.1/ro"
+printf '0' > "$R/usb_gadget/g1/functions/mass_storage.0/lun.1/cdrom"
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function0"
+a1_ro_run "$WORK/a2-s03-n2-read.sh" ""
+check "S03-2 N=2 协议为 33 行" "33" "$(snap_total_lines "$A1_RO_OUT")"
+check "S03-2 lunCount=2 且第 8 行 backing 原样保留（中文/空格/引号/反斜线）" "2|$A2_WEIRD" \
+    "$(printf '%s\n' "$A1_RO_OUT" | sed -n '5p')|$(printf '%s\n' "$A1_RO_OUT" | sed -n '8p')"
+check "S03-2 槽位 1 五元组：LUN / 1 / 第二槽 backing / ro=0 / cdrom=0" "LUN|1|$A2_WEIRD2|0|0" \
+    "$(printf '%s\n' "$A1_RO_OUT" | sed -n '11p')|$(printf '%s\n' "$A1_RO_OUT" | sed -n '12p')|$(printf '%s\n' "$A1_RO_OUT" | sed -n '13p')|$(printf '%s\n' "$A1_RO_OUT" | sed -n '14p')|$(printf '%s\n' "$A1_RO_OUT" | sed -n '15p')"
+check "S03-2 N=2 时设备块起始行正确（dev[2] configfs=2）且 Framework 块仍贴末尾" "2|1|CHARGING" \
+    "$(dev_field "$A1_RO_OUT" 3)|$(fw_field "$A1_RO_OUT" 1)|$(fw_field "$A1_RO_OUT" 2)"
+
+# ---- S03-3：属性读失败必须整体失败（persist.sys.usb.config 的 getprop 退出 1） ----
+a1_ro_base a2-s03-prop-fail
+R="$WORK/a2-s03-prop-fail"
+printf '2' > "$R/prop_sys.usb.configfs"
+printf 'none' > "$R/prop_persist.sys.usb.config"
+printf '0' > "$R/adb_enabled"
+A2_FAILBIN="$WORK/a2-failbin"
+mkdir -p "$A2_FAILBIN"
+cat > "$A2_FAILBIN/getprop" <<SHIM
+#!/bin/sh
+if [ "\$1" = "persist.sys.usb.config" ]; then
+    echo "getprop: cannot read persist.sys.usb.config" >&2
+    exit 1
+fi
+exec "$A1_SENT/getprop" "\$@"
+SHIM
+chmod +x "$A2_FAILBIN/getprop"
+A2_FAIL_OUT=$(env PATH="$A2_FAILBIN:$A1_SENT_PATH" sh "$WORK/a2-s03-prop-fail-read.sh" 2>"$WORK/a2-prop-fail-err.txt")
+A2_FAIL_RC=$?
+check "S03-3 属性读失败：退出码非 0" "1" "$A2_FAIL_RC"
+check "S03-3 属性读失败：stdout 不产出 STATE 协议头、也不出现 Success" "0|0" \
+    "$(printf '%s\n' "$A2_FAIL_OUT" | grep -c '^STATE$' || true)|$(printf '%s\n' "$A2_FAIL_OUT" | grep -c '^Success$' || true)"
+check "S03-3 属性读失败：末行为明确 Error 诊断" "Error: Could not verify USB state" \
+    "$(printf '%s\n' "$A2_FAIL_OUT" | tail -n1)"
+
+unset FAKE_ROOT FAKE_COMMON_ROOT
+export PATH="$WORK/test-bin:$PATH"
+
+# =====================================================================
+# B2 FrameworkTemporaryMtp 补充核验与回滚不变量（只新增测试，不改生产脚本）
+#   A. 静默写之后、派发 svc 之前的只读复核：外部链接接管 / Framework applied=false /
+#      Framework 被切到别的逻辑目标 / resetprop -n 未跳过 usbd 时厂商 HAL 抢先共享
+#   B. M05 逻辑序列 4→0→4 与零强制双切；M08 Binder 说谎时的有界失败
+#   C. MTP 基线变体：提交前外部槽位介质 / 预装后同槽换片 / 已发布可写盘 /
+#      回滚中间态同槽换片 / FUSE 别名等价
+#   D. S06 稳定窗口内断连；F03 极小预算与 timeout 有界性（绝不退化成无界裸 svc）
+#   E. F000 共享期锁屏只读快照；pure_storage 恢复阶段失败不重发
+# 本小节自带 setup 与替身目录，不依赖前面用例的残留变量与计数器。
+# =====================================================================
+echo
+echo "=== B2 FrameworkTemporaryMtp 补充核验与回滚不变量 ==="
+
+export B2_HALBIN="$WORK/halbin"
+B2_HP="$WORK/halbin:$WORK/test-bin"
+# 本小节的 HAL 用例必须命中 halbin 的 getprop/dumpsys/settings/svc/sleep 替身，
+# 否则会落到 test-bin 的传统 init 替身上（那套只认 prop_* 与 sys_cfg）。
+export PATH="$B2_HP:$PATH"
+
+# A 组注入器：PATH 前置 resetprop 包装器。先执行真实的（halbin）静默写，
+# 再在参数命中「-n vendor.usb.config mass_storage」时执行注入动作脚本，
+# 用来精确模拟「静默写已生效、Framework 请求尚未派发」这个时间点发生的外部变化。
+b2_rp_inject_bin() {   # $1=包装器目录  $2=注入动作脚本
+    mkdir -p "$1"
+    cp "$2" "$1/action"
+    cat > "$1/resetprop" <<'SHIM'
+#!/bin/sh
+"$B2_HALBIN/resetprop" "$@"
+RC=$?
+case "$*" in
+    *-n*vendor.usb.config*mass_storage*)
+        if [ ! -f "$FAKE_ROOT/b2_injected" ]; then
+            : > "$FAKE_ROOT/b2_injected"
+            FAKE_ROOT="$FAKE_ROOT" sh "$(dirname "$0")/action"
+        fi
+        ;;
+esac
+exit $RC
+SHIM
+    chmod +x "$1/resetprop"
+}
+
+# ---------- A1（B2-PREP-1）：静默写后外部插入 RNDIS 链接 ----------
+setup_hal_mtp_tree hal-b2-a1
+cat > "$R/b2-a1-action.sh" <<'SHIM'
+mkdir -p "$FAKE_ROOT/usb_gadget/g1/functions/gsi.rndis"
+ln -s "../../functions/gsi.rndis" "$FAKE_ROOT/usb_gadget/g1/configs/b.1/function7"
+SHIM
+b2_rp_inject_bin "$R/b2bin" "$R/b2-a1-action.sh"
+mk_hal_on "$R" "$WORK/b2-a1-on.sh"
+OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-a1-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-PREP-1 外部链接接管：非零退出且末行报告模式被改" "1|Error: USB mode changed during preparation; aborted without overriding" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-PREP-1 绝不派发 svc（不与外部抢主动来源）" "0" "$(cat "$R/svc_count")"
+check "B2-PREP-1 外部注入的 RNDIS 链接仍在（未被覆盖）+ 注入点在静默写之后触发" "yes|yes" \
+    "$([ -L "$R/usb_gadget/g1/configs/b.1/function7" ] && echo yes || echo no)|$([ -f "$R/b2_injected" ] && echo yes || echo no)"
+check "B2-PREP-1 本次预装到 LUN0 的介质已清出" "" "$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# ---------- A2（B2-PREP-2）：静默写后 Framework applied=false（物理仍是 MTP+ADB） ----------
+setup_hal_mtp_tree hal-b2-a2
+cat > "$R/b2-a2-action.sh" <<'SHIM'
+printf '0' > "$FAKE_ROOT/java_applied"
+SHIM
+b2_rp_inject_bin "$R/b2bin" "$R/b2-a2-action.sh"
+mk_hal_on "$R" "$WORK/b2-a2-on.sh"
+OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-a2-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-PREP-2 Framework applied=false：非零退出且末行报告模式被改" "1|Error: USB mode changed during preparation; aborted without overriding" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-PREP-2 绝不派发 svc" "0" "$(cat "$R/svc_count")"
+check "B2-PREP-2 本次预装的 LUN0 介质已清出 + 注入点已触发" "|yes" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$([ -f "$R/b2_injected" ] && echo yes || echo no)"
+
+# ---------- A3（B2-PREP-3）：静默写后 Framework 被切到别的逻辑目标（applied 仍为 true） ----------
+for b2_fw in rndis ptp; do
+    setup_hal_mtp_tree "hal-b2-a3-$b2_fw"
+    cat > "$R/b2-a3-action.sh" <<EOF
+printf '%s' '$b2_fw' > "\$FAKE_ROOT/java_funcs"
+EOF
+    b2_rp_inject_bin "$R/b2bin" "$R/b2-a3-action.sh"
+    mk_hal_on "$R" "$WORK/b2-a3-on.sh"
+    OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+        ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+        sh "$WORK/b2-a3-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+    B2_RC=$?
+    check "B2-PREP-3 Framework 被切到 $b2_fw：非零退出且末行报告模式被改" "1|Error: USB mode changed during preparation; aborted without overriding" \
+        "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+    check "B2-PREP-3 Framework=$b2_fw 时绝不派发 svc" "0" "$(cat "$R/svc_count")"
+    check "B2-PREP-3 Framework=$b2_fw 时本次预装的 LUN0 介质已清出" "" "$(cat "$(LUN_DIR "$R" 0)/file")"
+done
+
+# ---------- A4（B2-PREP-4）：resetprop -n 未跳过 usbd，厂商 HAL 抢先组合出共享链接 ----------
+setup_hal_mtp_tree hal-b2-a4
+cat > "$R/b2-a4-action.sh" <<'SHIM'
+C="$FAKE_ROOT/usb_gadget/g1/configs/b.1"
+rm -f "$C/function0" "$C/function1"
+ln -s "../../functions/mass_storage.0" "$C/function2"
+ln -s "../../functions/ffs.adb" "$C/function1"
+printf '0x05c6' > "$FAKE_ROOT/usb_gadget/g1/idVendor"
+printf '0x9015' > "$FAKE_ROOT/usb_gadget/g1/idProduct"
+printf '' > "$FAKE_ROOT/java_funcs"
+printf '1' > "$FAKE_ROOT/java_applied"
+SHIM
+b2_rp_inject_bin "$R/b2bin" "$R/b2-a4-action.sh"
+mk_hal_on "$R" "$WORK/b2-a4-on.sh"
+OUT=$(PATH="$R/b2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-a4-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-PREP-4 usbd 未跳过：非零退出且末行报告模式被改（绝不输出共享 Success）" "1|Error: USB mode changed during preparation; aborted without overriding" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-PREP-4 绝不派发 Framework svc 去抢厂商 HAL 的主动来源" "0" "$(cat "$R/svc_count")"
+check "B2-PREP-4 输出无任何 Success 行" "0" "$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+check "B2-PREP-4 不破坏厂商已组合的 mass_storage 拓扑、不清别人的槽位" "../../functions/mass_storage.0|$H_ISO" \
+    "$(readlink "$R/usb_gadget/g1/configs/b.1/function2" 2>/dev/null)|$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# ---------- B1（M05）：干净 MTP 开启→关闭的逻辑序列 4→0→4 与零强制双切 ----------
+setup_hal_mtp_tree hal-b2-m05
+mk_hal_on "$R" "$WORK/b2-m05-on.sh"
+mk_hal_off "$R" "$WORK/b2-m05-off.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1000 sh "$WORK/b2-m05-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+check "B2-M05 开启 Success 且 svc_calls.log 恰好 1 行无参充电" "Success|1|charging" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(wc -l < "$R/svc_calls.log" | tr -d ' ')|$(cat "$R/svc_calls.log")"
+check "B2-M05 开启后逻辑目标为充电 0（java_funcs 空、applied=1）" "1|" \
+    "$(cat "$R/java_applied")|$(cat "$R/java_funcs")"
+: > "$(LUN_DIR "$R" 0)/file"
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/b2-m05-off.sh" normal 800 2>&1)
+check "B2-M05 关闭 Success 且 svc_calls.log 变为 charging|mtp、逻辑目标回到 MTP(4)" "Success|charging|mtp|mtp" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(paste -sd "|" "$R/svc_calls.log")|$(cat "$R/java_funcs")"
+check "B2-M05 全程 svc 恰好 2 次、从未出现 ptp" "2/0" \
+    "$(cat "$R/svc_count")/$(grep -c '^ptp$' "$R/svc_calls.log" || true)"
+# 幂等再关：svc_count 归零后不得新增，svc_calls.log 内容也不得再多一行（无强制双切重发）。
+# 注意 hal_reset_metrics 只重置 svc_count，不截断 svc_calls.log，所以按内容比对。
+B2_SVCLOG=$(paste -sd "|" "$R/svc_calls.log")
+hal_reset_metrics
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/b2-m05-off.sh" normal 800 2>&1)
+check "B2-M05 正常关闭后再关一次幂等：0 次新增 svc、无强制双切重发" "Success|0|$B2_SVCLOG" \
+    "$(printf '%s\n' "$OUT" | tail -n1)|$(cat "$R/svc_count")|$(paste -sd "|" "$R/svc_calls.log")"
+
+# ---------- B2（M08）：Framework Binder 收下请求但永不应用（svc_deaf） ----------
+setup_hal_mtp_tree hal-b2-m08
+printf '1' > "$R/svc_deaf"
+mk_hal_on "$R" "$WORK/b2-m08-on.sh"
+OUT=$(ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1400 sh "$WORK/b2-m08-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-M08 Binder 说谎不返回 Success，走超时回滚" "1|Error: Could not enable USB sharing through vendor USB HAL" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-M08 开启仅 1 次 charging、总 svc 不超过 2（不无限重发）" "1|le2" \
+    "$(grep -c '^charging$' "$R/svc_calls.log" || true)|$(if [ "$(cat "$R/svc_count")" -le 2 ]; then echo le2; else echo "n=$(cat "$R/svc_count")"; fi)"
+check "B2-M08 回滚后物理回到 MTP+ADB、PID=0xff48" "1/1/0x2717/0xff48" \
+    "$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.mtp)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.adb)/$(cat "$R/usb_gadget/g1/idVendor")/$(cat "$R/usb_gadget/g1/idProduct")"
+check "B2-M08 回滚后本次预装的 LUN0 介质已清空、输出无 Success 行" "|0" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+
+# ---------- C1（M06/S07）：预装后、提交前，超出本次范围的槽位出现外部介质 ----------
+setup_hal_mtp_tree hal-b2-c1
+for idx in 1 2 3 4 5 6 7; do add_lun "$R" "$idx" ""; done
+mkdir -p "$R/c1bin"
+cat > "$R/c1bin/cat" <<'SHIM'
+#!/bin/sh
+F="$FAKE_ROOT/usb_gadget/g1/functions/mass_storage.0"
+if [ "$1" = "$F/lun.5/file" ] && [ -s "$F/lun.0/file" ] && [ ! -f "$FAKE_ROOT/b2_c1_injected" ]; then
+    : > "$FAKE_ROOT/b2_c1_injected"
+    /bin/cat "$F/lun.0/file" > "$FAKE_ROOT/b2_c1_media"
+    printf '/external/other.iso' > "$F/lun.5/file"
+fi
+exec /bin/cat "$@"
+SHIM
+chmod +x "$R/c1bin/cat"
+mk_hal_on "$R" "$WORK/b2-c1-on.sh"
+OUT=$(PATH="$R/c1bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-c1-on.sh" 8 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-C1 提交前发现 LUN 5 外部介质：非零退出且末行报 LUN 5" "1|Error: LUN 5 still holds media (turn USB sharing off, then on)" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-C1 连开启那次 svc 都未派发、且未静默写属性" "0/0" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+check "B2-C1 只清本次第 0 槽，注入的外部第 5 槽未被清" "|/external/other.iso" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$(cat "$(LUN_DIR "$R" 5)/file")"
+check "B2-C1 确实先完成了预装（注入时 LUN0 已是本次镜像）" "$H_ISO" "$(cat "$R/b2_c1_media" 2>/dev/null)"
+
+# ---------- C2（S07）：预装后、提交前同槽被换成另一张镜像 ----------
+setup_hal_mtp_tree hal-b2-c2
+mkdir -p "$R/c2bin"
+cat > "$R/c2bin/cat" <<'SHIM'
+#!/bin/sh
+F="$FAKE_ROOT/usb_gadget/g1/functions/mass_storage.0/lun.0/file"
+if [ "$1" = "$F" ] && [ -s "$F" ]; then printf '/external/b.iso' > "$F"; fi
+exec /bin/cat "$@"
+SHIM
+chmod +x "$R/c2bin/cat"
+mk_hal_on "$R" "$WORK/b2-c2-on.sh"
+OUT=$(PATH="$R/c2bin:$B2_HP:$PATH" SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' \
+    ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' ISO_USB_BUDGET_CS=1000 \
+    sh "$WORK/b2-c2-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-C2 同槽换片：非零退出且末行明确未通过核验（不报共享成功）" "1|Error: Could not verify USB state" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-C2 未派发 svc、未静默写属性" "0/0" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+check "B2-C2 不误关联/不清除外部新片" "/external/b.iso" "$(cat "$(LUN_DIR "$R" 0)/file")"
+check "B2-C2 输出无任何 Success 行" "0" "$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+
+# ---------- C3（S08）：已发布可写盘开启超时，回滚绝不强拆未确认介质 ----------
+setup_hal_mtp_tree hal-b2-c3
+printf '480' > "$R/hal_delay"
+mk_hal_on "$R" "$WORK/b2-c3-on.sh"
+OUT=$(ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1000 sh "$WORK/b2-c3-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" late.img 0 0)" 2>&1)
+B2_RC=$?
+check "B2-C3 已发布可写盘超时：非零退出且末行提示先安全弹出" "1|Error: A LUN still holds media (eject it before stopping)" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+contains "B2-C3 记录 kept_media=writable_or_unknown（保留可写介质）" "kept_media=writable_or_unknown" "$OUT"
+check "B2-C3 可写介质仍保留在 LUN0（未强拆）+ 未撤销厂商覆盖" "$H_ISO|mass_storage" \
+    "$(cat "$(LUN_DIR "$R" 0)/file")|$(cat "$R/props/vendor.usb.config")"
+check "B2-C3 仅开启那 1 次 svc、仅 1 次静默写（回滚未再动属性）" "1/1" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+
+# ---------- C4：开启超时回滚时同槽被外部换入介质 —— 不按索引清外部介质 ----------
+setup_hal_mtp_tree hal-b2-c4
+printf '2500' > "$R/hal_delay"
+printf '40' > "$R/mtp_delay"
+cat > "$R/overrides/100" <<EOF
+printf '/external/new.iso' > "$(LUN_DIR "$R" 0)/file"
+EOF
+mk_hal_on "$R" "$WORK/b2-c4-on.sh"
+OUT=$(ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1400 sh "$WORK/b2-c4-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-C4 超时回滚：非零退出且报无法通过厂商 HAL 开启" "1|Error: Could not enable USB sharing through vendor USB HAL" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-C4 回滚中间态换入的外部介质未被清掉" "/external/new.iso" "$(cat "$(LUN_DIR "$R" 0)/file")"
+check "B2-C4 回滚仍完成 MTP 拓扑恢复（1 mtp / 1 adb / 0 mass_storage）且仅 2 次 svc" "1/1/0/2" \
+    "$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.mtp)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c ffs.adb)/$(ls -l "$R/usb_gadget/g1/configs/b.1" | grep -c mass_storage || true)/$(cat "$R/svc_count")"
+
+# ---------- FUSE 别名等价（S07 正向）：hal_backing_key / hal_same_backing ----------
+B2_COMMON=$(ROOT_SUBST "$WORK/hal-b2-c4" < "$SRC_DIR/gadget_common.sh")
+b2_backing_key() { sh -c "$B2_COMMON
+hal_backing_key \"\$1\"" b2key "$1"; }
+b2_same() { sh -c "$B2_COMMON
+if hal_same_backing \"\$1\" \"\$2\"; then echo eq; else echo ne; fi" b2same "$1" "$2"; }
+check "B2-FUSE 四种 FUSE 别名归一化到同一 key" "/0/ISO/a.iso|/0/ISO/a.iso|/0/ISO/a.iso|/0/ISO/a.iso" \
+    "$(b2_backing_key '/storage/emulated/0/ISO/a.iso')|$(b2_backing_key '/storage/self/primary/ISO/a.iso')|$(b2_backing_key '/mnt/sdcard/ISO/a.iso')|$(b2_backing_key '/sdcard/ISO/a.iso')"
+check "B2-FUSE 别名等价：/storage/emulated/0 与 /mnt/sdcard 同一镜像判等" "eq" \
+    "$(b2_same '/storage/emulated/0/ISO/a.iso' '/mnt/sdcard/ISO/a.iso')"
+check "B2-FUSE 别名等价：/sdcard 与 /storage/self/primary 同一镜像判等" "eq" \
+    "$(b2_same '/sdcard/ISO/a.iso' '/storage/self/primary/ISO/a.iso')"
+check "B2-FUSE 别名不等价：同一别名下不同文件 / 不同用户目录均判不等" "ne|ne" \
+    "$(b2_same '/storage/emulated/0/ISO/a.iso' '/storage/emulated/0/ISO/b.iso')|$(b2_same '/mnt/sdcard/ISO/a.iso' '/storage/emulated/1/ISO/a.iso')"
+check "B2-FUSE 非别名路径原样比较：相同判等、不同判不等、空首参判不等" "eq|ne|ne" \
+    "$(b2_same '/media/usb/a.iso' '/media/usb/a.iso')|$(b2_same '/media/usb/a.iso' '/media/usb/b.iso')|$(b2_same '' '/media/usb/a.iso')"
+
+# ---------- D1（S06）：物理首次满足后、60cs 稳定窗口未满前 ADB 链接被移除 ----------
+setup_hal_mtp_tree hal-b2-s06
+cat > "$R/overrides/40" <<EOF
+rm -f "$R/usb_gadget/g1/configs/b.1/function1"
+EOF
+mk_hal_on "$R" "$WORK/b2-s06-on.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_BASE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    ISO_USB_BUDGET_CS=1000 sh "$WORK/b2-s06-on.sh" 1 "" "" "" 1 "$(tuple "$H_ISO" hal.iso 1 1)" 2>&1)
+B2_RC=$?
+check "B2-S06 稳定窗口内断连：非零退出、末行是回滚失败而非 Success" "1|Error: Could not enable USB sharing through vendor USB HAL" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-S06 输出无任何 Success 行（瞬时满足不判成功）" "0" "$(printf '%s\n' "$OUT" | grep -c '^Success' || true)"
+check "B2-S06 模式不可核验时不追加 svc（仅开启那 1 次）" "1" "$(cat "$R/svc_count")"
+check "B2-S06 不替外部重建被移除的 ADB 链接、也不清本次介质" "no|$H_ISO" \
+    "$([ -L "$R/usb_gadget/g1/configs/b.1/function1" ] && echo yes || echo no)|$(cat "$(LUN_DIR "$R" 0)/file")"
+
+# ---------- D2（F03）：恢复路径极小预算（< 100cs 下限）不得派发 svc 或写属性 ----------
+setup_hal_mtp_tree hal-b2-f03
+printf 'mass_storage' > "$R/props/vendor.usb.config"
+rm -f "$R/usb_gadget/g1/configs/b.1/function0"
+ln -s "../../functions/mass_storage.0" "$R/usb_gadget/g1/configs/b.1/function2"
+printf '0x05c6' > "$R/usb_gadget/g1/idVendor"
+printf '0x9015' > "$R/usb_gadget/g1/idProduct"
+printf '' > "$R/java_funcs"
+mk_hal_off "$R" "$WORK/b2-f03-off.sh"
+OUT=$(SVC_SYNC=1 ISO_USB_RESTORE_KIND='mtp' ISO_USB_ORIG_VENDOR='' ISO_USB_EXPECTED_VIDPID='0x2717:0xff48' \
+    sh "$WORK/b2-f03-off.sh" recover 100 2>&1)
+B2_RC=$?
+check "B2-F03 极小预算恢复：非零退出且末行报未能干净恢复" "1|Error: USB mode did not restore cleanly" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-F03 极小预算下 svc 新增 0、resetprop 静默写 0" "0/0" "$(cat "$R/svc_count")/$(hal_rp_writes)"
+check "B2-F03 预算不足时不触碰拓扑与属性" "mass_storage|yes" \
+    "$(cat "$R/props/vendor.usb.config")|$([ -L "$R/usb_gadget/g1/configs/b.1/function2" ] && echo yes || echo no)"
+
+# ---------- D3（F03）：无 deadline 时 hal_svc_usb_once 仍必须走有界 timeout ----------
+setup_hal_mtp_tree hal-b2-f03t
+B2_REAL_TIMEOUT=$(command -v timeout)
+case "$B2_REAL_TIMEOUT" in /*) ;; *) B2_REAL_TIMEOUT=/usr/bin/timeout ;; esac
+mkdir -p "$R/tbin"
+printf '%s\n' "$B2_REAL_TIMEOUT" > "$R/tbin/realpaths"
+cat > "$R/tbin/timeout" <<'SHIM'
+#!/bin/sh
+printf 'TIMEOUT:%s\n' "$*" >> "$FAKE_ROOT/timeout_calls.log"
+exec "$(sed -n 1p "$(dirname "$0")/realpaths")" "$@"
+SHIM
+chmod +x "$R/tbin/timeout"
+: > "$R/timeout_calls.log"
+B2_COMMON2=$(ROOT_SUBST "$R" < "$SRC_DIR/gadget_common.sh")
+B2_T1=$(env -u ISO_USB_BUDGET_CS -u USB_DEADLINE_END PATH="$R/tbin:$B2_HP:$PATH" FAKE_ROOT="$R" \
+    ISO_UPTIME_FILE="$R/uptime" sh -c "$B2_COMMON2
+hal_svc_usb_once mtp 100
+echo rc=\$?" 2>/dev/null)
+check "B2-F03 无预算时 hal_svc_usb_once 仍调用 timeout 且有界 1.00 秒" "TIMEOUT:1.00 svc usb setFunctions mtp|1" \
+    "$(sed -n 1p "$R/timeout_calls.log")|$(cat "$R/svc_count")"
+check "B2-F03 timeout 包装器透传到真实 timeout（rc=0）" "rc=0" "$(printf '%s\n' "$B2_T1" | tail -n1)"
+B2_NOW=$(cat "$R/vtime")
+PATH="$R/tbin:$B2_HP:$PATH" FAKE_ROOT="$R" ISO_UPTIME_FILE="$R/uptime" sh -c "$B2_COMMON2
+USB_DEADLINE_END=\$(( $B2_NOW + 80 ))
+hal_svc_usb_once mtp 100" >/dev/null 2>&1
+check "B2-F03 有 deadline 时 timeout 上限被剩余预算压到 0.75 秒（绝不退化成无界裸 svc）" "TIMEOUT:0.75 svc usb setFunctions mtp" \
+    "$(sed -n 2p "$R/timeout_calls.log")"
+
+# ---------- E1（X11）：F000 共享期锁屏后的只读刷新 ----------
+setup_pure b2-x11
+pure_run on f000_charge 1400 "$H_ISO"
+check "B2-X11 共享期开启成功（前置）" "0|Success" "$RC|$LAST"
+printf 'true' > "$R/java_screen_locked"
+B2_ACT=$(actions); B2_SVC=$(cat "$R/svc_count")
+mk_read "$R" "$R/b2-x11-read.sh"
+SNAP=$(env PATH="$PB:$WORK/halbin:$PATH" sh "$R/b2-x11-read.sh" 2>/dev/null)
+B2_SNAP_RC=$?
+check "B2-X11 锁屏后只读快照仍返回 Success 且 fwValid=1" "0|Success|1" \
+    "$B2_SNAP_RC|$(printf '%s\n' "$SNAP" | tail -n1)|$(fw_field "$SNAP" 1)"
+check "B2-X11 快照如实读出锁屏位与逻辑目标" "CHARGING|1|0" \
+    "$(fw_field "$SNAP" 2)|$(fw_field "$SNAP" 5)|$(fw_field "$SNAP" 6)"
+check "B2-X11 快照零 setprop/resetprop 写入" "0|0" \
+    "$(wc -l < "$R/setprop.log" | tr -d ' ')|$(wc -l < "$R/resetprop.log" | tr -d ' ')"
+check "B2-X11 快照不触发 svc 或任何 Binder 切换动作" "$B2_SVC|$B2_ACT" \
+    "$(cat "$R/svc_count")|$(actions)"
+
+# ---------- E2（X11）：f000_mtp 开启后按充电目标关闭 —— 恢复阶段不重发 MTP ----------
+setup_pure b2-x11-mtp
+printf mtp > "$R/java_funcs"
+pure_run on f000_mtp 1400 "$H_ISO"
+check "B2-X11b f000_mtp 开启成功（前置，actions 只含 CHARGING,NONE）" "0|Success|CHARGING,NONE" "$RC|$LAST|$(actions)"
+: > "$L/file"
+B2_SVC2=$(cat "$R/svc_count")
+pure_run off f000_charge 1150
+check "B2-X11b 以充电目标关闭：Success 且只补一次 RESTORE、不再发 MTP" "0|Success|CHARGING,NONE,RESTORE" \
+    "$RC|$LAST|$(actions)"
+check "B2-X11b 关闭全程未新增任何 svc（不重发 MTP 请求）" "$B2_SVC2" "$(cat "$R/svc_count")"
+pure_run off f000_charge 1150
+check "B2-X11b 连续再关一次幂等：Success 且 actions/svc 均无新增" "0|Success|CHARGING,NONE,RESTORE|$B2_SVC2" \
+    "$RC|$LAST|$(actions)|$(cat "$R/svc_count")"
+
+# ---------- E3（X11）：pure_storage 恢复阶段失败 —— 不重发 MTP ----------
+setup_pure b2-x11-restorefail
+printf mtp > "$R/java_funcs"
+pure_run on f000_mtp 1400 "$H_ISO"
+: > "$L/file"
+B2P="$WORK/b2-purebin"
+mkdir -p "$B2P"
+printf '%s\n' "$PB/app_process" > "$B2P/realpaths"
+cat > "$B2P/app_process" <<'SHIM'
+#!/bin/sh
+R=$FAKE_ROOT
+if [ "${3:-}" = "restore" ]; then
+    echo RESTORE >> "$R/actions"
+    exit 1
+fi
+exec "$(sed -n 1p "$(dirname "$0")/realpaths")" "$@"
+SHIM
+chmod +x "$B2P/app_process"
+B2_SVC3=$(cat "$R/svc_count")
+OUT=$(env PATH="$B2P:$PB:$WORK/halbin:$PATH" ISO_GADGET_APK="/fake/app.apk" \
+    sh "$R/pure.sh" off f000_mtp 1150 2>&1)
+B2_RC=$?
+check "B2-X11c 恢复阶段失败：非零退出且末行明确未干净恢复" "1|Error: USB mode did not restore cleanly" \
+    "$B2_RC|$(printf '%s\n' "$OUT" | tail -n1)"
+check "B2-X11c 失败路径只发到 RESTORE 为止，未重发 MTP 请求" "CHARGING,NONE,RESTORE" "$(actions)"
+check "B2-X11c 恢复阶段失败不新增 svc（计划内只有开启那次充电请求）" "$B2_SVC3" "$(cat "$R/svc_count")"
+
+unset FAKE_ROOT FAKE_COMMON_ROOT ISO_UPTIME_FILE
 export PATH="$WORK/test-bin:$PATH"
 
 echo
