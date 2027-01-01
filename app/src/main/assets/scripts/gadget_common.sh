@@ -25,8 +25,8 @@ usb_hal_mode() {
 }
 
 # Detect the user's non-mass_storage function baseline. Prefer live non-mass_storage symlinks
-# (the topology currently applied to the gadget); fall back to sys.usb.config when no mtp/ptp
-# symlink is present.
+# whose function target directory exists (the topology currently applied to the gadget);
+# fall back to sys.usb.config when no live mtp/ptp symlink is present.
 detect_base_function_mode() {
     local CFG l L OUT
     OUT=""
@@ -34,8 +34,12 @@ detect_base_function_mode() {
         [ -L "$l" ] || continue
         L=$(readlink "$l" 2>/dev/null || true)
         case "$L" in
-            */functions/mtp.gs0|*/functions/ffs.mtp) echo "mtp"; return 0 ;;
-            */functions/ptp.gs1|*/functions/ffs.ptp) OUT="ptp" ;;
+            */functions/mtp.gs0|*/functions/ffs.mtp)
+                if [ -d "$l" ]; then echo "mtp"; return 0; fi
+                ;;
+            */functions/ptp.gs1|*/functions/ffs.ptp)
+                if [ -d "$l" ]; then OUT="ptp"; fi
+                ;;
         esac
     done
     if [ -n "$OUT" ]; then
@@ -328,6 +332,22 @@ restore_legacy_usb_mode() {
     local N=0
     while [ "$N" -lt 2 ]; do
         setprop vendor.usb.config '' 2>/dev/null || true
+        clear_dangling_mtp_links
+        # AOSP UsbDeviceManager.trySetEnabledFunctions skips setUsbConfig when the requested
+        # functions string already equals mCurrentFunctionsStr (mCurrentFunctionsApplied=true).
+        # After round 1 failed to rebuild links, a missing link cannot be restored by a bare
+        # same-mode svc; bounce through charging once so init/UsbDeviceManager rebuild links.
+        # Only runs when Framework reports the target mode already active (never on normal success).
+        if [ "$N" -gt 0 ] && [ "$TRY" != "charging" ] &&
+           [ "$(legacy_fw_current_mode 2>/dev/null || true)" = "$TRY" ]; then
+            hal_svc_usb "" || true
+            TENTHS=25
+            while [ "$TENTHS" -gt 0 ]; do
+                [ "$(legacy_fw_current_mode 2>/dev/null || true)" != "$TRY" ] && break
+                sleep 0.2 2>/dev/null || sleep 1
+                TENTHS=$((TENTHS - 1))
+            done
+        fi
         case "$TRY" in
             mtp) hal_svc_usb mtp || true ;;
             ptp) hal_svc_usb ptp || true ;;
@@ -368,6 +388,26 @@ clear_managed_ms_links() {
     done
 }
 
+# Remove Legacy symlinks pointing to a missing ffs.mtp/ffs.ptp function directory.
+# UsbDeviceManager's svc usb setFunctions only rebuilds links in normal transitions;
+# a dangling ffs.mtp left by an aborted relink must be removed explicitly so it is
+# neither mistaken for a live MTP link nor carried into the next sharing session.
+clear_dangling_mtp_links() {
+    local l T
+    [ -n "${CONFIG_PATH:-}" ] || return 0
+    for l in "$CONFIG_PATH"/*; do
+        [ -L "$l" ] || continue
+        T=$(readlink "$l" 2>/dev/null || true)
+        case "$T" in
+            */functions/ffs.mtp|*/functions/ffs.ptp)
+                if [ ! -d "$l" ]; then
+                    rm -f "$l" 2>/dev/null || true
+                fi
+                ;;
+        esac
+    done
+}
+
 # Restore saved idVendor/idProduct after topology links match, so the host enumerates
 # the original non-sharing USB identity rather than the sharing 05C6:9015 pair.
 restore_saved_vids_and_strings() {
@@ -404,8 +444,12 @@ base_topology_ok() {
         [ -L "$l" ] || continue
         L=$(readlink "$l" 2>/dev/null || true)
         case "$L" in
-            */functions/mtp.gs0|*/functions/ffs.mtp) HAS_MTP=1 ;;
-            */functions/ptp.gs1|*/functions/ffs.ptp) HAS_PTP=1 ;;
+            */functions/mtp.gs0|*/functions/ffs.mtp)
+                [ -d "$l" ] && HAS_MTP=1
+                ;;
+            */functions/ptp.gs1|*/functions/ffs.ptp)
+                [ -d "$l" ] && HAS_PTP=1
+                ;;
         esac
     done
     case "$WANT" in

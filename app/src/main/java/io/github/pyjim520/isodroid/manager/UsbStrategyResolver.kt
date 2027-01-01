@@ -258,7 +258,7 @@ object UsbStrategyResolver {
             if (occupied.isNotEmpty()) {
                 return UsbDecision.Reject(ReasonCodes.MEDIA_MOUNTED_BEFORE_RECOVERY)
             }
-            if (!recoveryRequired) return UsbDecision.NoOpAlreadySatisfied
+            if (!recoveryRequired && !hasLegacyLinkAnomaly(snapshot)) return UsbDecision.NoOpAlreadySatisfied
         } else {
             if (!snapshot.isSharing && occupied.isEmpty() && !recoveryRequired) {
                 return UsbDecision.NoOpAlreadySatisfied
@@ -309,6 +309,11 @@ object UsbStrategyResolver {
 
     /** 与 `UsbStorageState.isHalNoAdbBaseline` 等价。 */
     private fun halNoAdbBaseline(f: StartFacts): Boolean = f.snapshotOk && f.snapshot.isHalNoAdbBaseline
+
+    /** 非 HAL 存在悬空 ffs.mtp 残留断链（与 `UsbStorageState.legacyLinkAnomaly` 一致）。 */
+    private fun hasLegacyLinkAnomaly(snapshot: UsbGadgetSnapshot): Boolean =
+        !snapshot.halManaged &&
+            (snapshot.mtpLinkForm == "FFS_DANGLING" || snapshot.mtpLinkForm == "MIXED")
 
     /**
      * 原因码核心（[startBlockReason] 与 [resolveStart] 共用的唯一实现）。

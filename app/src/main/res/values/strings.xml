@@ -220,6 +220,11 @@
     <string name="action_clear_residual_media">Eject remaining media</string>
     <string name="action_recover_usb_mode">Restore USB mode</string>
     <string name="status_usb_needs_recovery">USB mode needs to be restored before sharing</string>
+    <string name="status_session_record_error">USB session record could not be read. Reset it to eject remaining media safely</string>
+    <string name="status_legacy_link_anomaly">Incomplete MTP link residue detected. Restore USB mode before sharing</string>
+    <string name="action_reset_usb_session">Reset session record</string>
+    <string name="dlg_reset_session_title">Reset USB session record?</string>
+    <string name="dlg_reset_session_message">This discards the unreadable local recovery record and ejects any remaining media. It does not change your current USB mode. Any F000 pure-storage link left over is reported separately and never reconfigured automatically.</string>
     <string name="action_eject">Eject</string>
     <string name="title_create_disk">Create disk image</string>
     <string name="label_create_target">Location: %1$s</string>

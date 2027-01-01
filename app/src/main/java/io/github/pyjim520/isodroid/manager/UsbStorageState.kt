@@ -203,6 +203,18 @@ data class UsbStorageState(
     val anyLunHasMedia: Boolean
         get() = snapshot?.luns?.any { it.hasMedia } == true
 
+    /**
+     * Legacy（非 HAL）下存在悬空 `ffs.mtp` 残留断链（`FFS_DANGLING` 或 `MIXED`）：
+     * 开启准入按白名单拒绝（`startBlockReason` 返回不支持基线），但界面应给出
+     * 明确的断链诊断与「恢复 USB 模式」受控清理出口。
+     */
+    val legacyLinkAnomaly: Boolean
+        get() {
+            val s = snapshot ?: return false
+            return snapshotOk && !s.halManaged &&
+                (s.mtpLinkForm == "FFS_DANGLING" || s.mtpLinkForm == "MIXED")
+        }
+
     /** 恢复只处理无介质异常；有介质时必须保留安全弹出或正常关闭入口。 */
     val recoveryRequired: Boolean
         get() {

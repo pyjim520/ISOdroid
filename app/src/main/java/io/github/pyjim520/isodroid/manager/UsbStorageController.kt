@@ -891,7 +891,9 @@ class UsbStorageController(
     /**
      * 仅弹出残留介质，系统 USB 模式保持现状。
      */
-    suspend fun clearResidualMedia(): String = usbMutex.withLock {
+    suspend fun clearResidualMedia(): String = clearResidualMediaInternal(allowUnreadablePureStorageFrame = false)
+
+    private suspend fun clearResidualMediaInternal(allowUnreadablePureStorageFrame: Boolean): String = usbMutex.withLock {
         _state.value = _state.value.copy(busy = true, lastError = null)
         var wroteDevice = false
         var ejectedCount = 0
@@ -900,12 +902,16 @@ class UsbStorageController(
             if (!refreshLocked()) return@withLock "Error: Could not verify USB state"
             val pre = _state.value.snapshot!!
             val fixedSession = verifiedMtpSession
-            if (_state.value.isSharing) {
+            if (_state.value.isSharing &&
+                !(allowUnreadablePureStorageFrame && pre.halManaged && pre.idProduct == "f000")
+            ) {
                 val e = "Error: USB sharing is already active with different media"
                 _state.value = _state.value.copy(lastError = e)
                 return@withLock e
             }
-            if (_state.value.usbModeConflict) return@withLock "Error: USB mode conflict"
+            if (_state.value.usbModeConflict &&
+                !(allowUnreadablePureStorageFrame && pre.halManaged && pre.idProduct == "f000")
+            ) return@withLock "Error: USB mode conflict"
             val isHal = pre.halManaged
             val deadlineNs = startedNs + if (isHal) HAL_OPERATION_BUDGET_NS else LEGACY_OPERATION_BUDGET_NS
             for (lun in pre.luns.filter { it.hasMedia }) {
@@ -944,6 +950,81 @@ class UsbStorageController(
         } finally {
             _state.value = _state.value.copy(busy = false)
         }
+    }
+
+    /**
+     * 显式确认后的会话记录自愈与介质清理出口（供 UI 确认弹窗调用）。
+     *
+     * 与 [refresh] 严格区分：刷新绝不删除读取异常的会话文件；只有用户明确确认后才在锁内：
+     * 1. 重新核验快照并确认仍处于 `sessionReadError`（已恢复可读则不删，直接按普通清理收尾）；
+     * 2. 要求当前 bootId 非空（未知 boot 下拒绝删除记录，避免跨 boot 误删有效意图）；
+     * 3. 调用 `mtpSessionStore.clear()` 并回读为 null；失败则保留 `sessionReadError` 现场并报错；
+     * 4. 清理成功后只执行纯弹出介质逻辑（[clearResidualMedia]），绝不调用 `turnOff` 或切换 USB 模式。
+     *    若仍留有非本会话记录的 F000 链路，弹出后由现有无会话 F000 冲突规则如实提示。
+     */
+    suspend fun resetSessionRecordAndCleanMedia(): String {
+        var recordCleared = false
+        val precheckError = usbMutex.withLock {
+            _state.value = _state.value.copy(busy = true, lastError = null)
+            try {
+                if (!refreshLockedWithBudget(RootManager.USB_SNAPSHOT_TIMEOUT_MS)) {
+                    return@withLock "Error: Could not verify USB state"
+                }
+                if (!_state.value.sessionReadError) {
+                    null
+                } else if (_state.value.isSharing &&
+                    !(_state.value.snapshot?.let { it.halManaged && it.idProduct == "f000" } == true)
+                ) {
+                    // 非 F000 的 9015 共享态仍依赖会话记录恢复原模式，禁止删会话文件。
+                    val e = "Error: USB sharing is already active with different media"
+                    _state.value = _state.value.copy(lastError = e)
+                    return@withLock e
+                } else {
+                    val currentBoot = try {
+                        bootId()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (currentBoot.isBlank()) {
+                        val e = "Error: Could not clear USB session record"
+                        _state.value = _state.value.copy(lastError = e)
+                        return@withLock e
+                    }
+                    val cleared = try {
+                        withContext(Dispatchers.IO) {
+                            mtpSessionStore.clear()
+                            mtpSessionStore.read() == null
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!cleared) {
+                        val e = "Error: Could not clear USB session record"
+                        _state.value = _state.value.copy(lastError = e, sessionReadError = true)
+                        return@withLock e
+                    }
+                    verifiedMtpSession = null
+                    unverifiedStopError = null
+                    recordCleared = true
+                    _state.value = _state.value.copy(
+                        sessionReadError = false,
+                        mtpSessionPending = false,
+                        pureStorageSession = false,
+                        recoveryPending = false,
+                        lastError = null
+                    )
+                    null
+                }
+            } finally {
+                _state.value = _state.value.copy(busy = false)
+            }
+        }
+        if (precheckError != null) return precheckError
+        return clearResidualMediaInternal(allowUnreadablePureStorageFrame = recordCleared)
     }
 
     private suspend fun cleanupMedia(unassociatedOnly: Boolean): String = usbMutex.withLock {
@@ -1091,7 +1172,8 @@ class UsbStorageController(
             s.halManaged && mtpSession != null && mtpBaselineRestored(s, mtpSession)
         UsbRestoreTarget.CHARGING -> s.halManaged && halBaselineRestored(s)
         UsbRestoreTarget.LEGACY -> {
-            !s.halManaged && scriptSucceeded && !s.managedLinkPresent && s.luns.none { it.hasMedia }
+            !s.halManaged && scriptSucceeded && !s.managedLinkPresent && s.luns.none { it.hasMedia } &&
+                s.mtpLinkForm !in setOf("FFS_DANGLING", "MIXED")
         }
     }
 

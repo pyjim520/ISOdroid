@@ -220,6 +220,11 @@
     <string name="action_clear_residual_media">弹出残留介质</string>
     <string name="action_recover_usb_mode">恢复 USB 模式</string>
     <string name="status_usb_needs_recovery">USB 模式待恢复，恢复后可开启共享</string>
+    <string name="status_session_record_error">USB 会话记录读取异常，可重置记录以安全弹出残留介质</string>
+    <string name="status_legacy_link_anomaly">检测到 MTP 残留断链，恢复 USB 模式后可开启共享</string>
+    <string name="action_reset_usb_session">重置会话记录</string>
+    <string name="dlg_reset_session_title">重置 USB 会话记录？</string>
+    <string name="dlg_reset_session_message">此操作仅放弃读取失败的本地恢复记录并弹出残留介质，不会切换当前 USB 模式；若设备仍留有 F000 纯存储链路，应用会如实提示异常而不会自动重配拓扑。</string>
     <string name="action_eject">弹出</string>
     <string name="title_create_disk">创建磁盘镜像</string>
     <string name="label_create_target">位置：%1$s</string>

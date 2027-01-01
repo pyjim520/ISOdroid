@@ -448,6 +448,128 @@ class UsbSessionLifecycleTest {
         assertTrue(c.state.value.isSharing)
     }
 
+    @Test
+    fun explicitSessionResetClearsUnreadableRecordAndOnlyEjectsResidualMedia() = runBlocking {
+        // F000 共享态残留介质（isSharing=true、usbModeConflict=true，普通弹出被拒）。
+        var fileBroken = true
+        val store = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? {
+                if (fileBroken) throw IOException("corrupt session file")
+                return null
+            }
+            override fun write(session: StoredMtpSession) { fileBroken = false }
+            override fun clear() { fileBroken = false }
+        }
+        // 非共享且残留介质（F000 帧带残留介质：状态层 pureStorageSession=false 会把 usbModeConflict 判为 true）。
+        val residualPure = pureSharing("/storage/emulated/0/a.iso")
+        val b = FakeBackend(residualPure)
+        val c = controller(b, store)
+
+        c.refresh()
+        assertTrue(c.state.value.sessionReadError)
+        assertTrue("纯存储夹具确实处于物理共享帧", c.state.value.isSharing)
+        assertTrue("确认前 F000 帧确实会因无会话证据触发 usbModeConflict 挡住普通弹出", c.state.value.usbModeConflict)
+        assertEquals("Success", c.resetSessionRecordAndCleanMedia())
+
+        assertNull("显式确认后损坏会话文件必须被清除", store.read())
+        assertFalse("损坏文件必须已被删除", fileBroken)
+        assertFalse(c.state.value.sessionReadError)
+        assertFalse(c.state.value.mtpSessionPending)
+        assertEquals("残留介质已被纯弹出清空", 1, b.ejectCount)
+        assertTrue("自愈路径绝不发拓扑恢复或关闭请求", b.stopRequests.isEmpty())
+        assertEquals("自愈路径绝不发开启请求", 0, b.turnOnCount)
+        assertTrue("清理后剩余的无会话 F000 帧继续如实报模式冲突，绝不谎报已恢复充电",
+            c.state.value.usbModeConflict)
+        assertFalse(c.state.value.busy)
+    }
+
+    @Test
+    fun explicitSessionResetWithoutMediaOnlyClearsRecordAndSendsZeroWrites() = runBlocking {
+        var fileBroken = true
+        val store = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? {
+                if (fileBroken) throw IOException("corrupt session file")
+                return null
+            }
+            override fun write(session: StoredMtpSession) { fileBroken = false }
+            override fun clear() { fileBroken = false }
+        }
+        val b = FakeBackend(halChargingBaseline())
+        val c = controller(b, store)
+
+        c.refresh()
+        assertTrue(c.state.value.sessionReadError)
+        assertEquals("Success", c.resetSessionRecordAndCleanMedia())
+
+        assertNull(store.read())
+        assertFalse(c.state.value.sessionReadError)
+        assertEquals(0, b.ejectCount)
+        assertTrue(b.stopRequests.isEmpty())
+        assertEquals(0, b.turnOnCount)
+        assertEquals("无残留介质时仅清本地记录，零设备写", emptyList<String>(), b.log)
+        assertNull(c.state.value.startBlockReason)
+    }
+
+    @Test
+    fun sessionResetWhenRecordAlreadyRecoveredDoesNotBypassSharingGuardOnF000() = runBlocking {
+        val store = ScriptedSessionStore().apply { failRead = true }
+        val b = FakeBackend(pureSharing("/storage/emulated/0/a.iso"))
+        val c = controller(b, store)
+        c.refresh()
+        assertTrue(c.state.value.sessionReadError)
+
+        // 弹窗停留期间会话文件恢复为可读的同 boot f000_charge 会话：确认动作不得删它，也不得借用 F000 旁路弹出有效共享介质。
+        store.failRead = false
+        store.write(StoredMtpSession(BOOT, "", noAdbVidPid, SessionBaseKind.NO_ADB.wire, "none", true))
+        assertEquals("Error: USB sharing is already active with different media", c.resetSessionRecordAndCleanMedia())
+        assertEquals(0, b.ejectCount)
+        assertTrue(b.stopRequests.isEmpty())
+        assertTrue(c.state.value.isSharing)
+    }
+
+    @Test
+    fun explicitSessionResetFailureOrBlankBootKeepsErrorStateAndMediaUntouched() = runBlocking {
+        // 1) 清理抛异常：保留 sessionReadError 与介质现场，零设备写。
+        val failingStore = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? = throw IOException("corrupt bytes")
+            override fun write(session: StoredMtpSession) = Unit
+            override fun clear() { throw IOException("disk io error on delete") }
+        }
+        val mediaSnap = halChargingBaseline().copy(
+            managedLinkPresent = true,
+            udcBound = false,
+            udcState = "",
+            luns = listOf(LunFact("0", "/a.iso", true, true))
+        )
+        val b1 = FakeBackend(mediaSnap)
+        val c1 = controller(b1, failingStore)
+        c1.refresh()
+        assertEquals("Error: Could not clear USB session record", c1.resetSessionRecordAndCleanMedia())
+        assertTrue(c1.state.value.sessionReadError)
+        assertEquals(0, b1.ejectCount)
+        assertTrue(b1.stopRequests.isEmpty())
+
+        // 2) bootId 为空：拒绝删除记录，保持 sessionReadError 与零设备写。
+        var file2Broken = true
+        val store2 = object : MtpSessionStore {
+            override fun read(): StoredMtpSession? {
+                if (file2Broken) throw IOException("corrupt session file")
+                return null
+            }
+            override fun write(session: StoredMtpSession) { file2Broken = false }
+            override fun clear() { file2Broken = false }
+        }
+        val b2 = FakeBackend(mediaSnap)
+        val c2 = controller(b2, store2, bootProvider = { "" })
+        c2.refresh()
+        assertTrue(c2.state.value.sessionReadError)
+        assertEquals("Error: Could not clear USB session record", c2.resetSessionRecordAndCleanMedia())
+        assertTrue(c2.state.value.sessionReadError)
+        assertTrue("bootId 未知时记录文件不得被删除", file2Broken)
+        assertEquals(0, b2.ejectCount)
+        assertTrue(b2.stopRequests.isEmpty())
+    }
+
     // ---------- 2. VendorCharging 独立会话（M03） ----------
 
     @Test

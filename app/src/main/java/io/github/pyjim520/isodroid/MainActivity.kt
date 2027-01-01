@@ -428,6 +428,7 @@ fun HomeScreen(
     // Checked inside the dialog: also delete the file from storage.
     var deleteFileToo by remember(itemPendingRemove) { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
+    var confirmResetSession by remember { mutableStateOf(false) }
 
     fun showUsbResult(result: String) {
         if (result.startsWith("Error")) {
@@ -442,6 +443,25 @@ fun HomeScreen(
     val libraryState by usbViewModel.libraryState.collectAsState()
     // 文件任务忙碌：禁用重复创建/导入，并给出「正在处理」提示（计划 §5.4）。
     val isFileTaskBusy by usbViewModel.fileTaskBusy.collectAsState()
+
+    if (confirmResetSession) {
+        AlertDialog(
+            onDismissRequest = { confirmResetSession = false },
+            title = { Text(context.getString(R.string.dlg_reset_session_title)) },
+            text = { Text(context.getString(R.string.dlg_reset_session_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmResetSession = false
+                    usbViewModel.resetSessionRecordAndCleanMedia(::showUsbResult)
+                }) { Text(context.getString(R.string.action_reset_usb_session)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmResetSession = false }) {
+                    Text(context.getString(R.string.action_cancel))
+                }
+            }
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -510,6 +530,9 @@ fun HomeScreen(
                     summary = when {
                         busy -> context.getString(R.string.status_applying_usb)
                         !usbState.snapshotOk -> context.getString(R.string.status_usb_unverified)
+                        usbState.sessionReadError -> context.getString(R.string.status_session_record_error)
+                        usbState.usbModeConflict -> context.getString(R.string.status_usb_mode_conflict)
+                        !sharing && usbState.legacyLinkAnomaly -> context.getString(R.string.status_legacy_link_anomaly)
                         !sharing && usbState.recoveryRequired ->
                             context.getString(R.string.status_usb_needs_recovery)
                         !sharing && usbState.anyLunHasMedia -> context.getString(R.string.status_residual_media)
@@ -521,7 +544,15 @@ fun HomeScreen(
                         (sharing || selectedCount > 0 || usbState.anyLunHasMedia),
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (!sharing && usbState.anyLunHasMedia && !usbState.usbModeConflict) {
+                            // 会话记录读取异常：由用户确认后只放弃损坏记录并纯弹出介质，不改 USB 模式。
+                            if (usbState.sessionReadError &&
+                                (!sharing || (usbState.snapshot?.let { it.halManaged && it.idProduct == "f000" } == true))) {
+                                TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
+                                    confirmResetSession = true
+                                }) { Text(context.getString(R.string.action_reset_usb_session)) }
+                            }
+                            if (!sharing && !usbState.sessionReadError && usbState.anyLunHasMedia &&
+                                !usbState.usbModeConflict) {
                                 TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
                                     usbViewModel.clearResidualMedia(::showUsbResult)
                                 }) { Text(context.getString(R.string.action_clear_residual_media)) }
@@ -529,7 +560,7 @@ fun HomeScreen(
                             // 非共享、无残留介质但存在可确认的恢复需求：给出显式的恢复入口
                             // （架构 §8.1）。总开关的准入与自动恢复行为保持不变。
                             if (!sharing && !usbState.usbModeConflict && !usbState.anyLunHasMedia &&
-                                usbState.recoveryRequired) {
+                                (usbState.recoveryRequired || (!usbState.sessionReadError && usbState.legacyLinkAnomaly))) {
                                 TextButton(enabled = !busy && usbViewModel.isRooted, onClick = {
                                     usbViewModel.recoverUsbMode(::showUsbResult)
                                 }) { Text(context.getString(R.string.action_recover_usb_mode)) }

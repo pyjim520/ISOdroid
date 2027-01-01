@@ -3816,6 +3816,113 @@ check "B2-X11c 恢复阶段失败不新增 svc（计划内只有开启那次充�
 unset FAKE_ROOT FAKE_COMMON_ROOT ISO_UPTIME_FILE
 export PATH="$WORK/test-bin:$PATH"
 
+# ---------- Legacy 悬空 ffs.mtp 断链：无快照恢复清理断链并回真实基线，不误判为已 MTP ----------
+echo
+echo "=== Legacy 悬空 ffs.mtp 断链清理（FFS_DANGLING / MIXED）==="
+R="$WORK/legacy-dangling"; make_tree "$R" no
+G="$R/usb_gadget/g1"; CFG="$G/configs/b.1"
+mkdir -p "$G/functions/ffs.adb" "$G/functions/mtp.gs0"
+# 注意：故意不创建 functions/ffs.mtp 目录，使 ../../functions/ffs.mtp 成为真实悬空软链。
+ln -s "../../functions/ffs.mtp" "$CFG/f1"
+printf '0x2717' > "$G/idVendor"
+printf '0xff40' > "$G/idProduct"
+printf 'mtp' > "$R/sys_cfg"
+printf 'fake-udc' > "$G/UDC"
+printf 'configured' > "$R/class/udc/fake-udc/state"
+mk_off "$R" "$WORK/ld-dangling-off.sh"
+OUT=$(sh "$WORK/ld-dangling-off.sh" 2>&1)
+check "Legacy 悬空 ffs.mtp 无快照恢复返回 Success" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "Legacy 悬空 ffs.mtp 断链已被清除（配置下零悬空软链）" "0" \
+    "$(for l in "$CFG"/*; do [ -L "$l" ] && [ ! -d "$l" ] && echo hit; done | wc -l | tr -d ' ')"
+check "Legacy 悬空 ffs.mtp 不被误判成原 MTP 已就绪（按 sys.usb.config 恢复真实 MTP 或充电，无 ffs.mtp 断链残留）" "0" \
+    "$(for l in "$CFG"/*; do [ -L "$l" ] || continue; T=$(readlink "$l"); case "$T" in */ffs.mtp) [ -d "$G/functions/ffs.mtp" ] || echo bad ;; esac; done | wc -l | tr -d ' ')"
+
+# 直接单测 helper 与判据（不依赖 svc 替身重建），确保新判据与清理函数自身有牙。
+R2="$WORK/legacy-helpers"; make_tree "$R2" no
+G2="$R2/usb_gadget/g1"; CFG2="$G2/configs/b.1"
+mkdir -p "$G2/functions/ffs.adb" "$G2/functions/mtp.gs0"
+ln -s "../../functions/mtp.gs0" "$CFG2/f1"
+ln -s "../../functions/ffs.mtp" "$CFG2/f2_dangling"
+COMMON_H=$(ROOT_SUBST "$R2" < "$SRC_DIR/gadget_common.sh")
+# 先只留悬空 ffs.mtp（去掉有效 mtp.gs0），验证 base_topology_ok 与 detect_base_function_mode 都不认悬空链：
+mv "$CFG2/f1" "$WORK/legacy-helpers-gs0.bak"
+TOPO_BEFORE=$(G_DIR="$G2" CONFIG_PATH="$CFG2" sh -c "$COMMON_H; if base_topology_ok mtp; then echo ok; else echo reject; fi")
+printf 'none' > "$R2/sys_cfg"
+TOPO_NONE=$(G_DIR="$G2" CONFIG_PATH="$CFG2" sh -c "$COMMON_H; detect_base_function_mode")
+check "base_topology_ok 拒绝悬空 ffs.mtp" "reject" "$TOPO_BEFORE"
+check "sys.usb.config=none 时悬空 ffs.mtp 不得把基线误判为 mtp" "charging" "$TOPO_NONE"
+
+# 恢复有效 mtp.gs0 一起测清理函数的选择性。
+mv "$WORK/legacy-helpers-gs0.bak" "$CFG2/f1"
+HELPER_OUT=$(G_DIR="$G2" CONFIG_PATH="$CFG2" sh -c "$COMMON_H; clear_dangling_mtp_links >/dev/null; [ -L '$CFG2/f1' ] && echo gs_kept || echo gs_deleted; [ -L '$CFG2/f2_dangling' ] && echo dangling_kept || echo dangling_removed")
+check "clear_dangling_mtp_links 保留有效 mtp.gs0 且删除悬空 ffs.mtp" "gs_kept
+dangling_removed" "$HELPER_OUT"
+
+# 有效 ffs.mtp 链接：base_topology_ok mtp 通过且清理函数保留（mtp.gs0 与 ffs.mtp 不同时并存以免形态混合，单独测 ffs.mtp）。
+rm -f "$CFG2/f1"
+mkdir -p "$G2/functions/ffs.mtp"
+ln -s "../../functions/ffs.mtp" "$CFG2/f2_dangling"
+TOPO_LIVE2=$(G_DIR="$G2" CONFIG_PATH="$CFG2" sh -c "$COMMON_H; if base_topology_ok mtp; then echo ok; else echo reject; fi; clear_dangling_mtp_links; [ -L '$CFG2/f2_dangling' ] && echo kept || echo deleted")
+check "有效 ffs.mtp 链接 base_topology_ok 通过且不被 clear_dangling_mtp_links 删除" "ok
+kept" "$TOPO_LIVE2"
+
+# 模拟 AOSP UsbDeviceManager：目标函数模式与当前 mCurrentFunctionsStr 相同时 svc 为 no-op。
+mkdir -p "$WORK/noop_svc_bin"
+cat > "$WORK/noop_svc_bin/dumpsys" <<'SHIM'
+#!/bin/sh
+[ "$1" = "usb" ] || { echo "USB MANAGER STATE"; exit 0; }
+F=$(cat "$FAKE_ROOT/java_funcs" 2>/dev/null)
+case "$F" in
+    mtp) M="MTP" ;;
+    ptp) M="PTP" ;;
+    *) M="" ;;
+esac
+if [ -n "$M" ]; then CUR_LINE="current_functions=$M"; else CUR_LINE="current_functions=0"; fi
+printf 'USB MANAGER STATE:\n  handler={\n      %s\n      current_functions_applied=true\n  }\n' "$CUR_LINE"
+SHIM
+cat > "$WORK/noop_svc_bin/svc" <<'SHIM'
+#!/bin/sh
+[ "$1" = "usb" ] || exit 0
+R="$FAKE_ROOT"
+N=$(cat "$R/svc_calls" 2>/dev/null || echo 0)
+printf '%s' "$((N + 1))" > "$R/svc_calls"
+WANT="${3:-charging}"
+CUR=$(cat "$R/java_funcs" 2>/dev/null)
+case "$CUR" in mtp) CUR_N=mtp ;; *) CUR_N=charging ;; esac
+if [ "$CUR_N" = "$WANT" ]; then
+    exit 0
+fi
+G="$R/usb_gadget/g1"; CFG="$G/configs/b.1"
+mkdir -p "$G/functions/mtp.gs0" "$G/functions/ffs.adb"
+for l in "$CFG"/*; do [ -L "$l" ] && rm -f "$l"; done
+if [ "$WANT" = "mtp" ]; then
+    printf 'mtp' > "$R/java_funcs"
+    printf 'mtp,adb' > "$R/sys_cfg"
+    ln -s "../../functions/mtp.gs0" "$CFG/f1"
+    ln -s "../../functions/ffs.adb" "$CFG/f2"
+else
+    : > "$R/java_funcs"
+    printf 'adb' > "$R/sys_cfg"
+    ln -s "../../functions/ffs.adb" "$CFG/f2"
+fi
+exit 0
+SHIM
+chmod +x "$WORK/noop_svc_bin/svc" "$WORK/noop_svc_bin/dumpsys"
+
+R3="$WORK/legacy-dangling-noop"; make_tree "$R3" no
+G3="$R3/usb_gadget/g1"; CFG3="$G3/configs/b.1"
+mkdir -p "$G3/functions/mtp.gs0" "$G3/functions/ffs.adb"
+ln -s "../../functions/ffs.mtp" "$CFG3/f1_dangling"
+printf 'mtp' > "$R3/java_funcs"
+printf 'mtp,adb' > "$R3/sys_cfg"
+printf 'fake-udc' > "$G3/UDC"
+printf 'configured' > "$R3/class/udc/fake-udc/state"
+mk_off "$R3" "$WORK/ld-noop-off.sh"
+OUT=$(PATH="$WORK/noop_svc_bin:$PATH" sh "$WORK/ld-noop-off.sh" 2>&1)
+check "Legacy svc 同模式 no-op 时两轮恢复靠第二轮充电回弹重建出有效 mtp.gs0" "Success" "$(printf '%s\n' "$OUT" | tail -n1)"
+check "充电回弹重建后配置下零悬空链接且有效 mtp.gs0 存在" "0|1" \
+    "$(for l in "$CFG3"/*; do [ -L "$l" ] && [ ! -d "$l" ] && echo bad; done | wc -l | tr -d ' ')|$([ -d "$CFG3/f1" ] && echo 1 || echo 0)"
+
 echo
 echo "============================================"
 echo "  通过 $PASS, 失败 $FAIL"

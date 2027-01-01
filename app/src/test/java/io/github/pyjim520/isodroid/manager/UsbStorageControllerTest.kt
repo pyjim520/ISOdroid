@@ -137,6 +137,8 @@ class UsbStorageControllerTest {
 
         var lastTurnOnMtpBase: MtpBaseSpec? = null
         var lastTurnOffMtpRestore: MtpRestoreSpec? = null
+        var lastTurnOffTarget: UsbRestoreTarget? = null
+        var lastTurnOffRecoverFlag: Boolean? = null
         var silentPropSupported = true
         override suspend fun supportsSilentProp(): Boolean = silentPropSupported
 
@@ -152,6 +154,8 @@ class UsbStorageControllerTest {
         override suspend fun turnOffGadget(request: UsbStopRequest): String {
             val recover = request.recover
             lastTurnOffMtpRestore = request.mtpRestore
+            lastTurnOffTarget = request.target
+            lastTurnOffRecoverFlag = request.recover
             lastOffTimeoutMs = request.timeoutMs
             lastOffBudgetCs = request.budgetCs
             turnOffResultsQueue.removeFirstOrNull()?.let { (rResult, newSnap) ->
@@ -2369,6 +2373,61 @@ class UsbStorageControllerTest {
         assertFalse(c.state.value.recoveryRequired)
         assertEquals("Success", c.stopSharing())
         assertTrue(b.log.all { it == "snapshot" })
+    }
+
+    private fun legacyDanglingSnapshot(form: String = "FFS_DANGLING") = UsbGadgetSnapshot(
+        udcBound = true,
+        managedLinkPresent = false,
+        udcState = "configured",
+        luns = listOf(LunFact("0", "", false, false)),
+        halManaged = false,
+        adbLinkPresent = true,
+        transferLinkPresent = true,
+        vidPid = "0x2717:0xff40",
+        mtpLinkForm = form,
+        mtpLinkCount = if (form == "MIXED") 1 else 0,
+        otherFunctionPresent = form == "MIXED"
+    )
+
+    @Test
+    fun legacyDanglingLinkExposesAnomalyDiagnosisAndControlledRecoveryWithoutRelaxingStart() = runBlocking {
+        for (form in listOf("FFS_DANGLING", "MIXED")) {
+            val broken = legacyDanglingSnapshot(form)
+            val cleaned = broken.copy(mtpLinkForm = "NONE", transferLinkPresent = false)
+            val b = FakeBackend(snapshot = Result.success(broken)).apply {
+                afterRecoverSnapshot = Result.success(cleaned)
+            }
+            val c = harness(backend = b, store = FakeStore(listOf(iso("a", "/a.iso", selected = true)))).controller
+            c.refresh()
+
+            val s = c.state.value
+            assertTrue("断链异常标志必须置位（$form）", s.legacyLinkAnomaly)
+            assertFalse("普通 recoveryRequired 语义保持不变", s.recoveryRequired)
+            assertEquals("Error: Unsupported USB baseline", s.startBlockReason)
+            assertEquals("开启白名单不放宽", "Error: Unsupported USB baseline", c.startSharing())
+            assertTrue("开启被拒不得写设备", b.log.all { it == "snapshot" })
+
+            assertEquals("用户显式恢复 USB 模式必须成功", "Success", c.recoverUsbMode())
+            assertTrue("Legacy 恢复必须走 recover=true 的 turnOff 请求", b.log.contains("recoverOff"))
+            assertEquals(UsbRestoreTarget.LEGACY, b.lastTurnOffTarget)
+            assertEquals(true, b.lastTurnOffRecoverFlag)
+            assertNull(b.lastTurnOffMtpRestore)
+            assertFalse("断链清理完成后异常标记消除", c.state.value.legacyLinkAnomaly)
+            assertFalse(c.state.value.isSharing)
+        }
+    }
+
+    @Test
+    fun legacyDanglingRecoveryRejectsFalseSuccessThatStillLeavesDanglingLink() = runBlocking {
+        val broken = legacyDanglingSnapshot()
+        // 脚本谎报 Success 但快照里断链仍在：isRestored 必须判失败，不能报 Success。
+        val b = FakeBackend(snapshot = Result.success(broken), turnOffResult = "Success").apply {
+            afterRecoverSnapshot = Result.success(broken)
+        }
+        val c = harness(backend = b).controller
+        c.refresh()
+        assertTrue(c.recoverUsbMode().startsWith("Error"))
+        assertTrue(c.state.value.legacyLinkAnomaly)
     }
 
     @Test

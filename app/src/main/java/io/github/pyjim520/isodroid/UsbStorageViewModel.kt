@@ -713,6 +713,10 @@ class UsbStorageViewModel(application: Application) : AndroidViewModel(applicati
     fun clearResidualMedia(onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.clearResidualMedia()) }
 
+    /** 用户确认后的会话记录自愈入口：只清损坏本地记录并纯弹出残留介质，不改 USB 模式。 */
+    fun resetSessionRecordAndCleanMedia(onResult: (String) -> Unit) =
+        viewModelScope.launch { onResult(controller.resetSessionRecordAndCleanMedia()) }
+
     /** 只从列表移除（隐藏），不删除文件。 */
     fun hideItem(item: DiskItem, onResult: (String) -> Unit) =
         viewModelScope.launch { onResult(controller.hideItem(item)) }
